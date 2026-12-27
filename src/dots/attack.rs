@@ -263,6 +263,11 @@ impl Attack {
         self.running.as_ref().is_some_and(|r| r.next == 0)
     }
 
+    /// 走り込んで打つ人へパスを出してから、打つか、つかまれるまでか。
+    pub fn running_up(&self) -> bool {
+        matches!(self.carry, Some(Carry::ToShoot(_)))
+    }
+
     pub fn go(&mut self, formation: usize) {
         (self.running, self.carry, self.shot, self.throw) = (None, None, None, None);
         self.hold = None;
@@ -543,7 +548,7 @@ impl Attack {
             return;
         }
         let Some(step) = running.steps.get(running.next).cloned() else {
-            if !self.squad.moving() && !matches!(self.carry, Some(Carry::ToShoot(_))) {
+            if !self.squad.moving() && !self.running_up() {
                 self.running = None;
             }
             return;

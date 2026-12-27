@@ -75,24 +75,49 @@ pub const CENTRE: Point = [0.0, LENGTH / 2.0];
 /// 体の中心から、足が届く長さ（m）。円の内と外は、足の所で決まる。
 pub const FEET: f64 = 0.7;
 
+/// 正なら、`b` は `a` の左。
+fn turn(a: Point, b: Point) -> f64 {
+    a[0] * b[1] - a[1] * b[0]
+}
+
 /// `to` へ向かう向き。スローオフの円が間にあれば、足が入らないように脇を回る。
 pub fn skirt(p: Point, to: Point) -> Point {
     let straight = heading(p, to);
-    let centre = heading(p, CENTRE);
-    let (far, need) = (between(p, CENTRE), THROW_OFF_AREA + FEET);
-    let on = dot(straight, centre);
-    if on <= 0.0 || between(p, to) < far * on {
-        return straight;
+    let side = sign(turn(heading(p, CENTRE), straight)).unwrap_or(1.0);
+    graze(p, to, straight, (CENTRE, THROW_OFF_AREA + FEET), side)
+}
+
+/// `to` へ向かう向き。どちらかのゴールエリアが間にあれば、ゴールから `least` 離れて、コートの側を回る。
+/// 今いる所か行き先がそれより近ければ、その近さまでは寄ってよい。
+pub fn around(p: Point, to: Point, least: f64) -> Point {
+    let near = around_goal(p, to, heading(p, to), least);
+    around_goal(flip(p), flip(to), near.map(|d| -d), least).map(|d| -d)
+}
+
+/// `around` のうち、y = 0 のゴールの分。`dir` は、そのゴールが無いときの向き。
+fn around_goal(p: Point, to: Point, dir: Point, least: f64) -> Point {
+    let least = least.min(out(p)).min(out(to));
+    // 右へ行く人は左へ、左へ行く人は右へよければ、コートの側を回る。
+    let Some(side) = sign(to[0] - p[0]) else {
+        return dir;
+    };
+    [-HALF_GOAL, HALF_GOAL]
+        .into_iter()
+        .fold(dir, |dir, x| graze(p, to, dir, ([x, 0.0], least), side))
+}
+
+/// `dir` へ進む向き。`to` に着く前に円（中心と半径）に入るなら、縁をかすめる向きに変える。`side` が正なら、円の左を通る。
+fn graze(p: Point, to: Point, dir: Point, (centre, radius): (Point, f64), side: f64) -> Point {
+    let (toward, far) = (heading(p, centre), between(p, centre));
+    let on = far * dot(dir, toward);
+    let clear = far * turn(toward, dir).abs() >= radius;
+    if on <= 0.0 || between(p, to) < on || clear {
+        return dir;
     }
-    let turn = centre[0] * straight[1] - centre[1] * straight[0];
-    if far * turn.abs() >= need {
-        return straight;
-    }
-    let side = sign(turn).unwrap_or(1.0);
-    let (sin, cos) = (side * (need / far).min(1.0).asin()).sin_cos();
+    let (sin, cos) = (side * (radius / far).min(1.0).asin()).sin_cos();
     [
-        centre[0] * cos - centre[1] * sin,
-        centre[0] * sin + centre[1] * cos,
+        toward[0] * cos - toward[1] * sin,
+        toward[0] * sin + toward[1] * cos,
     ]
 }
 

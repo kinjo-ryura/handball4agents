@@ -968,8 +968,8 @@ impl Play {
                 (Kind::Touch { by, .. }, Some((_, over, turned))) => {
                     (*over, *turned) = (Some(at), self.state.is_goalkeeper(*by));
                 }
-                (Kind::BallInGoal { .. }, Some((_, over, turned))) => {
-                    (*over, *turned) = (Some(at), true);
+                (Kind::BallInGoal { goal, .. }, Some((shooter, over, turned))) => {
+                    (*over, *turned) = (Some(at), *goal != shooter.team);
                 }
                 (Kind::BallOut { .. }, Some((_, over, turned))) => {
                     // 守りのコートプレーヤーに当たって出たなら、打った側のスローイン。

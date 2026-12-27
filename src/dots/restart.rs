@@ -1,13 +1,14 @@
 //! シュートが終わってから、次に攻める側がボールを持つまで。入ったなら、キーパーが拾って中央へ出し、笛の後にスローオフをする。
 //! キーパーが止めたか外れたなら、キーパーが拾って、上がっていく味方へ出す。
 //! 前の守りに当たったなら、行き先は loose.rs が決める。誰かが拾えば、競技は止まらない。線を越えれば、打った側のスローインから。
+//! 打った側が守るゴールラインを越えれば、攻守は入れ替わらずに、打った側のキーパーが拾って投げるか、スローオフをする。
 //! 守りがつかんで止めたなら、打った側のフリースローから。
 //! 守っていた側が拾うなら、シュートが終わった瞬間に攻守が入れ替わるので、ここでの攻めは、いつも拾う側。秒数の出どころは docs/formation.md。
 
 use super::attack::{Attack, How, IN_REACH, PASS, THROW};
 use super::defense::Duty;
 use super::keeper::Keeper;
-use super::loose::{CLEAR, Loose, Then, beside, chase, outside};
+use super::loose::{CLEAR, Loose, Then, beside, chase, inside, outside};
 use super::place::{CENTRE, FEET, Point, ahead, between, flip, heading, is_pivot, mix, out};
 use super::squad::{CROSS, Pace, Rush};
 use crate::court::{FREE_THROW, GOAL_AREA, HALF_GOAL, LENGTH, THROW_OFF_AREA, WIDTH};
@@ -138,6 +139,11 @@ impl Fall {
         [x, y, z]
     }
 
+    /// 線を越えて、競技が止まるか。
+    fn goes_out(&self) -> bool {
+        matches!(self, Fall::Off { rest: Some(_), .. })
+    }
+
     /// 拾えるようになる時刻。
     fn ready(&self) -> f64 {
         match self {
@@ -192,50 +198,57 @@ pub fn thrower(six: &[Point; PEOPLE]) -> usize {
     nearest(CENTRE, six, None)
 }
 
-/// 線を越えたボールが止まる所と、スローインを投げる人の体の中心が立つ所。打った側から見て。
-fn throw_in(line: Line, [x, y, _]: Point3) -> [Point; 2] {
+/// 線を越えたボールが止まる所と、スローインになるなら、投げる人の体の中心が立つ所。打った側から見て。
+fn crossed(line: Line, [x, y, _]: Point3) -> (Point, Option<Point>) {
     let half = WIDTH / 2.0;
     let on_line = (half + ON_LINE).copysign(x);
+    let beside = x.abs().max(BESIDE_GOAL).copysign(x);
     match line {
-        Line::Side => [[(half + BEHIND).copysign(x), y], [on_line, y.max(CORNER)]],
-        Line::Goal | Line::OuterGoal => [
-            [x.abs().max(BESIDE_GOAL).copysign(x), -BEHIND],
-            [on_line, CORNER],
-        ],
+        Line::Side => (
+            [(half + BEHIND).copysign(x), y],
+            Some([on_line, y.max(CORNER)]),
+        ),
+        Line::Goal | Line::OuterGoal => ([beside, -BEHIND], Some([on_line, CORNER])),
+        Line::FarGoal => ([x, LENGTH + BEHIND], None),
+        Line::FarOuterGoal => ([beside, LENGTH + BEHIND], None),
     }
 }
 
 impl Restart {
-    /// 前の守りに当たって、打った側が拾うか、線を越えてスローインになる。守っていた側が拾うなら無い。
+    /// 前の守りに当たって、打った側が拾うか、線を越えて打った側のスローになる。守っていた側が拾うなら無い。
     /// `since` は、当たってからの秒数で、`shooters` は今いる所。
     pub fn again(loose: &Loose, since: f64, shooters: &[Point; PEOPLE]) -> Option<Self> {
-        let (stand, pace, runner, out) = match loose.then {
+        let (stand, pace, runner, rest, spot) = match loose.then {
             Then::Taken {
                 who,
                 again: true,
                 stand,
                 pace,
-            } => (stand, pace, Some(who), None),
-            Then::Kept { again: true, stand } => (stand, 0.0, None, None),
+            } => (stand, pace, Some(who), None, None),
+            Then::Kept { again: true, stand } => (stand, 0.0, None, None, None),
             Then::Cross(line) => {
-                let [rest, spot] = throw_in(line, loose.met.path.at(loose.until));
-                let by = nearest(spot, shooters, None);
-                let stand = beside(rest, shooters[by]);
-                (stand, 0.0, Some(by), Some([rest, spot]))
+                let (rest, spot) = crossed(line, loose.met.path.at(loose.until));
+                let by = spot.map(|spot| nearest(spot, shooters, None));
+                let stand = match by {
+                    Some(by) => beside(rest, shooters[by]),
+                    None => [rest[0], LENGTH - REACH],
+                };
+                (stand, 0.0, by, Some(rest), spot)
             }
             _ => return None,
         };
         let fall = Fall::Off {
             path: loose.met.path.clone(),
             until: loose.until,
-            rest: out.map(|[rest, _]| rest),
+            rest,
             turned: false,
         };
         Some(Restart {
+            throw_off: loose.then == Then::Cross(Line::FarGoal),
             again: true,
             pace,
             since,
-            spot: out.map(|[_, spot]| spot),
+            spot,
             ..Restart::falling(fall, stand, runner)
         })
     }
@@ -311,12 +324,11 @@ impl Restart {
 
     /// 投げるまで、守りがすること。
     pub fn duty(&self) -> Duty {
-        let over = self.since >= self.fall.ready() || !matches!(self.stage, Stage::Loose);
         match self.spot {
             _ if matches!(self.stage, Stage::Thrown(_) | Stage::Taken) => Duty::Guard,
-            _ if self.throw_off => Duty::KeepOut,
+            _ if self.dead() => Duty::KeepOut,
             Some(spot) if self.free_throw => Duty::StepBack(spot),
-            Some(spot) if over => Duty::GiveWay(spot),
+            Some(spot) if self.landed() => Duty::GiveWay(spot),
             _ => Duty::Guard,
         }
     }
@@ -331,15 +343,20 @@ impl Restart {
         self.whistled.is_some()
     }
 
-    /// スローオフがまだで、競技が止まっているか。
-    pub fn dead(&self) -> bool {
-        self.throw_off && !matches!(self.stage, Stage::Thrown(_) | Stage::Taken)
+    /// 誰も持っていないボールが、行き着いた後か。
+    fn landed(&self) -> bool {
+        self.since >= self.fall.ready() || !matches!(self.stage, Stage::Loose)
     }
 
-    /// キーパーが、競技の止まらないまま持っているか。ゴールエリアの中で拾えば、止まる（12:1）。
+    /// 得点の後、スローオフがまだで、競技が止まっているか。跳ね返ったボールが転がっている間は、まだ入っていない。
+    fn dead(&self) -> bool {
+        self.throw_off && self.landed() && !matches!(self.stage, Stage::Thrown(_) | Stage::Taken)
+    }
+
+    /// キーパーが、競技の止まらないまま持っているか。線を越えたか、ゴールエリアの中で拾えば、止まる（12:1）。
     pub fn kept_live(&self) -> bool {
-        let inside = out(flip(self.stand)) < GOAL_AREA;
-        self.again && matches!(self.stage, Stage::Kept) && !inside
+        let stopped = self.fall.goes_out() || out(flip(self.stand)) < GOAL_AREA;
+        self.again && matches!(self.stage, Stage::Kept) && !stopped
     }
 
     pub fn taken(&self) -> bool {
@@ -359,7 +376,11 @@ impl Restart {
         attack.wind(dt);
         self.run(dt, attack);
         self.keep(dt, keeper);
+        let rolled = !self.landed();
         self.since += dt;
+        if rolled && self.dead() {
+            attack.hand_to(thrower(&attack.squad.shown));
+        }
         let next = match self.stage {
             Stage::Loose if self.since < self.fall.ready() => None,
             Stage::Loose => match (self.runner, &self.fall) {
@@ -368,8 +389,8 @@ impl Restart {
                     there.then_some(Stage::Carried)
                 }
                 (Some(_), _) => Some(Stage::Taken),
-                (None, Fall::Off { .. }) => Some(Stage::Kept),
-                (None, Fall::Roll(_)) => {
+                (None, Fall::Off { rest: None, .. }) => Some(Stage::Kept),
+                (None, _) => {
                     let there = keeper.save.is_none() && between(keeper.at, self.stand) < NEAR;
                     there.then_some(Stage::Kept)
                 }
@@ -418,7 +439,9 @@ impl Restart {
                 Stage::ToCentre(self.meet(attack, w, keeper.at, PASS))
             }),
             Stage::Kept => {
-                if attack.throw.is_none() && self.since >= KEPT - PASS_OPEN {
+                // ゴールキーパースローは、ゴールエリアの中から投げる（12:2）。
+                let ready = self.kept_live() || out(flip(keeper.at)) <= GOAL_AREA - CLEAR + NEAR;
+                if attack.throw.is_none() && self.since >= KEPT - PASS_OPEN && ready {
                     attack.wind_up(nearest(keeper.at, &attack.squad.shown, None));
                 }
                 self.throw(attack, keeper.at, PASS)
@@ -503,7 +526,7 @@ impl Restart {
             let (at, rush) = (&mut squad.shown[w], &mut squad.rush[w]);
             if matches!(self.stage, Stage::Loose) {
                 // 線を越えて競技が止まれば、ゴールエリアを通って拾いに行ける。
-                let live = self.spot.is_none() || self.since < self.fall.ready();
+                let live = !self.fall.goes_out() || !self.landed();
                 let pace = if self.runner == Some(w) {
                     self.pace
                 } else {
@@ -575,14 +598,20 @@ impl Restart {
     }
 
     fn keep(&self, dt: f64, keeper: &mut Keeper) {
-        let [x, y] = keeper.at;
         match self.stage {
             Stage::Loose if self.runner.is_none() => {
                 let hurries = matches!(self.fall, Fall::Off { .. });
                 let pace = if hurries { CLIMB } else { FETCH };
                 keeper.run(self.stand, pace, dt);
             }
-            Stage::Kept => keeper.run([x, y.min(LENGTH - THROW_FROM)], FETCH, dt),
+            Stage::Kept => {
+                let [x, y] = keeper.at;
+                let mut to = [x, y.min(LENGTH - THROW_FROM)];
+                if !self.kept_live() {
+                    to = flip(inside(flip(to), GOAL_AREA - CLEAR));
+                }
+                keeper.run(to, FETCH, dt);
+            }
             _ => keeper.go(super::keeper::behind_attack(), dt),
         }
     }

@@ -10,6 +10,7 @@ fn main() {
         "Cargo.toml",
         "Cargo.lock",
         "src",
+        "formations",
         "viewer/index.html",
         "viewer/parts.css",
         "viewer/parts.js",

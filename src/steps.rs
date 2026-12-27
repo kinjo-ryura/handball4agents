@@ -233,6 +233,10 @@ pub enum Stop {
     Goal,
     /// ゴールの脇か上を越えた。
     OuterGoal,
+    /// 打った側が守るゴールに入った。
+    FarGoal,
+    /// 打った側が守るゴールの、脇か上を越えた。
+    FarOuterGoal,
     Side,
     /// 止めに行ったキーパーの体に当たった。
     Save(BodyPart),
@@ -288,7 +292,8 @@ struct Phase<'a> {
 enum Start {
     /// 前のシュートが入って、スローオフから。
     ThrowOff,
-    /// 前のシュートが止められるか外れて、ゴールキーパースローから。跳んだ人に当たって、打った側のキーパーが自分のゴールエリアの中で拾ったときも。
+    /// 前のシュートが止められるか外れて、ゴールキーパースローから。跳んだ人に当たって、打った側のキーパーが自分のゴールエリアの中で拾うか、
+    /// 打った側が守るゴールの脇か上を越えたときも。
     GoalkeeperThrow,
     /// 前のシュートが、跳んだ人に当たって線を越えて、打った側のスローインから。
     ThrowIn,
@@ -539,6 +544,8 @@ impl Dots {
                 let end = s.off.as_ref().and_then(|off| off.end);
                 let (team, start) = match (s.result, end.map(|end| end.how)) {
                     (Ending::Goal, _) | (_, Some(Stop::Goal)) => (team.other(), Start::ThrowOff),
+                    (_, Some(Stop::FarGoal)) => (team, Start::ThrowOff),
+                    (_, Some(Stop::FarOuterGoal)) => (team, Start::GoalkeeperThrow),
                     (_, Some(Stop::OuterGoal | Stop::Side)) => (team, Start::ThrowIn),
                     // 競技が止まらないので、どちらのチームも拾える。
                     (Ending::Touch { by, .. }, None) if Some(by) == s.block => {
@@ -818,18 +825,22 @@ impl Dots {
             actions.push(shot);
             let end = a.team.other();
             if let Some(OffEnd { at, point, how }) = s.off.as_ref().and_then(|off| off.end) {
+                let end = match how {
+                    Stop::FarGoal | Stop::FarOuterGoal => a.team,
+                    _ => end,
+                };
                 actions.push(match how {
                     Stop::Save(with) => json!({
                         "id": format!("save_touch{n}"), "type": "touch", "by": s.save.map(|save| save.by), "at": at,
                         "point": point, "with": with,
                     }),
-                    Stop::OuterGoal => json!({
+                    Stop::OuterGoal | Stop::FarOuterGoal => json!({
                         "id": format!("out{n}"), "type": "ball_out", "end": end, "at": at, "point": point,
                     }),
                     Stop::Side => json!({
                         "id": format!("out{n}"), "type": "ball_out", "line": "side", "at": at, "point": point,
                     }),
-                    Stop::Goal => json!({
+                    Stop::Goal | Stop::FarGoal => json!({
                         "id": format!("goal{n}"), "type": "ball_in_goal", "goal": end, "at": at, "point": point,
                     }),
                 });

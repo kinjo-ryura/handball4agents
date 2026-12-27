@@ -616,7 +616,6 @@ pub enum Fault {
 
 /// 裁く前の事実。違反かどうかは、ここに書かず、条文と問いで決める。
 /// ただし、見れば名前が決まる違反（不正交代など）は、その名前で書く。
-/// HandballRecorder の記録の fact とは別のもの。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Event {

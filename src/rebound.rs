@@ -4,7 +4,7 @@
 
 use std::array::from_fn;
 
-use crate::court::{HALF_GOAL, WIDTH};
+use crate::court::{HALF_GOAL, LENGTH, WIDTH};
 use crate::play::{BALL_RADIUS, GRAVITY, Point3};
 
 /// ボールの重さ（kg。男子の 3 号球）。
@@ -35,6 +35,9 @@ pub enum Line {
     Goal,
     /// ゴールの脇か上。
     OuterGoal,
+    /// 反対のゴール（y = `LENGTH`）の、枠の中と、脇か上。
+    FarGoal,
+    FarOuterGoal,
     Side,
 }
 
@@ -187,18 +190,21 @@ impl Leg {
 
     fn cross(&self) -> Option<Cross> {
         let half = WIDTH / 2.0;
-        let ways = [(1, 0.0), (0, half), (0, -half)];
-        let first = ways.into_iter().filter_map(|(i, line)| {
+        // 線ごとの、枠の中と外の呼び方。
+        let ways = [
+            (1, 0.0, Line::Goal, Line::OuterGoal),
+            (1, LENGTH, Line::FarGoal, Line::FarOuterGoal),
+            (0, half, Line::Side, Line::Side),
+            (0, -half, Line::Side, Line::Side),
+        ];
+        let first = ways.into_iter().filter_map(|(i, line, inside, beside)| {
             let t = self.reaches(i, line)?;
-            Some((t, i))
+            Some((t, inside, beside))
         });
-        let (t, i) = first.min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let (t, inside, beside) = first.min_by(|a, b| a.0.total_cmp(&b.0))?;
         let point = self.at(t);
-        let line = match i {
-            0 => Line::Side,
-            _ if point[0].abs() <= HALF_GOAL && point[2] <= GOAL_HEIGHT => Line::Goal,
-            _ => Line::OuterGoal,
-        };
+        let framed = point[0].abs() <= HALF_GOAL && point[2] <= GOAL_HEIGHT;
+        let line = if framed { inside } else { beside };
         Some(Cross {
             at: self.from + t,
             point,

@@ -252,13 +252,9 @@ impl Floor {
             _ if circulating => ("パス回し".into(), KEEP),
             _ => ("並び".into(), REST),
         };
-        // シュートの後は、反対のゴールの前に並んだ所まで。
+        // シュートの後は、ゴールの前に並んだ所まで。
         let shot = self.seen.iter().any(|m| matches!(m.ball, Ball::Shot(_)));
-        let long = if shot { 0.0 } else { long };
-        let until = self.clock + long;
-        while self.clock < until || self.flying() {
-            self.advance(TICK);
-        }
+        self.linger(if shot { EVERY } else { long });
         let name = |squad: &Squad| squad.formation().name.clone();
         let attack = name(&self.attack_mut()?.squad);
         self.recorded(&format!(
@@ -283,10 +279,19 @@ impl Floor {
             }
         }
         let limit = self.clock + LONGEST;
-        while self.busy(limit) || self.flying() {
+        while self.busy(limit) {
             self.advance(TICK);
         }
+        self.linger(EVERY);
         self.recorded("続けた動き")
+    }
+
+    /// 落ち着いた後も、`long` 秒と、飛んでいるボールを受けるまで進める。`EVERY` より短いと、最後に受けたパスが図に残らない。
+    fn linger(&mut self, long: f64) {
+        let until = self.clock + long;
+        while self.clock < until || self.flying() {
+            self.advance(TICK);
+        }
     }
 
     /// 駒の画面での、直前の動き。
@@ -313,7 +318,9 @@ impl Floor {
                 | Order::Pass { .. }
                 | Order::Swap
         );
-        let settled = |a: &Attack| a.shot.is_none() && a.hold.is_none();
+        // シュートが終わると、始めた動きは消えるので、走り込んでいる間も待つ。
+        let runs_up = |a: &Attack| matches!(order, Order::Move { .. }) && a.running_up();
+        let settled = |a: &Attack| a.shot.is_none() && a.hold.is_none() && !runs_up(a);
         while attacks && !self.attack.as_ref().is_none_or(settled) {
             self.advance(TICK);
         }
@@ -553,7 +560,8 @@ impl Floor {
     fn busy(&self, limit: f64) -> bool {
         let defense = &self.defense.squad;
         let attack = self.attack.as_ref().is_some_and(Attack::busy);
-        (attack || defense.moving() || defense.still_crossing()) && self.clock < limit
+        let moving = attack || defense.moving() || defense.still_crossing();
+        (moving || self.restart.is_some()) && self.clock < limit
     }
 
     /// 守る人ごとの、攻めのときの人（attack_as）。
@@ -986,6 +994,8 @@ impl Flown {
             let how = match then {
                 Then::Cross(Line::Goal) => Some(steps::Stop::Goal),
                 Then::Cross(Line::OuterGoal) => Some(steps::Stop::OuterGoal),
+                Then::Cross(Line::FarGoal) => Some(steps::Stop::FarGoal),
+                Then::Cross(Line::FarOuterGoal) => Some(steps::Stop::FarOuterGoal),
                 Then::Cross(Line::Side) => Some(steps::Stop::Side),
                 Then::Save(with) => Some(steps::Stop::Save(*with)),
                 Then::Kept { .. } | Then::Taken { .. } => None,
@@ -1083,4 +1093,117 @@ fn shots(part: &[&Moment]) -> Vec<Shot> {
         }
     }
     shots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::loose::Met;
+    use super::place::{between, heading};
+    use super::*;
+    use crate::rebound::{Path, Surface};
+    use crate::{moves, play, play_scene};
+
+    /// 跳んだ守りの胴に当たったボールが、誰にも触れずに、打った側が守るゴールラインの `x` へ転がった後まで。
+    fn rolled_to_the_far_line(x: f64) -> (Floor, Dots) {
+        let read = |text| formation::parse(text).unwrap();
+        let defense = read(include_str!("../../formations/defense.json"));
+        let attack = read(include_str!("../../formations/attack.json"));
+        let all = moves::parse(include_str!("../../formations/moves.json")).unwrap();
+        let moves = moves::cast_all(&all, &attack).unwrap();
+        let mut floor = Floor::new(vec![defense, attack], moves).unwrap();
+        let (side, name) = (Side::Defense, "5-1".into());
+        floor.foresee(&Order::Formation { side, name }).unwrap();
+        floor.foresee(&Order::Circulate).unwrap();
+        let name = "すぐ打つ（センター）".into();
+        floor.order(&Order::Move { name, back: false }).unwrap();
+        let limit = floor.clock + LONGEST;
+        let released = |floor: &Floor| {
+            let shot = floor.attack.as_ref().and_then(|a| a.shot.as_ref());
+            shot.is_some_and(|s| s.t >= s.release + TICK)
+        };
+        while !released(&floor) {
+            floor.advance(TICK);
+            assert!(floor.clock < limit, "打たない");
+        }
+        let shot = floor.attack.as_mut().unwrap().shot.as_mut().unwrap();
+        assert!(shot.block.is_some() && shot.off.is_none());
+        let p = shot.ball(shot.t);
+        let [a, b] = heading([p[0], p[1]], [x, LENGTH]);
+        let off = [a, b, 0.0];
+        let path = Path::new(p, off.map(|o| -24.0 * o), Surface { off, mass: 37.0 });
+        let cross = path.cross.unwrap();
+        shot.off = Some(Loose {
+            met: Met {
+                at: shot.t,
+                with: crate::scene::BodyPart::Allowed,
+                path,
+            },
+            until: cross.at,
+            then: Then::Cross(cross.line),
+        });
+        while floor.busy(limit) {
+            floor.advance(TICK);
+        }
+        assert!(floor.clock < limit, "並び直さない");
+        floor.linger(EVERY);
+        let dots = floor.recorded("反対のゴールラインを越える").unwrap();
+        (floor, dots)
+    }
+
+    /// 裁いて出た、再開のスローと投げるチーム。
+    fn restarts(dots: &Dots) -> Vec<[serde_json::Value; 2]> {
+        let mut play = play::parse(&dots.play().to_string()).unwrap();
+        loop {
+            let outcome = play_scene::judge(&play).unwrap().outcome;
+            let outcome = serde_json::to_value(&outcome).unwrap();
+            if outcome["status"] == "decided" {
+                let rulings = outcome["rulings"].as_array().unwrap().iter();
+                let given = rulings.map(|r| ["throw", "team"].map(|k| r["restart"][k].clone()));
+                return given.collect();
+            }
+            let key = outcome["question"]["key"].as_str().unwrap();
+            assert!(key.ends_with(".gains_advantage"), "{outcome}");
+            play.judgments.insert(key.into(), false.into());
+        }
+    }
+
+    /// 打った側が守るゴールラインを越えたら、攻守は入れ替わらず、打った側のキーパーが拾う。
+    /// 枠の外なら、ゴールエリアの中から投げる（12:1・12:2）。枠の中なら守っていた側の得点で、打った側がスローオフをする（10:2）。
+    #[test]
+    fn the_shooting_side_restarts_from_its_own_goal_line() {
+        let keeper = Person {
+            team: Team::White,
+            id: Id::Player(1),
+        };
+        for (x, how, throw) in [
+            (8.5, steps::Stop::FarOuterGoal, "goalkeeper_throw"),
+            (-3.0, steps::Stop::FarOuterGoal, "goalkeeper_throw"),
+            (0.5, steps::Stop::FarGoal, "throw_off"),
+        ] {
+            let (floor, dots) = rolled_to_the_far_line(x);
+            assert_eq!(floor.attacker, Team::White, "{x}");
+            let shot = &dots.shots[0];
+            assert_eq!(shot.off.as_ref().unwrap().end.unwrap().how, how, "{x}");
+            let restart = shot.restart.as_ref().unwrap();
+            assert_eq!(restart.by, keeper, "{x}");
+            // 入るまでは、スローオフに並ばず、攻めの並びへ戻る。
+            let over = (shot.off.as_ref().unwrap().end.unwrap().at / dots.every) as usize;
+            let left = Person {
+                team: Team::White,
+                id: Id::Player(3),
+            };
+            let deep = dots.goal[0] - dots.people[&left][over][0];
+            assert!(deep < 13.0, "{x}: {deep:.1} m");
+            assert_eq!(restart.whistle.is_some(), throw == "throw_off", "{x}");
+            let first = dots.passes.iter().find(|p| p.release > restart.at);
+            assert_eq!(first.unwrap().by, keeper, "{x}");
+            let expected = [[throw.into(), serde_json::json!("white")]];
+            assert_eq!(restarts(&dots), expected, "{x}");
+            for (who, path) in &dots.people {
+                let fast = path.windows(2).map(|w| between(w[0], w[1]) / dots.every);
+                let fast = fast.fold(0.0, f64::max);
+                assert!(fast < 10.0, "{x}: {who} が {fast:.1} m/秒");
+            }
+        }
+    }
 }
