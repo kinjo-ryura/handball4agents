@@ -28,6 +28,7 @@ Issues は誰でも読めるので、手元のパスなど利用者を特定で�
 **モデル化では、何がその動きを生んでいるかを取り出す。**
 大きく効くものから 1 つずつ。らしく見えない所は、見た目に合わせて数字をいじらず、取り出せていないものか、取り違えているものを探す。
 
+- `main` へは直接 push できない。変更はブランチを切って PR で出し、CI の `check` が緑になってから入る
 - 確かめ: `cargo fmt --check`・`cargo clippy --all-targets -- -D warnings`・`cargo test`（CI の `check` と同じ）
 - 条文を足したら [docs/coverage.md](docs/coverage.md) も、出来事・状態・問いを足したら [docs/scene.md](docs/scene.md) も直す
 - **競技規則の条文と、問題集の文を写さない。** 書くのは、条番号と自分の言葉の要約だけ
