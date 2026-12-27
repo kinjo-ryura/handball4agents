@@ -111,8 +111,11 @@ fn pressed(button: &str) -> Result<Order, String> {
         },
         "aim" => Order::Aim { to: place(value)? },
         "guard" => Order::Guard { to: place(value)? },
-        "move" => Order::Move { name, back: false },
-        "round" => Order::Move { name, back: true },
+        "move" | "round" => Order::Move {
+            name,
+            back: what == "round",
+            by: None,
+        },
         _ => return Err(unknown()),
     })
 }

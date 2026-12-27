@@ -2,11 +2,11 @@
 //!
 //! 体の形は少し先まで見て決まるので、点の動きを先へ進めておき、もう変わらない所までを出す。
 
-use crate::dots::{Floor, Order};
+use crate::dots::{Floor, Now, Order};
 use crate::play;
 use crate::play::Point3;
 use crate::pose::{Frame, Joints, Motion};
-use crate::scene::Person;
+use crate::scene::{Person, Team};
 use crate::steps::Feet;
 use std::collections::BTreeMap;
 
@@ -32,15 +32,18 @@ pub struct Stream {
 
 /// 前に出した所の続き。
 pub struct Part {
-    /// 決まった動きの途中か。
-    pub playing: bool,
+    /// 点の動きの終わりでのこと。次に何を頼むかは、これで決める。出したコマの終わりより、`AHEAD` だけ先。
+    pub ahead: Now,
+    /// コマごとの、見えている動きのこと。
+    pub shown: Vec<Now>,
     pub frames: Vec<Frame>,
     /// `RATE` の `BALL` 倍の細かさの、ボールの所。
     pub ball: Vec<Point3>,
 }
 
 impl Part {
-    /// 決まった動きの途中なら 1、でなければ 0。続けて、コマごとに、全員（白、黒の背番号の順）の 15 の関節と、その間のボールの所。
+    /// `ahead`。続けて、コマごとに、全員（白、黒の背番号の順）の 15 の関節、その間のボールの所、`shown`。
+    /// `Now` は、白が攻めているかと、決まった動きの途中かを、1 か 0 で。
     pub fn numbers(&self) -> Vec<f32> {
         let joints = |j: &Joints| {
             [
@@ -61,13 +64,17 @@ impl Part {
                 j.toe[1],
             ]
         };
+        let now = |now: &Now| {
+            [now.attacker == Team::White, now.playing].map(|yes| f64::from(u8::from(yes)))
+        };
         let balls = self.ball.chunks(BALL as usize);
-        let frames = self.frames.iter().zip(balls).flat_map(|(frame, ball)| {
+        let frames = self.frames.iter().zip(balls).zip(&self.shown);
+        let frames = frames.flat_map(|((frame, ball), shown)| {
             let people = frame.people.values().flat_map(joints);
-            people.chain(ball.iter().copied()).flatten()
+            let points = people.chain(ball.iter().copied()).flatten();
+            points.chain(now(shown))
         });
-        let playing = f64::from(u8::from(self.playing));
-        let all = [playing].into_iter().chain(frames);
+        let all = now(&self.ahead).into_iter().chain(frames);
         all.map(|v| v as f32).collect()
     }
 }
@@ -119,11 +126,14 @@ impl Stream {
                 add(ball, off.ball, left(1.0 + n as f64 / BALL as f64));
             }
         }
+        let shown = (self.next..end).map(|n| self.floor.at(n as f64 / RATE));
+        let shown = shown.collect();
         self.last = frames.last().cloned().or(self.last.take());
         self.next = end;
         self.feet = Some((start, feet));
         Ok(Part {
-            playing: self.floor.playing(),
+            ahead: self.floor.at(self.floor.now()),
+            shown,
             frames,
             ball,
         })

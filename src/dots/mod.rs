@@ -35,6 +35,7 @@ use loose::{Chasers, Loose, Then};
 use place::{Point, flip, from_court, is_pivot, mix, on_court, to_court, to_spot};
 use restart::{Restart, Stage};
 use squad::{Rush, Squad};
+pub use stream::Now;
 
 /// パス回しを棒人形で見せる長さ（秒）。駒の画面で、直前の動きを覚えておく長さも同じ。
 const KEEP: f64 = 12.0;
@@ -76,6 +77,8 @@ struct Moment {
     t: f64,
     /// 攻めているチーム。
     attacker: Team,
+    /// 決まった動きの途中か。
+    playing: bool,
     /// 白と黒の、背番号の順（1 番はキーパー）。
     people: [[[f64; 2]; PEOPLE + 1]; 2],
     ball: Ball,
@@ -126,10 +129,13 @@ pub enum Order {
     /// 次に止めに行くキーパーが、手を出す側。
     Guard { to: Aim },
     /// 決まった動きをする。`back` なら、守っていた側も、反対のゴールへ同じ動きで返す。
+    /// `by` を書けば、そのチームが攻めているときだけする。
     Move {
         name: String,
         #[serde(default)]
         back: bool,
+        #[serde(default)]
+        by: Option<Team>,
     },
     /// 攻めの人へパスを出す。
     Pass { to: String },
@@ -247,7 +253,9 @@ impl Floor {
         }
         let circulating = self.attack_mut()?.circulating;
         let (what, long) = match order {
-            Order::Move { name, back: true } => (format!("{name}の往復"), REST),
+            Order::Move {
+                name, back: true, ..
+            } => (format!("{name}の往復"), REST),
             Order::Move { name, .. } => (name.clone(), REST),
             _ if circulating => ("パス回し".into(), KEEP),
             _ => ("並び".into(), REST),
@@ -329,6 +337,8 @@ impl Floor {
             return Ok(());
         }
         match order {
+            // 上で待つ間に、攻守が入れ替わることがある。
+            Order::Move { by: Some(by), .. } if *by != self.attacker => {}
             Order::Formation { side, name } => {
                 let squad = self.squad_mut(*side)?;
                 let formation = squad.formation_named(name)?;
@@ -355,7 +365,7 @@ impl Floor {
                 return Err("キーパーは、枠の外へは手を出しません".into());
             }
             Order::Guard { to } => self.guard = *to,
-            Order::Move { name, back } => {
+            Order::Move { name, back, .. } => {
                 let n = self.moves.iter().position(|m| m.name == *name);
                 let n = n.ok_or_else(|| format!("動き {name} がありません"))?;
                 self.attack.as_mut().ok_or(ALONE)?.start(&self.moves[n])?;
@@ -762,6 +772,7 @@ impl Floor {
         self.seen.push_back(Moment {
             t: self.clock,
             attacker: self.attacker,
+            playing: attack.playing(),
             people: [white, black],
             ball,
             holds: attack
@@ -1115,7 +1126,14 @@ mod tests {
         floor.foresee(&Order::Formation { side, name }).unwrap();
         floor.foresee(&Order::Circulate).unwrap();
         let name = "すぐ打つ（センター）".into();
-        floor.order(&Order::Move { name, back: false }).unwrap();
+        let by = None;
+        floor
+            .order(&Order::Move {
+                name,
+                back: false,
+                by,
+            })
+            .unwrap();
         let limit = floor.clock + LONGEST;
         let released = |floor: &Floor| {
             let shot = floor.attack.as_ref().and_then(|a| a.shot.as_ref());
