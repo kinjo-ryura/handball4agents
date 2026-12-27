@@ -114,24 +114,17 @@ pub struct Before {
 
 impl Feet {
     /// `at` まで見せた続きを、`start` から始まる点の動きで出すとき。
-    /// 見せた所までに床を離れた足は、次に着く所まで決まっている。
+    /// 見せた所までに決まった足だけを残し、その先は決め直す。
     pub fn before(&self, at: f64, start: f64) -> Before {
         let keep = |feet: &Vec<Step>| {
-            let on = |side: Side| {
-                let mut of = feet.iter().enumerate().filter(|(_, c)| c.foot == side);
-                let on = of.clone().find(|(_, c)| c.up > at).or(of.next_back());
-                on.expect("両足とも、始めから着いている").0
-            };
-            let mut last = on(Side::Left).max(on(Side::Right));
-            while feet[last].next.is_none() && last + 1 < feet.len() {
-                last += 1;
-            }
-            let feet = &feet[..=last];
+            let feet = &feet[..feet.iter().take_while(|c| c.fixed <= at).count()];
             let later = |n: usize| feet[n + 1..].iter().any(|c| c.foot == feet[n].foot);
+            let left = |n: usize| feet[n].up <= at || later(n);
             let kept = feet.iter().enumerate().map(|(n, c)| Step {
                 down: c.down - start,
-                up: if later(n) { c.up - start } else { f64::MAX },
+                up: if left(n) { c.up - start } else { f64::MAX },
                 next: c.next.map(|next| next - start),
+                fixed: c.fixed - start,
                 ..*c
             });
             kept.filter(|c| c.up > -BEFORE).collect()
@@ -954,6 +947,7 @@ impl Dots {
                         down: -BEFORE,
                         up: f64::MAX,
                         next: Some(-BEFORE + QUICK),
+                        fixed: -BEFORE,
                     }
                 })
                 .to_vec()
@@ -976,6 +970,10 @@ impl Dots {
                 let i = done.iter().rposition(|c| c.foot == side);
                 i.expect("両足とも、始めから着いている")
             });
+            // 見せた所で宙にあって、着く所が決まっていない足は、先に離れた方から着く。
+            let up = |foot: &usize| done[standing[*foot]].up;
+            let aloft = [0, 1].into_iter().filter(|foot| up(foot) < f64::MAX);
+            let aloft = aloft.min_by(|a, b| up(a).total_cmp(&up(b)));
             if let Some((s, _)) = shot
                 && next > s.plant() - 0.6 * QUICK
             {
@@ -983,7 +981,7 @@ impl Dots {
                 let plant = s.plant();
                 // 走っていれば続きの足、立っていれば投げる手と反対の足で打つ。
                 let going = plant - last.down < 1.5 * SLOW;
-                let foot = (going && last.foot == Side::Left) as usize;
+                let foot = aloft.unwrap_or((going && last.foot == Side::Left) as usize);
                 let side = [Side::Left, Side::Right][foot];
                 let (back, reach, touches, last) = match s.leap {
                     Some(l) => {
@@ -1018,6 +1016,7 @@ impl Dots {
                         down,
                         up,
                         next: None,
+                        fixed: plant,
                     });
                 }
                 settle(&mut done, last);
@@ -1048,6 +1047,7 @@ impl Dots {
                     down: start + saving::STEP,
                     up: f64::MAX,
                     next: None,
+                    fixed: start,
                 });
                 let follow = start + saving::FOLLOW;
                 let (toe, deg) = body.place(path, side.other(), follow);
@@ -1058,6 +1058,7 @@ impl Dots {
                     down: follow,
                     up: f64::MAX,
                     next: Some(follow + QUICK),
+                    fixed: start,
                 });
                 next = follow + QUICK;
                 continue;
@@ -1079,7 +1080,7 @@ impl Dots {
                         continue;
                     }
                     was.up = (down - IN_AIR).max(was.down + 0.05).max(down - 0.25);
-                    let foot = was.foot;
+                    let (foot, fixed) = (was.foot, was.up);
                     done.push(Step {
                         foot,
                         toe,
@@ -1087,6 +1088,7 @@ impl Dots {
                         down,
                         up: takeoff,
                         next: None,
+                        fixed,
                     });
                 }
                 let landing = raise + blocking::landing();
@@ -1099,6 +1101,7 @@ impl Dots {
                         down: landing,
                         up: f64::MAX,
                         next: None,
+                        fixed: raise,
                     });
                 }
                 next = landing + ABSORB + IN_AIR;
@@ -1114,11 +1117,11 @@ impl Dots {
             // 続けて歩いている間は、足を交互に出す。立っている所からは、ずれの大きい方から出す。
             let other = (last.foot == Side::Left) as usize;
             let going = next - last.down < 1.5 * SLOW;
-            let foot = if going || off[other] >= off[1 - other] - 0.1 {
+            let foot = aloft.unwrap_or(if going || off[other] >= off[1 - other] - 0.1 {
                 other
             } else {
                 1 - other
-            };
+            });
             let used_up = holds.iter().any(|h| {
                 let since = done
                     .iter()
@@ -1126,13 +1129,13 @@ impl Dots {
                     .count();
                 h.from < next && next <= h.to && since >= MOST_STEPS
             });
-            if used_up || !(walking || off[foot] > 1.0) {
+            if aloft.is_none() && (used_up || !(walking || off[foot] > 1.0)) {
                 next += TICK;
                 continue;
             }
             let was = &mut done[standing[foot]];
             was.leave(next - IN_AIR, REACH, path, shown);
-            let side = was.foot;
+            let (side, fixed) = (was.foot, was.up);
             let (toe, deg) = body.place(path, side, next);
             let mut step = Step {
                 foot: side,
@@ -1141,6 +1144,7 @@ impl Dots {
                 down: next,
                 up: f64::MAX,
                 next: None,
+                fixed,
             };
             // もう片方の足が床に残っていれば、交差しない所に着く。
             let ahead = heading(body.hips(next));
@@ -1175,6 +1179,8 @@ struct Step {
     up: f64,
     /// 次に足が着くかを考え始める時刻。次に着く足も一続きに決まっているなら、無い。
     next: Option<f64>,
+    /// 着く所が決まる時刻。前にその足が床を離れた時で、シュートや、跳んで手を出す動きの足なら、その動きが始まる時。
+    fixed: f64,
 }
 
 /// 最後の足まで決まり、その次は `next` から考える。
@@ -1188,6 +1194,9 @@ impl Step {
     /// `up` に床を離れる。体が `reach` より離れて脚が届かなくなったら、つま先が残せないので、その前に。
     /// `shown` までは着いているのを、もう見せた。
     fn leave(&mut self, up: f64, reach: f64, path: &Path, shown: f64) {
+        if self.up <= shown {
+            return;
+        }
         let (up, middle) = (up.max(self.down + 0.15), self.middle());
         let mut far = self.down + 0.1;
         while far < up && between(middle, path.at(far)) < reach {

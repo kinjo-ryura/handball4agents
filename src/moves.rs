@@ -143,6 +143,12 @@ impl Move {
 }
 
 impl CastMove {
+    /// `name` が、この動きか、人を当てる前のこの動きを指すか。
+    pub fn is(&self, name: &str) -> bool {
+        let cast = self.name.strip_prefix(name);
+        cast.is_some_and(|cast| cast.is_empty() || cast.starts_with('（'))
+    }
+
     fn check(&self, attack: &Formations) -> Result<(), String> {
         let spots = &attack
             .formations

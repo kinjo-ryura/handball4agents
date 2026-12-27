@@ -138,6 +138,16 @@ pub extern "C" fn begin() -> *const u8 {
     }))
 }
 
+/// 始めから数えて `from` コマ目より後を、出さなかったことにする。次の `more` は、そこから続ける。
+#[unsafe(no_mangle)]
+pub extern "C" fn back(from: u32) {
+    STREAM.with_borrow_mut(|stream| {
+        if let Some(stream) = stream {
+            stream.back(from.into());
+        }
+    });
+}
+
 /// 操作（`dots::Order` の並び。空でもよい）をして、`seconds` 秒より長い続きを出す。`begin` の後に呼ぶ。
 /// 返す本文は `stream::Part::numbers`。
 ///

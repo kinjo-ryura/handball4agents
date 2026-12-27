@@ -8,7 +8,7 @@ use crate::play::Point3;
 use crate::pose::{Frame, Joints, Motion};
 use crate::scene::{Person, Team};
 use crate::steps::Feet;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 /// 1 秒のコマ数。
 pub const RATE: f64 = 25.0;
@@ -18,8 +18,13 @@ const AHEAD: f64 = 1.6;
 const BACK: f64 = 3.0;
 /// 計算し直して残ったずれを、ならして消す長さ（コマ）。
 const EVEN: u64 = 8;
+/// 頼み直せるように覚えておく、出したコマの長さ（秒）。
+const KEEP: f64 = 1.0;
 /// ボールは急に向きを変えるので、選手の何倍細かく出すか。
 const BALL: u64 = 2;
+
+/// 始めに出すコマ。
+const FIRST: u64 = (BACK * RATE) as u64;
 
 pub struct Stream {
     floor: Floor,
@@ -27,11 +32,24 @@ pub struct Stream {
     next: u64,
     /// 前に出したときの、点の動きの始まりと、足。
     feet: Option<(f64, Feet)>,
-    last: Option<Frame>,
+    /// 出したコマ。最後が、`next` の 1 つ前。
+    frames: VecDeque<Frame>,
+    /// 頼み直すときに戻る、頼み終えるごとの点の動き。
+    marks: VecDeque<Floor>,
+    late: Option<Late>,
+}
+
+/// 前の動きが済むのを待ってから始まる動き。待つ間に戻ったら、頼み直す。
+struct Late {
+    order: Order,
+    asked: f64,
+    began: f64,
 }
 
 /// 前に出した所の続き。
 pub struct Part {
+    /// 始めのコマの番号（`Stream` の始めから数えて 0 から）。
+    pub first: u64,
     /// 点の動きの終わりでのこと。次に何を頼むかは、これで決める。出したコマの終わりより、`AHEAD` だけ先。
     pub ahead: Now,
     /// コマごとの、見えている動きのこと。
@@ -42,8 +60,8 @@ pub struct Part {
 }
 
 impl Part {
-    /// `ahead`。続けて、コマごとに、全員（白、黒の背番号の順）の 15 の関節、その間のボールの所、`shown`。
-    /// `Now` は、白が攻めているかと、決まった動きの途中かを、1 か 0 で。
+    /// `first` と `ahead`。続けて、コマごとに、全員（白、黒の背番号の順）の 15 の関節、その間のボールの所、`shown`。
+    /// `Now` は、白が攻めているかと、決まった動きの途中かを 1 か 0 で、`aiming` を、無ければ 0 で。
     pub fn numbers(&self) -> Vec<f32> {
         let joints = |j: &Joints| {
             [
@@ -65,7 +83,8 @@ impl Part {
             ]
         };
         let now = |now: &Now| {
-            [now.attacker == Team::White, now.playing].map(|yes| f64::from(u8::from(yes)))
+            let [white, playing] = [now.attacker == Team::White, now.playing].map(usize::from);
+            [white, playing, now.aiming.unwrap_or(0)].map(|n| n as f64)
         };
         let balls = self.ball.chunks(BALL as usize);
         let frames = self.frames.iter().zip(balls).zip(&self.shown);
@@ -74,8 +93,8 @@ impl Part {
             let points = people.chain(ball.iter().copied()).flatten();
             points.chain(now(shown))
         });
-        let all = now(&self.ahead).into_iter().chain(frames);
-        all.map(|v| v as f32).collect()
+        let head = [self.first as f64].into_iter().chain(now(&self.ahead));
+        head.chain(frames).map(|v| v as f32).collect()
     }
 }
 
@@ -83,23 +102,58 @@ impl Stream {
     /// パスを回している所から始める。
     pub fn new(mut floor: Floor) -> Result<Self, String> {
         floor.order(&Order::Circulate)?;
-        while floor.now() < BACK + AHEAD {
-            floor.tick();
-        }
-        Ok(Stream {
+        let mut stream = Stream {
             floor,
-            next: (BACK * RATE) as u64,
+            next: FIRST,
             feet: None,
-            last: None,
-        })
+            frames: VecDeque::new(),
+            marks: VecDeque::new(),
+            late: None,
+        };
+        stream.marks.push_back(stream.floor.mark());
+        while stream.floor.now() < BACK + AHEAD {
+            stream.floor.tick();
+        }
+        Ok(stream)
+    }
+
+    /// 始めから数えて `from` コマ目（0 から）より後を、出さなかったことにする。次の `more` は、そこから続ける。
+    pub fn back(&mut self, from: u64) {
+        let oldest = self.next - self.frames.len().saturating_sub(1) as u64;
+        let to = (FIRST + from).clamp(oldest, self.next);
+        let kept = self.frames.len() - (self.next - to) as usize;
+        self.frames.truncate(kept);
+        self.next = to;
+        let at = to as f64 / RATE;
+        let kept = self.marks.partition_point(|m| m.now() <= at);
+        self.marks.truncate(kept.max(1));
+        self.floor.back_to(self.marks[kept.max(1) - 1].clone(), at);
     }
 
     /// `orders` をして、`seconds` 秒より長い続きを出す。
     pub fn more(&mut self, orders: &[Order], seconds: f64) -> Result<Part, String> {
-        for order in orders {
+        let moves = |order: &Order| matches!(order, Order::Move { .. });
+        let now = self.floor.now();
+        let late = self.late.take_if(|late| now < late.began);
+        let late = late.filter(|late| late.asked <= now && !orders.iter().any(moves));
+        for order in orders.iter().chain(late.iter().map(|late| &late.order)) {
+            let asked = self.floor.now();
             self.floor.order(order)?;
+            if moves(order) {
+                self.late = Some(Late {
+                    order: order.clone(),
+                    asked,
+                    began: self.floor.now(),
+                });
+            }
         }
-        let shown = self.next as f64 / RATE;
+        let first = self.next;
+        let shown = first as f64 / RATE;
+        let old = |m: &Floor| m.now() < shown - KEEP;
+        while self.marks.get(1).is_some_and(old) {
+            self.marks.pop_front();
+        }
+        self.marks.push_back(self.floor.mark());
         while self.floor.now() < shown + seconds + AHEAD || !self.floor.told() {
             self.floor.tick();
         }
@@ -117,7 +171,7 @@ impl Stream {
             .map(|n| motion.ball_at(time(n, RATE * BALL as f64)))
             .collect::<Option<Vec<_>>>()
             .ok_or("ボールがありません")?;
-        if let Some(last) = &self.last {
+        if let Some(last) = self.frames.back() {
             let off = Off::new(last, &motion.at(time(self.next - 1, RATE)));
             for (n, frame) in (1..EVEN).zip(&mut frames) {
                 off.add(frame, left(n as f64));
@@ -128,10 +182,13 @@ impl Stream {
         }
         let shown = (self.next..end).map(|n| self.floor.at(n as f64 / RATE));
         let shown = shown.collect();
-        self.last = frames.last().cloned().or(self.last.take());
+        let old = self.frames.len().saturating_sub((KEEP * RATE) as usize);
+        self.frames.drain(..old);
+        self.frames.extend(frames.iter().cloned());
         self.next = end;
         self.feet = Some((start, feet));
         Ok(Part {
+            first: first - FIRST,
             ahead: self.floor.at(self.floor.now()),
             shown,
             frames,

@@ -49,6 +49,7 @@ const TICK: f64 = 1.0 / 60.0;
 const EVERY: f64 = 0.04;
 
 /// 図の中の、両チームとボール。
+#[derive(Clone)]
 pub struct Floor {
     /// 攻めているゴール。
     end: End,
@@ -75,10 +76,7 @@ pub struct Floor {
 #[derive(Clone)]
 struct Moment {
     t: f64,
-    /// 攻めているチーム。
-    attacker: Team,
-    /// 決まった動きの途中か。
-    playing: bool,
+    now: Now,
     /// 白と黒の、背番号の順（1 番はキーパー）。
     people: [[[f64; 2]; PEOPLE + 1]; 2],
     ball: Ball,
@@ -128,7 +126,7 @@ pub enum Order {
     Aim { to: Aim },
     /// 次に止めに行くキーパーが、手を出す側。
     Guard { to: Aim },
-    /// 決まった動きをする。`back` なら、守っていた側も、反対のゴールへ同じ動きで返す。
+    /// 決まった動きをする。`name` に人の当て方（`casts` の名前）を書かなければ、一番早く始められるものにする。`back` なら、守っていた側も、反対のゴールへ同じ動きで返す。
     /// `by` を書けば、そのチームが攻めているときだけする。
     Move {
         name: String,
@@ -344,6 +342,7 @@ impl Floor {
                 let formation = squad.formation_named(name)?;
                 squad.cycling = false;
                 match side {
+                    Side::Defense if formation == squad.current => {}
                     Side::Defense => self.defense.squad.go(formation),
                     Side::Attack => self.attack_mut()?.go(formation),
                 }
@@ -366,9 +365,11 @@ impl Floor {
             }
             Order::Guard { to } => self.guard = *to,
             Order::Move { name, back, .. } => {
-                let n = self.moves.iter().position(|m| m.name == *name);
-                let n = n.ok_or_else(|| format!("動き {name} がありません"))?;
-                self.attack.as_mut().ok_or(ALONE)?.start(&self.moves[n])?;
+                let attack = self.attack.as_mut().ok_or(ALONE)?;
+                let fits = self.moves.iter().enumerate().filter(|(_, m)| m.is(name));
+                let found = fits.min_by_key(|(_, m)| attack.wait_for(m));
+                let (n, found) = found.ok_or_else(|| format!("動き {name} がありません"))?;
+                attack.start(found)?;
                 self.answer = back.then_some(n);
             }
             Order::Pass { to } => {
@@ -771,8 +772,11 @@ impl Floor {
         };
         self.seen.push_back(Moment {
             t: self.clock,
-            attacker: self.attacker,
-            playing: attack.playing(),
+            now: Now {
+                attacker: self.attacker,
+                playing: attack.playing(),
+                aiming: attack.aiming().then(|| self.number(true, attack.holder)),
+            },
             people: [white, black],
             ball,
             holds: attack
@@ -865,12 +869,12 @@ impl Floor {
         Ok(Dots {
             title: title.into(),
             every: EVERY,
-            attack: first.attacker,
-            goal: on_court(shown_end(first.attacker), [0.0; 2]),
+            attack: first.now.attacker,
+            goal: on_court(shown_end(first.now.attacker), [0.0; 2]),
             holder,
             people,
-            names: names(first.attacker),
-            turned_names: names(first.attacker.other()),
+            names: names(first.now.attacker),
+            turned_names: names(first.now.attacker.other()),
             passes,
             shots: shots(&part),
             fouls: fouls(&part),

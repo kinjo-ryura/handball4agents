@@ -1067,7 +1067,7 @@ fn orders_that_cannot_be_done_are_refused() {
     let mut full = floor();
     for (what, why) in [
         (formation_of("defense", "7-0"), "並び 7-0"),
-        (move_of("ユーゴ"), "動き ユーゴ"),
+        (move_of("ユ"), "動き ユ"),
         (order(json!({"do": "pass", "to": "XX"})), "XX"),
         (Order::Paces { steps: 4 }, "3 歩まで"),
         (order(json!({"do": "guard", "to": "wide"})), "枠の外"),
