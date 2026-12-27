@@ -1,0 +1,468 @@
+[
+  {
+    "text": "速攻で走っている選手を、後ろから引き倒した。",
+    "state": {
+      "ball": {
+        "possession": "white"
+      }
+    },
+    "events": [
+      {
+        "type": "foul",
+        "by": "black:4",
+        "on": "white:7"
+      }
+    ],
+    "from_text": {},
+    "asks": [
+      {
+        "key": "e1.severity",
+        "answer": "disqualification"
+      },
+      {
+        "key": "e1.attack_continues",
+        "answer": false
+      },
+      {
+        "key": "e1.last_30_seconds",
+        "answer": false
+      },
+      {
+        "key": "e1.clear_chance",
+        "answer": true
+      }
+    ],
+    "punishments": [
+      "black:4 disqualification 2"
+    ],
+    "restart": "white seven_metre_throw"
+  },
+  {
+    "text": "シュートに行く選手の腕を引っ張った。それでもそのままシュートを打って決めた。",
+    "state": {
+      "ball": {
+        "possession": "white"
+      }
+    },
+    "events": [
+      {
+        "type": "foul",
+        "by": "black:4",
+        "on": "white:7"
+      },
+      {
+        "type": "shot",
+        "by": "white:7"
+      },
+      {
+        "type": "ball_in_goal",
+        "goal": "black"
+      }
+    ],
+    "from_text": {
+      "e1.attack_continues": true
+    },
+    "asks": [
+      {
+        "key": "e1.severity",
+        "answer": "progressive"
+      }
+    ],
+    "punishments": [
+      "black:4 warning 0"
+    ],
+    "restart": "black throw_off"
+  },
+  {
+    "text": "両足をついてボールを受け、3 歩走ってドリブルし、もう一度持って 3 歩でシュートした。",
+    "state": {
+      "ball": {
+        "possession": "white"
+      }
+    },
+    "events": [
+      {
+        "type": "catch",
+        "by": "white:7"
+      },
+      {
+        "type": "foot",
+        "by": "white:7"
+      },
+      {
+        "type": "foot",
+        "by": "white:7"
+      },
+      {
+        "type": "foot",
+        "by": "white:7"
+      },
+      {
+        "type": "bounce",
+        "by": "white:7"
+      },
+      {
+        "type": "catch",
+        "by": "white:7"
+      },
+      {
+        "type": "foot",
+        "by": "white:7"
+      },
+      {
+        "type": "foot",
+        "by": "white:7"
+      },
+      {
+        "type": "foot",
+        "by": "white:7"
+      },
+      {
+        "type": "shot",
+        "by": "white:7"
+      }
+    ],
+    "from_text": {},
+    "asks": [],
+    "punishments": [],
+    "restart": null
+  },
+  {
+    "text": "ドリブルをやめて両手で持った後、またドリブルした。",
+    "state": {
+      "ball": {
+        "possession": "white"
+      }
+    },
+    "events": [
+      {
+        "type": "catch",
+        "by": "white:7"
+      },
+      {
+        "type": "bounce",
+        "by": "white:7"
+      },
+      {
+        "type": "catch",
+        "by": "white:7"
+      },
+      {
+        "type": "bounce",
+        "by": "white:7"
+      }
+    ],
+    "from_text": {},
+    "asks": [
+      {
+        "key": "e4.loses_ball",
+        "answer": false
+      }
+    ],
+    "punishments": [],
+    "restart": "black free_throw"
+  },
+  {
+    "text": "守っている選手がゴールエリアの中に入って、シュートに行く相手の前に立った。",
+    "state": {
+      "ball": {
+        "possession": "white"
+      }
+    },
+    "events": [
+      {
+        "type": "enter_goal_area",
+        "by": "black:4",
+        "area": "black"
+      }
+    ],
+    "from_text": {},
+    "asks": [
+      {
+        "key": "e1.gains_advantage",
+        "answer": true
+      },
+      {
+        "key": "e1.clear_chance",
+        "answer": false
+      }
+    ],
+    "punishments": [],
+    "restart": "white free_throw"
+  },
+  {
+    "text": "後半の残り 20 秒、1 点負けているチームのスローオフを、相手が目の前に立って邪魔した。",
+    "state": {
+      "remaining_seconds": 20,
+      "stoppage": {
+        "restart": {
+          "throw": "throw_off",
+          "team": "white",
+          "spot": "centre",
+          "whistle": true
+        }
+      }
+    },
+    "events": [
+      {
+        "type": "interfere_with_throw",
+        "by": "black:4"
+      }
+    ],
+    "from_text": {},
+    "asks": [
+      {
+        "key": "e1.denies_chance",
+        "answer": true
+      }
+    ],
+    "punishments": [
+      "black:4 disqualification 2"
+    ],
+    "restart": "white seven_metre_throw"
+  },
+  {
+    "text": "守っているチームの、もう 2 回退場している選手が不正交代をした。",
+    "state": {
+      "ball": {
+        "possession": "white"
+      },
+      "black": {
+        "records": {
+          "5": {
+            "suspensions": 2
+          }
+        }
+      }
+    },
+    "events": [
+      {
+        "type": "faulty_substitution",
+        "by": "black:5"
+      }
+    ],
+    "from_text": {},
+    "asks": [
+      {
+        "key": "e1.clear_chance",
+        "answer": false
+      }
+    ],
+    "punishments": [
+      "black:5 disqualification 2"
+    ],
+    "restart": "white free_throw"
+  },
+  {
+    "text": "パスが相手の手に当たって、サイドラインの外に出た。",
+    "state": {
+      "ball": {
+        "possession": "white"
+      }
+    },
+    "events": [
+      {
+        "type": "pass",
+        "by": "white:7"
+      },
+      {
+        "type": "touch",
+        "by": "black:4"
+      },
+      {
+        "type": "ball_out",
+        "line": "side"
+      }
+    ],
+    "from_text": {},
+    "asks": [],
+    "punishments": [],
+    "restart": "white throw_in"
+  },
+  {
+    "text": "予告合図の後にパスが 4 本通っていて、5 本目のパスも味方が受けた。",
+    "state": {
+      "ball": {
+        "possession": "white"
+      },
+      "forewarning": {
+        "passes": 4
+      }
+    },
+    "events": [
+      {
+        "type": "pass",
+        "by": "white:7"
+      },
+      {
+        "type": "catch",
+        "by": "white:9"
+      }
+    ],
+    "from_text": {
+      "e2.loses_ball": false
+    },
+    "asks": [],
+    "punishments": [],
+    "restart": "black free_throw"
+  },
+  {
+    "text": "7m スローで、笛の後、投げる選手がラインを踏んでシュートを打った。",
+    "state": {
+      "stoppage": {
+        "restart": {
+          "throw": "seven_metre_throw",
+          "team": "white",
+          "spot": "seven_metre_line",
+          "whistle": true
+        }
+      }
+    },
+    "events": [
+      {
+        "type": "whistle"
+      },
+      {
+        "type": "take_throw",
+        "by": "white:7",
+        "fault": "crossed_seven_metre_line"
+      }
+    ],
+    "from_text": {},
+    "asks": [
+      {
+        "key": "e2.loses_ball",
+        "answer": false
+      }
+    ],
+    "punishments": [],
+    "restart": "black free_throw"
+  },
+  {
+    "text": "シュートをゴールキーパーが手で弾いて、ボールはゴールの横から外に出た。",
+    "state": {
+      "ball": {
+        "possession": "white"
+      }
+    },
+    "events": [
+      {
+        "type": "shot",
+        "by": "white:7"
+      },
+      {
+        "type": "touch",
+        "by": "black:1"
+      },
+      {
+        "type": "ball_out",
+        "line": "outer_goal",
+        "end": "black"
+      }
+    ],
+    "from_text": {},
+    "asks": [],
+    "punishments": [],
+    "restart": "black goalkeeper_throw"
+  },
+  {
+    "text": "シュートを守っている選手がブロックして、ボールはゴールの横から外に出た。",
+    "state": {
+      "ball": {
+        "possession": "white"
+      }
+    },
+    "events": [
+      {
+        "type": "shot",
+        "by": "white:7"
+      },
+      {
+        "type": "touch",
+        "by": "black:4"
+      },
+      {
+        "type": "ball_out",
+        "line": "outer_goal",
+        "end": "black"
+      }
+    ],
+    "from_text": {},
+    "asks": [],
+    "punishments": [],
+    "restart": "white throw_in"
+  },
+  {
+    "text": "ゴールキーパーを下げて 7 人で攻めていてボールを取られた。相手が空のゴールに投げたボールを、戻ってきたコートプレーヤーがゴールエリアの中に入って止めた。",
+    "state": {
+      "ball": {
+        "possession": "white"
+      },
+      "white": {
+        "goalkeeper": null
+      }
+    },
+    "events": [
+      {
+        "type": "pass",
+        "by": "white:7"
+      },
+      {
+        "type": "catch",
+        "by": "black:4"
+      },
+      {
+        "type": "shot",
+        "by": "black:4"
+      },
+      {
+        "type": "enter_goal_area",
+        "by": "white:8",
+        "area": "white"
+      }
+    ],
+    "from_text": {
+      "e4.gains_advantage": true
+    },
+    "asks": [
+      {
+        "key": "e4.clear_chance",
+        "answer": true
+      },
+      {
+        "key": "e4.empty_goal_shot",
+        "answer": true
+      }
+    ],
+    "punishments": [
+      "white:8 suspension 2"
+    ],
+    "restart": "black seven_metre_throw"
+  },
+  {
+    "text": "けがをしてコートの中で治療を受けた選手が、次の攻撃ですぐに戻ってきた。",
+    "state": {
+      "ball": {
+        "possession": "white"
+      }
+    },
+    "events": [
+      {
+        "type": "return_after_treatment",
+        "by": "white:7",
+        "completed_attacks": 0
+      }
+    ],
+    "from_text": {},
+    "asks": [
+      {
+        "key": "e1.loses_ball",
+        "answer": false
+      }
+    ],
+    "punishments": [
+      "white:7 suspension 2"
+    ],
+    "restart": "black free_throw"
+  }
+]

@@ -1,0 +1,5 @@
+/target
+/.direnv
+
+# Claude Code の手元の許可。鍵やパスワードが入りうるのでコミットしない
+**/.claude/settings.local.json

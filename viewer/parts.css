@@ -1,0 +1,26 @@
+/* viewer の 2 つのページで同じ見た目。src/viewer.rs が埋め込む。 */
+* { box-sizing: border-box; }
+body { margin: 0; height: 100dvh; display: flex; flex-direction: column; background: #e9eef4; color: #1c2733;
+  font: 15px/1.4 system-ui, "Hiragino Sans", sans-serif; }
+h1 { font-size: 15px; margin: 0; padding: 8px 12px; background: #fff; }
+#stage { flex: 1; min-height: 0; position: relative; }
+#stage > :is(svg, canvas) { position: absolute; width: 100%; height: 100%; touch-action: none; }
+#bar { background: #fff; padding: 8px 12px; }
+button { font: inherit; padding: 6px 12px; border: 1px solid #b9c5d2; border-radius: 6px; background: #fff; color: inherit; cursor: pointer; }
+button[aria-pressed="true"] { background: #1f5fae; border-color: #1f5fae; color: #fff; }
+.item { min-width: 0; min-height: 44px; padding: 3px 6px 4px; font-size: 13px; line-height: 1.35; text-align: left; }
+.item > * { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.item small { font-size: 11px; opacity: .75; }
+.item b { font-size: 14px; }
+.item[aria-expanded] small::after { content: " ▾"; }
+.item[aria-expanded="true"] { border-color: #1f5fae; box-shadow: 0 0 0 1px #1f5fae; }
+.over { position: absolute; inset: 0; z-index: 1; }
+.over > div { position: absolute; left: var(--left); bottom: 8px; min-width: 200px; max-width: calc(100% - 16px); max-height: calc(100% - 16px);
+  overflow-y: auto; padding: 6px; border-radius: 10px; background: #fff; box-shadow: 0 4px 20px #0005; }
+.over button { display: block; width: 100%; min-height: 40px; border: 0; text-align: left; }
+.over p { margin: 4px 12px; font-size: 13px; }
+.under { max-height: 30dvh; overflow-y: auto; margin-bottom: 8px; }
+.under > div { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; padding: 1px; }
+@media (max-width: 700px) { .over > div { left: 8px; right: 8px; } }
+@media (max-width: 380px) { .item b { font-size: 12px; } }
+[hidden] { display: none !important; }

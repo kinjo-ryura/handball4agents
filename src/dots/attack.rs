@@ -1,0 +1,896 @@
+//! 攻める 6 人とボール: パス回し・決まった動き・受けてから放すまで・シュート。
+
+use serde::{Deserialize, Serialize};
+
+use super::block::Block;
+use super::feet::Feet;
+use super::hold::{Hold, REACH};
+use super::loose::Loose;
+use super::place::{
+    GUARD, Point, ahead, between, flip, heading, is_pivot, is_wide, length, mix, out, sign,
+};
+use super::squad::{DASH, Gait, RUN_IN, Rush, SPEED_UP, Squad};
+use crate::court::{GOAL_AREA, HALF_GOAL};
+use crate::formation::{Formations, PEOPLE};
+use crate::gait::{CADENCE, PASS_OPEN, beat, jump, stride};
+use crate::moves::{self, MOST_STEPS};
+use crate::play::Point3;
+use crate::pose::fly;
+use crate::scene::BodyPart;
+use crate::steps::FRONT_FOOT;
+
+/// パスの速さ（m/秒。仮の値）。
+pub const PASS: f64 = 15.0;
+/// 走り込まない人の、受けるときの速さ（m/秒。実測の中央値）。放した後に戻る速さにも使う。
+const WALK: f64 = 1.0;
+/// 受けてから放すまでに、短くてもかかる時間（秒。1 歩で出した場面の実測の中央値）。
+pub const THROW: f64 = 0.65;
+/// 反対のゴールの前へ走って上がる間に、受けてから放すまで（秒）。持って進める歩数を使い切る（7:3）。
+const CARRY_UP: f64 = MOST_STEPS as f64 / CADENCE;
+/// どちらも手を伸ばせば届く近さ（m）。これより近い人へは、投げない。
+pub const IN_REACH: f64 = 2.0;
+/// 場所を入れ替わる相手の後ろを回るとき、まっすぐの道から一番離れる所（m。仮の値）。
+const BEHIND: f64 = 2.0;
+
+/// 守りの脇を通るときの間（m。放すときの実測で、近い方から 4 分の 1）。
+const BESIDE: f64 = 0.75;
+/// 受けてから踏み切るまでに、短くてもかかる時間（秒。実測の短い方から 1 割ほど）。
+const GATHER: f64 = 0.42;
+/// 跳んでいる間に残る、走る速さの割合（実測の中央値）。
+const KEPT: f64 = 0.85;
+/// 受けてからこれより進まず、守りがこれより離れていれば、床から打つ（m。実測の分かれ目）。
+const FLOOR_RUN: f64 = 1.0;
+const FLOOR_AWAY: f64 = 1.5;
+/// 床から打つとき、受けてから放すまでに、短くてもかかる時間（秒。実測の短い方から 4 分の 1）。
+const FLOOR_THROW: f64 = 0.45;
+/// 止まるまでの時間（秒）。跳んだら着地してから（仮の値）、床からなら放してから（実測）。
+const JUMP_HALT: f64 = 0.4;
+const FLOOR_HALT: f64 = 1.1;
+/// シュートの速さ（m/秒。守りの前で跳ぶ大学生の実験の値）。
+const SHOT: f64 = 23.0;
+/// 狙う所の、ゴールの中央から横への長さと、高さ（m）。枠の外は、柱の脇を外れる（仮の値）。
+const ASIDE: f64 = 1.0;
+const WIDE: f64 = 1.9;
+const LOW: f64 = 0.5;
+const HIGH: f64 = 1.6;
+/// 放すときの手の、体の中心から前と右への長さと、高さ（m）。跳んで打つ人と、床から打つ人。棒人形の手の所と同じ。
+const HAND_JUMPING: Point3 = [0.50, -0.50, 2.54];
+const HAND_STANDING: Point3 = [0.90, 0.08, 1.88];
+
+/// 打つ人が狙う所と、キーパーが手を出す側。近い・遠いは、打つ人から見て。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Aim {
+    FarLow,
+    FarHigh,
+    NearLow,
+    NearHigh,
+    /// 遠い側の柱の脇。
+    Wide,
+}
+
+impl Aim {
+    /// ゴールラインの上の所。`far` は、遠い側の符号。
+    pub fn on_line(self, far: f64) -> Point3 {
+        let (aside, high) = match self {
+            Aim::FarLow => (ASIDE, LOW),
+            Aim::FarHigh => (ASIDE, HIGH),
+            Aim::NearLow => (-ASIDE, LOW),
+            Aim::NearHigh => (-ASIDE, HIGH),
+            Aim::Wide => (WIDE, LOW),
+        };
+        [far * aside, 0.0, high]
+    }
+}
+
+pub struct Attack {
+    pub squad: Squad,
+    /// ボールを持つ人。放した瞬間から、受ける人を指す。
+    pub holder: usize,
+    /// 投げる構え。放すまである。
+    pub throw: Option<Throw>,
+    /// 飛んでいるパスの所。人が持っている間は無い。
+    pub flying: Option<Point>,
+    /// ボールが最後に動いた横の向き。
+    way: f64,
+    /// 持つ人が、着いて持ってからの秒数。
+    held: f64,
+    play: Option<Running>,
+    /// 仕掛ける前のパス回しを続けるか。
+    pub circulating: bool,
+    /// パスを回すときの歩数。
+    pub paces: u8,
+    carry: Option<Carry>,
+    /// 次に打つ人が狙う所。
+    pub aim: Aim,
+    /// 打ったシュート。入るか、止められるか、外れるまで残る。その後は restart.rs が続ける。
+    pub shot: Option<Shot>,
+    /// 打つ人が、つかまれている間だけある。
+    pub hold: Option<Hold>,
+    /// 受けてから足を着いた所。次の人が受けるまで残す。
+    pub prints: Vec<Point>,
+    feet: [Feet; PEOPLE],
+}
+
+pub struct Throw {
+    pub to: usize,
+    /// 腰と胸を開き切ってからの秒数。
+    pub since: f64,
+}
+
+/// 再生している決まった動き。`next` は次に出すパス。
+struct Running {
+    play: moves::Play,
+    steps: Vec<Step>,
+    next: usize,
+}
+
+/// 役に、今その所にいる人を当てたもの。
+#[derive(Clone)]
+struct Step {
+    from: usize,
+    to: usize,
+    /// 走る人と、行き先の所。
+    runs: Vec<(usize, usize)>,
+    carry: u8,
+    shoot: bool,
+}
+
+/// 受ける人の動き。パスが放された瞬間に動き出す。
+enum Carry {
+    ToPass(Walk),
+    ToShoot(RunUp),
+}
+
+struct Walk {
+    steps: u8,
+    /// 速さと向き。放された次の計算で決まる。
+    pace: Option<(f64, Point)>,
+    /// 受けた所と、そこから進む残り（m）。受けるまでは無い。
+    caught: Option<(Point, f64)>,
+}
+
+#[derive(Default)]
+struct RunUp {
+    steps: u8,
+    v: Point,
+    /// 受けてからの秒数と、進んだ長さ（m）。
+    since: Option<f64>,
+    ran: f64,
+    /// 受けてから足を着いた所。
+    marks: Vec<Point>,
+    /// 跳ぶか（床からなら false）と、最後の足が着いた時刻（受けてからの秒数）。
+    plant: Option<(bool, f64)>,
+    /// 1 つ前の、一番近い守りまでの長さ（m）。
+    near: Option<f64>,
+}
+
+/// 時刻は、踏み切ってから（床からなら、放してから）の秒数。
+#[derive(Debug, Clone)]
+pub struct Shot {
+    pub t: f64,
+    v: Point,
+    /// 遠い側の符号。
+    pub far: f64,
+    /// 放す所と、狙う所。
+    pub from: Point3,
+    pub aim: Point3,
+    pub release: f64,
+    /// 床からなら無い。
+    pub landing: Option<f64>,
+    /// 何にも当たらなければ、ボールがゴールラインを越える時刻。
+    pub arrives: f64,
+    /// 打った人が止まる時刻。
+    halt: f64,
+    /// 跳んで手を出す守り。
+    pub block: Option<Block>,
+    /// その守りに当たった後。
+    pub off: Option<Loose>,
+    pub ended: Option<Ended>,
+}
+
+/// 打ったボールの終わり方と、その時刻・ボールの所。
+#[derive(Debug, Clone, Copy)]
+pub struct Ended {
+    pub at: f64,
+    pub point: Point3,
+    pub how: How,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    Goal,
+    Out,
+    /// キーパーの体に当たった。
+    Save(BodyPart),
+    /// 跳んだ守りの体に当たった。
+    Block(BodyPart),
+}
+
+impl Attack {
+    /// 始めは、中央にいる人が持つ。
+    pub fn new(data: Formations) -> Self {
+        let squad = Squad::new(data);
+        let aside = |w: &usize| squad.at[*w][0].abs();
+        let centre = (0..PEOPLE).min_by(|a, b| aside(a).total_cmp(&aside(b)));
+        Attack {
+            holder: centre.expect("6 人いる"),
+            squad,
+            throw: None,
+            flying: None,
+            way: 1.0,
+            held: 0.0,
+            play: None,
+            circulating: false,
+            paces: 1,
+            carry: None,
+            aim: Aim::FarLow,
+            shot: None,
+            hold: None,
+            prints: vec![],
+            feet: Default::default(),
+        }
+    }
+
+    /// ボールの所。
+    pub fn ball(&self) -> Point {
+        let hand = self.squad.shown[self.holder];
+        match &self.shot {
+            Some(s) if s.t > s.release => {
+                let [x, y, _] = s.ball(s.t);
+                [x, y]
+            }
+            _ => self.flying.unwrap_or(hand),
+        }
+    }
+
+    /// 動きが、まだ終わっていないか。
+    pub fn busy(&self) -> bool {
+        self.play.is_some()
+            || self.squad.moving()
+            || self.squad.still_crossing()
+            || self.shot.is_some()
+            || self.hold.is_some()
+    }
+
+    /// 決まった動きが、シュートの終わりまで済んでいないか。
+    pub fn playing(&self) -> bool {
+        self.play.is_some() || self.shot.is_some() || self.hold.is_some()
+    }
+
+    /// 決まった動きを始める人に、ボールが来るのを待っているか。
+    pub fn waiting(&self) -> bool {
+        self.play.as_ref().is_some_and(|play| play.next == 0)
+    }
+
+    pub fn go(&mut self, formation: usize) {
+        (self.play, self.carry, self.shot, self.throw) = (None, None, None, None);
+        self.hold = None;
+        self.squad.go(formation);
+    }
+
+    /// 決まった動きをやめる。
+    pub fn drop_play(&mut self) {
+        self.play = None;
+    }
+
+    /// 決まった動きを始める。動きに書いた名前は所として読み、今その所にいる人に当てるので、入れ替わったまま続けられる。
+    pub fn start(&mut self, play: &moves::Play) -> Result<(), String> {
+        let formation = self.squad.formation_named(&play.formation)?;
+        self.squad.cycling = false;
+        if formation != self.squad.current {
+            self.go(formation);
+        }
+        let place = |name: &String| self.squad.index(name);
+        let here = |name: &String| {
+            let whose = place(name)?;
+            let found = self.squad.place.iter().position(|p| *p == whose);
+            found.ok_or_else(|| format!("{name} の所に誰もいません"))
+        };
+        let steps = play
+            .steps
+            .iter()
+            .map(|s| {
+                let runs = s.runs.iter();
+                Ok(Step {
+                    from: here(&s.pass[0])?,
+                    to: here(&s.pass[1])?,
+                    runs: runs
+                        .map(|(w, whose)| Ok((here(w)?, place(whose)?)))
+                        .collect::<Result<_, String>>()?,
+                    carry: s.carry,
+                    shoot: s.shoot,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        // 回していなければ、始める人の方へ回し始める。回している途中なら、その流れのまま来るのを待つ。
+        if !self.circulating {
+            let goals = self.squad.goals();
+            let toward = goals[steps[0].from][0] - goals[self.holder][0];
+            self.way = sign(toward).unwrap_or(self.way);
+        }
+        self.play = Some(Running {
+            play: play.clone(),
+            steps,
+            next: 0,
+        });
+        Ok(())
+    }
+
+    /// 図で押した人へ出す。
+    pub fn pass_to(&mut self, to: usize) {
+        if self.flying.is_none() && self.shot.is_none() && to != self.holder {
+            self.play = None;
+            self.wind_up(to);
+        }
+    }
+
+    /// `to` へ投げる構えに入る。違う人へ構えていたら、やり直す。
+    pub fn wind_up(&mut self, to: usize) {
+        if self.throw.as_ref().is_none_or(|t| t.to != to) {
+            self.throw = Some(Throw { to, since: 0.0 });
+        }
+    }
+
+    /// 構えている間の時間を進める。
+    pub fn wind(&mut self, dt: f64) {
+        if let Some(throw) = &mut self.throw {
+            throw.since += dt;
+        }
+    }
+
+    /// 構え終えていれば、投げる相手。
+    pub fn release(&mut self) -> Option<usize> {
+        let done = self.throw.take_if(|t| t.since >= PASS_OPEN);
+        done.map(|t| t.to)
+    }
+
+    /// 攻守が入れ替わって、`from` からこの並びへ走る。ボールは、今ある所から `taker` へ飛ばす。
+    pub fn enter(&mut self, from: [Point; PEOPLE], rush: [Rush; PEOPLE], taker: usize) {
+        let ball = self.flying.unwrap_or(self.squad.shown[self.holder]);
+        self.line_up(from, rush, taker);
+        self.flying = Some(flip(ball));
+    }
+
+    /// 得点の後、`thrower` がスローオフをするまで待つ。ボールと 6 人は、その間 restart.rs が動かす。
+    pub fn line_up(&mut self, from: [Point; PEOPLE], rush: [Rush; PEOPLE], thrower: usize) {
+        self.lose_ball();
+        self.holder = thrower;
+        self.feet = Default::default();
+        self.squad.enter(from, rush);
+    }
+
+    /// 6 人の足を進める。`v` は、今の速さ。
+    pub fn tread(&mut self, v: &[Point; PEOPLE], dt: f64) {
+        for (feet, v) in self.feet.iter_mut().zip(v) {
+            feet.tread(*v, dt);
+        }
+    }
+
+    /// 踏み切る足が着く前に、手が届いた守り。
+    pub fn reached(&self, foes: &[Point; PEOPLE]) -> Option<usize> {
+        let Some(Carry::ToShoot(run)) = &self.carry else {
+            return None;
+        };
+        run.since?;
+        if run.plant.is_some() {
+            return None;
+        }
+        let far = |w: usize| between(self.squad.shown[self.holder], foes[w]);
+        let near = (0..PEOPLE).min_by(|a, b| far(*a).total_cmp(&far(*b)))?;
+        (far(near) < REACH).then_some(near)
+    }
+
+    /// つかまれて、笛が鳴ったか。
+    pub fn stopped(&self) -> bool {
+        self.hold.as_ref().is_some_and(Hold::whistled)
+    }
+
+    /// 打つ人が、`by` につかまれた。`v` は、つかんだ人の勢い。
+    pub fn seize(&mut self, by: usize, v: Point) {
+        if let Some(Carry::ToShoot(run)) = self.carry.take() {
+            let again = self.play.take().map(|running| running.play);
+            self.hold = Some(Hold::new(by, [run.v, v], again));
+            self.throw = None;
+        }
+    }
+
+    /// 打ったボールを `runner` が拾いに行き、ほかの人は自分の所へ戻る。拾うまでは restart.rs が動かす。
+    pub fn win_back(&mut self, rush: [Rush; PEOPLE], runner: usize) {
+        self.lose_ball();
+        self.squad.regroup(rush);
+        self.hand_to(runner);
+    }
+
+    fn lose_ball(&mut self) {
+        (self.play, self.carry, self.shot, self.flying) = (None, None, None, None);
+        (self.throw, self.hold) = (None, None);
+        self.prints.clear();
+        self.held = 0.0;
+    }
+
+    /// `foes` は、守る人が今いる所。
+    pub fn step(&mut self, dt: f64, foes: &[Point; PEOPLE]) {
+        let crossing = self.squad.still_crossing();
+        if self.flying.is_none() && (crossing || self.squad.legs[self.holder].is_none()) {
+            self.held += dt;
+        }
+        self.wind(dt);
+        if crossing {
+            self.pass_up();
+        } else if self.play.is_some() {
+            self.play_on();
+        } else if self.throw.is_some()
+            || self.circulating && self.flying.is_none() && self.lines_up()
+        {
+            self.pass_around(None);
+        }
+        self.approach();
+        if let Some(next) = self.squad.run(dt) {
+            self.go(next);
+        }
+        if crossing {
+            let carrier = self.flying.is_none().then_some(self.holder);
+            self.squad.cross(self.squad.at, false, carrier, dt);
+        } else {
+            self.walk(dt, foes);
+        }
+        self.squad.head_for(self.squad.at, 2.0 * DASH, dt);
+        self.fly(dt);
+        self.leave_prints();
+    }
+
+    /// パスの途中なら、ボールは今ある所から向きを変える。
+    fn pass(&mut self, to: usize, steps: u8, shoot: bool) {
+        self.shot = None;
+        self.carry = Some(if shoot {
+            Carry::ToShoot(RunUp {
+                steps,
+                ..RunUp::default()
+            })
+        } else {
+            Carry::ToPass(Walk {
+                steps,
+                pace: None,
+                caught: None,
+            })
+        });
+        self.flying.get_or_insert(self.squad.shown[self.holder]);
+        self.hand_to(to);
+    }
+
+    /// 次に持つ人を決める。ボールは、その人のいる向きへ流れる。
+    pub fn hand_to(&mut self, to: usize) {
+        let at = &self.squad.at;
+        self.way = sign(at[to][0] - at[self.holder][0]).unwrap_or(self.way);
+        self.held = 0.0;
+        self.holder = to;
+    }
+
+    /// 今から構えれば、放すまでに、全員が並びの所に着くか。
+    fn lines_up(&self) -> bool {
+        (0..PEOPLE).all(|w| self.squad.left(w) <= PASS_OPEN)
+    }
+
+    /// 今から構えれば、放すまでに、決めた歩数を進み終えるか。
+    fn ready(&self) -> bool {
+        let stops = match &self.carry {
+            None => true,
+            Some(Carry::ToPass(walk)) => walk.left() <= PASS_OPEN,
+            Some(Carry::ToShoot(_)) => false,
+        };
+        let free = self.shot.is_none() && self.hold.is_none();
+        self.held >= THROW - PASS_OPEN && stops && free
+    }
+
+    /// 仕掛ける前は、来た向きのまま隣のバックへ流し、端まで行ったら返す。これで守りがボールの側へ寄る。
+    /// ポストとサイドへは出さない。ただし `first`（次の動きを始める人）には、どこにいても回す。
+    /// 走って上がる途中で、すぐ横に並んだ人は飛ばす。
+    fn neighbour(&self, first: Option<usize>) -> Option<usize> {
+        let goals = self.squad.goals();
+        let shown = &self.squad.shown;
+        let mut line: Vec<usize> = (0..PEOPLE)
+            .filter(|w| {
+                *w == self.holder
+                    || between(shown[*w], shown[self.holder]) > IN_REACH
+                        && (Some(*w) == first || !(is_pivot(goals[*w]) || is_wide(goals[*w])))
+            })
+            .collect();
+        line.sort_by(|a, b| goals[*a][0].total_cmp(&goals[*b][0]));
+        let i = line.iter().position(|w| *w == self.holder)?;
+        let (before, after) = (i.checked_sub(1), i.checked_add(1));
+        let (on, back) = if self.way > 0.0 {
+            (after, before)
+        } else {
+            (before, after)
+        };
+        let at = |i: Option<usize>| line.get(i?).copied();
+        at(on).or(at(back))
+    }
+
+    fn pass_around(&mut self, first: Option<usize>) {
+        if self.throw.is_none()
+            && self.ready()
+            && let Some(to) = self.neighbour(first)
+        {
+            self.wind_up(to);
+        }
+        if let Some(to) = self.release() {
+            self.pass(to, self.paces, false);
+        }
+    }
+
+    /// 走って上がる間も、パス回しと同じ隣へ出す。決まった動きは、並んでから始める。
+    fn pass_up(&mut self) {
+        let first = self.play.as_ref().map(|play| play.steps[0].from);
+        if self.throw.is_none()
+            && self.flying.is_none()
+            && self.held >= CARRY_UP - PASS_OPEN
+            && let Some(to) = self.neighbour(first)
+        {
+            self.wind_up(to);
+        }
+        if let Some(to) = self.release() {
+            self.pass(to, 0, false);
+        }
+    }
+
+    /// 始める人にボールが来るまでは、パスを回して待つ。
+    /// 次のパスは、出す人が歩数を進み終え、受ける人が着くのと同じ頃に届くように放す。
+    fn play_on(&mut self) {
+        let Some(play) = &self.play else { return };
+        if self.flying.is_some() || (play.next == 0 && !self.lines_up()) {
+            return;
+        }
+        let Some(step) = play.steps.get(play.next).cloned() else {
+            if !self.squad.moving() && !matches!(self.carry, Some(Carry::ToShoot(_))) {
+                self.play = None;
+            }
+            return;
+        };
+        let elsewhere = self.throw.as_ref().is_some_and(|t| t.to != step.to);
+        if self.holder != step.from || elsewhere {
+            self.pass_around(Some(step.from));
+            return;
+        }
+        let next = play.steps.get(play.next + 1).map(|s| s.to);
+        let hand = self.squad.shown[step.from];
+        let leg = self.squad.legs[step.to].as_ref();
+        let flight = leg.map_or(0.0, |leg| between(hand, leg.to) / PASS);
+        if self.ready() && self.squad.left(step.to) <= flight + PASS_OPEN {
+            self.wind_up(step.to);
+        }
+        if self.release().is_none() {
+            return;
+        }
+        self.pass(step.to, step.carry, step.shoot);
+        let was = self.squad.place;
+        for &(w, whose) in &step.runs {
+            // 場所を入れ替わる 2 人のうち、次に受ける人が、助走を兼ねて後ろを回る。
+            let gait = if Some(w) == next {
+                let swaps = step.runs.iter().any(|(_, to)| *to == was[w]);
+                Gait::to_receive(if swaps { BEHIND } else { 0.0 })
+            } else {
+                Gait::to_stop(DASH)
+            };
+            self.squad.send(w, whose, gait);
+        }
+        if let Some(play) = &mut self.play {
+            play.next += 1;
+        }
+    }
+
+    /// 受ける人が、どの速さでどこへ向かうか。走り込む人は、走ってきた勢いのまま。
+    /// ほかの人は、次に出す人の方へ体を向けながら歩く。次が決まっていなければ、その場で受ける。
+    fn approach(&mut self) {
+        let leg = self.squad.legs[self.holder].as_ref();
+        let running = leg.map(|leg| leg.receiving().then_some((RUN_IN, leg.dir)));
+        let steps = match &mut self.carry {
+            Some(Carry::ToShoot(run)) => {
+                if let Some(leg) = leg {
+                    run.v = leg.dir.map(|d| d * RUN_IN);
+                }
+                return;
+            }
+            Some(Carry::ToPass(walk)) if walk.pace.is_none() => walk.steps,
+            _ => return,
+        };
+        let pace = running.unwrap_or_else(|| {
+            let step = self.play.as_ref().and_then(|p| p.steps.get(p.next));
+            let to = match step {
+                Some(step) if step.from == self.holder => Some(step.to),
+                Some(step) => self.neighbour(Some(step.from)),
+                None if self.circulating => self.neighbour(None),
+                None => None,
+            };
+            let to = to.filter(|_| steps > 0)?;
+            let there = self.squad.legs[to]
+                .as_ref()
+                .map_or(self.squad.at[to], |l| l.to);
+            Some((WALK, heading(self.squad.at[self.holder], there)))
+        });
+        if let Some(Carry::ToPass(walk)) = &mut self.carry {
+            walk.pace = Some(pace.unwrap_or((0.0, [0.0; 2])));
+        }
+    }
+
+    /// 歩いている人を進める。ボールを持たない人は、今の所へ戻る。
+    fn walk(&mut self, dt: f64, foes: &[Point; PEOPLE]) {
+        let homes = self.squad.goals();
+        for (w, home) in homes.into_iter().enumerate() {
+            if self.squad.legs[w].is_none() && w != self.holder {
+                let at = &mut self.squad.at[w];
+                let m = (WALK * dt).min(between(*at, home));
+                *at = ahead(*at, heading(*at, home), m);
+            }
+        }
+        if self.shot.is_some() {
+            self.follow_through(dt, foes);
+            return;
+        }
+        if let Some(hold) = &mut self.hold {
+            hold.step(dt, &mut self.squad.at[self.holder]);
+            return;
+        }
+        if self.squad.legs[self.holder].is_some() {
+            return;
+        }
+        let at = &mut self.squad.at[self.holder];
+        let caught = self.flying.is_none();
+        match &mut self.carry {
+            Some(Carry::ToPass(walk)) => walk.on(dt, at, caught, foes),
+            Some(Carry::ToShoot(run)) => {
+                let feet = &self.feet[self.holder];
+                if let Some(shot) = run.on(dt, at, caught, foes, feet, self.aim) {
+                    (self.shot, self.carry, self.throw) = (Some(shot), None, None);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// 跳んでいる間は同じ速さで進み、着地してから（床からなら、放してから）だんだん止まる。
+    fn follow_through(&mut self, dt: f64, foes: &[Point; PEOPLE]) {
+        let Some(shot) = &mut self.shot else { return };
+        let at = &mut self.squad.at[self.holder];
+        shot.t += dt;
+        let from = shot.landing.unwrap_or(0.0);
+        let slow = 1.0 - ((shot.t - from) / (shot.halt - from)).clamp(0.0, 1.0);
+        if shot.landing.is_none() {
+            shot.v = clear(*at, shot.v, foes).map(|d| d * length(shot.v));
+        }
+        let next = ahead(*at, shot.v, dt * slow);
+        if shot.landing.is_some() || out(next) >= GOAL_AREA {
+            *at = next;
+        }
+    }
+
+    /// 決まった動きでは、受ける人が着く所へまっすぐ飛ばす。着くのと同じ頃に届くように放している。
+    fn fly(&mut self, dt: f64) {
+        let Some(ball) = self.flying else { return };
+        let started = self.play.as_ref().is_some_and(|play| play.next > 0);
+        let leg = self.squad.legs[self.holder].as_ref().filter(|_| started);
+        let goal = leg.map_or(self.squad.shown[self.holder], |leg| leg.to);
+        let gone = PASS * dt / between(ball, goal);
+        self.flying = (gone < 1.0).then(|| mix(ball, goal, gone));
+    }
+
+    fn leave_prints(&mut self) {
+        if self.shot.is_some() || self.hold.is_some() {
+            return;
+        }
+        match &self.carry {
+            None => self.prints.clear(),
+            Some(Carry::ToShoot(run)) => self.prints.clone_from(&run.marks),
+            Some(Carry::ToPass(walk)) => {
+                if let (Some((from, _)), Some((speed, dir))) = (walk.caught, walk.pace) {
+                    let gone = between(from, self.squad.at[self.holder]);
+                    let marks = (1..=MOST_STEPS).map(|n| f64::from(n) * stride(speed));
+                    let reached = marks.filter(|m| speed > 0.0 && gone > *m - 0.01);
+                    self.prints = reached.map(|m| ahead(from, dir, m)).collect();
+                }
+            }
+        }
+    }
+}
+
+impl Walk {
+    /// 決めた歩数を進み終えるまでの秒数。
+    fn left(&self) -> f64 {
+        match (self.caught, self.pace) {
+            (Some((_, left)), Some((speed, _))) if left > 0.0 => left / speed,
+            _ => 0.0,
+        }
+    }
+
+    /// 決めた歩数だけ、受けたときの速さのまま進む。
+    fn on(&mut self, dt: f64, at: &mut Point, caught: bool, foes: &[Point; PEOPLE]) {
+        let Some((speed, dir)) = self.pace else {
+            return;
+        };
+        let steps = if speed > 0.0 { self.steps } else { 0 };
+        if caught && self.caught.is_none() {
+            self.caught = Some((*at, f64::from(steps) * stride(speed)));
+        }
+        let left = self.caught.map_or(f64::INFINITY, |(_, left)| left);
+        if speed == 0.0 || left == 0.0 {
+            return;
+        }
+        let m = (speed * dt).min(left);
+        let to = ahead(*at, dir, m);
+        // 守る人にぶつかる手前と、6m ラインの手前では、歩数が残っていても止まる。
+        let near = nearest(to, foes);
+        let blocked = (near < GUARD && near < nearest(*at, foes)) || out(to) < GOAL_AREA;
+        if !blocked {
+            *at = to;
+        }
+        if let Some((_, left)) = &mut self.caught {
+            *left = if blocked { 0.0 } else { *left - m };
+        }
+    }
+}
+
+impl RunUp {
+    /// パスが放された瞬間に走り出し、次に踏み切る足が着くまで待てなくなったら打つ。
+    /// あまり進まず、守りが離れているうちなら床から、ほかは、踏み切る足が着いたときに跳んで打つ。
+    fn on(
+        &mut self,
+        dt: f64,
+        at: &mut Point,
+        caught: bool,
+        foes: &[Point; PEOPLE],
+        feet: &Feet,
+        aim: Aim,
+    ) -> Option<Shot> {
+        let p = *at;
+        let speed = RUN_IN.min(length(self.v) + SPEED_UP * dt);
+        if caught {
+            self.since = Some(self.since.unwrap_or(0.0) + dt);
+        }
+        let next = ahead(p, self.v, dt);
+        if let Some(since) = self.since {
+            let near = nearest(p, foes);
+            if feet.landed.is_some() {
+                self.marks.push(p);
+            }
+            let wait = 2.0 * beat(length(self.v));
+            let closing = self.near.map_or(0.0, |was| (was - near) / dt);
+            self.near = Some(near);
+            let caught_up = near - closing.max(0.0) * wait < REACH;
+            let used_up = self.marks.len() + 2 > usize::from(self.steps);
+            let over = out(ahead(p, self.v, wait + jump::PLANT_TO_TAKEOFF)) < GOAL_AREA;
+            if self.plant.is_none() && (caught_up || used_up || over) {
+                let jumps = self.ran >= FLOOR_RUN || near <= FLOOR_AWAY;
+                let ready = if jumps {
+                    since >= GATHER - jump::PLANT_TO_TAKEOFF && feet.can_take_off()
+                } else {
+                    since >= FLOOR_THROW - FRONT_FOOT
+                };
+                self.plant = ready.then_some((jumps, since));
+            }
+            match self.plant {
+                Some((true, at)) if since >= at + jump::PLANT_TO_TAKEOFF => {
+                    let v = clear(p, self.v, foes).map(|d| d * KEPT * length(self.v));
+                    return Some(Shot::new(p, v, true, aim));
+                }
+                Some((false, at)) if since >= at + FRONT_FOOT => {
+                    return Some(Shot::new(p, self.v, false, aim));
+                }
+                _ => {}
+            }
+            if caught {
+                self.ran += length(self.v) * dt;
+            }
+        }
+        self.v = clear(p, self.v, foes).map(|d| d * speed);
+        if out(next) >= GOAL_AREA {
+            *at = next;
+        }
+        None
+    }
+}
+
+impl Shot {
+    fn new(from: Point, v: Point, jumps: bool, aim: Aim) -> Self {
+        let far = if from[0] > 0.0 { -1.0 } else { 1.0 };
+        let aim = aim.on_line(far);
+        let (release, landing, halt, [front, right, high]) = if jumps {
+            let landing = jump::TAKEOFF_TO_LANDING;
+            let release = jump::TAKEOFF_TO_RELEASE;
+            (release, Some(landing), landing + JUMP_HALT, HAND_JUMPING)
+        } else {
+            (0.0, None, FLOOR_HALT, HAND_STANDING)
+        };
+        let to = [aim[0], aim[1]];
+        let body = ahead(from, v, release);
+        // ここの座標は、コートを鏡に映した向きなので、前から右へは反時計回り。
+        let way = heading(body, to);
+        let hand = ahead(ahead(body, way, front), [-way[1], way[0]], right);
+        Shot {
+            t: 0.0,
+            v,
+            far,
+            from: [hand[0], hand[1], high],
+            aim,
+            release,
+            landing,
+            arrives: release + between(hand, to) / SHOT,
+            halt,
+            block: None,
+            off: None,
+            ended: None,
+        }
+    }
+
+    /// 放してからのボールの所。
+    pub fn ball(&self, t: f64) -> Point3 {
+        match &self.off {
+            Some(off) if t > off.met.at => off.met.path.at(t - off.met.at),
+            _ => self.towards(self.aim, t),
+        }
+    }
+
+    /// 今、踏み切ったところか。
+    pub fn just_left(&self) -> bool {
+        self.t == 0.0 && self.landing.is_some()
+    }
+
+    /// この `dt` 秒の間で、ボールが飛んでいた始めと終わり。飛んでいなければ、終わりが始めより前になる。
+    pub fn flew(&self, dt: f64) -> [f64; 2] {
+        [(self.t - dt).max(self.release), self.t.min(self.arrives)]
+    }
+
+    /// 守りに当たったか、何にも当たらずにゴールラインまで来たなら、終わる。
+    pub fn end(&mut self) {
+        if self.ended.is_some() {
+            return;
+        }
+        let how = if self.aim[0].abs() > HALF_GOAL {
+            How::Out
+        } else {
+            How::Goal
+        };
+        self.ended = match &self.off {
+            Some(off) => off.ended(self.t),
+            None => (self.t >= self.arrives).then_some(Ended {
+                at: self.arrives,
+                point: self.aim,
+                how,
+            }),
+        };
+    }
+
+    /// 同じ速さで `to` へ打ったときの、ボールの所。
+    pub fn towards(&self, to: Point3, t: f64) -> Point3 {
+        let total = self.arrives - self.release;
+        let gone = ((t - self.release) / total).clamp(0.0, 1.0);
+        fly(self.from, to, total, gone)
+    }
+}
+
+fn nearest(p: Point, foes: &[Point; PEOPLE]) -> f64 {
+    foes.iter()
+        .fold(f64::INFINITY, |near, f| near.min(between(p, *f)))
+}
+
+/// 打つ人が向かう向き。ゴールの中央へまっすぐ。前に守る人がいれば、その人から BESIDE だけ離れて脇を通る。
+fn clear(p: Point, v: Point, foes: &[Point; PEOPLE]) -> Point {
+    let straight = heading(p, [0.0; 2]);
+    let turn = |a: Point, b: Point| a[0] * b[1] - a[1] * b[0];
+    let front = foes.iter().filter(|f| {
+        let to = heading(p, **f);
+        to[0] * straight[0] + to[1] * straight[1] > 0.5
+    });
+    let Some(foe) = front.min_by(|a, b| between(p, **a).total_cmp(&between(p, **b))) else {
+        return straight;
+    };
+    let to = heading(p, *foe);
+    let need = (BESIDE / between(p, *foe)).min(1.0).asin();
+    if turn(to, straight).asin().abs() >= need {
+        return straight;
+    }
+    // 走ってきた勢いのある側へよける。止まっていたなら、コートの中央の側へ。
+    let side = sign(turn(to, v)).or_else(|| sign(turn(to, [-p[0], 0.0])));
+    let (sin, cos) = (need * side.unwrap_or(1.0)).sin_cos();
+    [to[0] * cos - to[1] * sin, to[0] * sin + to[1] * cos]
+}

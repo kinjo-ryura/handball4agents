@@ -1,0 +1,382 @@
+//! 片方のチームの 6 人。攻めと守りに共通の、並びの切り替えと、所から所への移り方。
+
+use std::array::from_fn;
+
+use super::loose::CLEAR;
+use super::place::{Point, ahead, between, dot, edge, heading, length, mix, skirt, to_court};
+use crate::formation::{Formation, Formations, PEOPLE};
+
+/// 並びを切り替えるときと、守る人が動くときの速さ（m/秒。仮の値）。
+pub const RUN: f64 = 3.0;
+/// 攻守が入れ替わって、反対のゴールへ戻る人の走り方。得点した側が戻る速さの、実測の中央値。
+pub const CROSS: Pace = Pace {
+    top: 5.0,
+    speed_up: 3.0,
+    ease: 1.0,
+};
+/// 逆へ走り出す前に、それまでの勢いを止める強さ（m/秒²。仮の値）。
+const STOP: f64 = 8.5;
+/// 決まった動きで、ボールを持たずに走る速さ（m/秒。仮の値）。
+pub const DASH: f64 = 5.0;
+/// 走り込んで受ける人の、受けるときの速さ（m/秒）と、その速さになるまでの加速（m/秒²）。どちらも仮の値。
+pub const RUN_IN: f64 = 4.0;
+pub const SPEED_UP: f64 = 5.0;
+/// 走り込む人が、その速さになるまでの時間（秒）と、進む長さ（m）。
+const RUSH_TIME: f64 = RUN_IN / SPEED_UP;
+const RUSH: f64 = RUN_IN * RUSH_TIME / 2.0;
+/// 走っていた人が、着いたとみなす近さ（m）。
+const ARRIVED: f64 = 0.1;
+/// 順に切り替えるとき、並びに着いてから止まっている時間（秒）。
+const PAUSE: f64 = 1.0;
+
+/// 人は、左（守る人から見て）から並べた番号で指す。
+pub struct Squad {
+    /// 図で直すと、ここが変わる。
+    pub data: Formations,
+    pub who: [String; PEOPLE],
+    pub current: usize,
+    /// 並びを順に切り替え続けるか。
+    pub cycling: bool,
+    rest: f64,
+    pub dragged: Option<usize>,
+    /// シュートが終わったか攻守が入れ替わって、並びの所へ走っている間か。着いた人から終わる。
+    pub crossing: [bool; PEOPLE],
+    /// 並びと決まった動きが決める所。
+    pub at: [Point; PEOPLE],
+    /// 今いる所。攻めは `at` のまま、守りは相手へ寄った後の所。
+    pub shown: [Point; PEOPLE],
+    /// 今動いている人の道のり。
+    pub legs: [Option<Leg>; PEOPLE],
+    /// その人が今、誰の所にいるか。決まった動きで入れ替わる。
+    pub place: [usize; PEOPLE],
+    /// 並びの所へ走る人と、相手へ寄る守りの勢い。
+    pub rush: [Rush; PEOPLE],
+}
+
+impl Squad {
+    /// `data` は、formation::parse を通したもの。
+    pub fn new(data: Formations) -> Self {
+        let spots = &data.formations[0].spots;
+        let mut names: Vec<_> = spots.iter().collect();
+        names.sort_by(|a, b| b.1[1].total_cmp(&a.1[1]));
+        let at = from_fn(|w| to_court(*names[w].1));
+        Squad {
+            who: from_fn(|w| names[w].0.clone()),
+            data,
+            current: 0,
+            cycling: false,
+            rest: 0.0,
+            dragged: None,
+            crossing: [false; PEOPLE],
+            at,
+            shown: at,
+            legs: from_fn(|_| None),
+            place: from_fn(|w| w),
+            rush: [Rush::default(); PEOPLE],
+        }
+    }
+
+    pub fn index(&self, name: &str) -> Result<usize, String> {
+        let found = self.who.iter().position(|w| w == name);
+        found.ok_or_else(|| format!("{name} がいません"))
+    }
+
+    pub fn formation(&self) -> &Formation {
+        &self.data.formations[self.current]
+    }
+
+    pub fn formation_mut(&mut self) -> &mut Formation {
+        &mut self.data.formations[self.current]
+    }
+
+    pub fn formation_named(&self, name: &str) -> Result<usize, String> {
+        let all = &self.data.formations;
+        let found = all.iter().position(|f| f.name == name);
+        found.ok_or_else(|| format!("並び {name} がありません"))
+    }
+
+    /// 今の並びの、立つ所。
+    pub fn spots(&self) -> [[f64; 2]; PEOPLE] {
+        let spots = &self.formation().spots;
+        from_fn(|w| spots[&self.who[w]])
+    }
+
+    /// 動いている人が着く所。
+    pub fn goals(&self) -> [Point; PEOPLE] {
+        let spots = self.spots();
+        self.place.map(|whose| to_court(spots[whose]))
+    }
+
+    pub fn still_crossing(&self) -> bool {
+        self.crossing.contains(&true)
+    }
+
+    pub fn moving(&self) -> bool {
+        self.legs.iter().any(Option::is_some)
+    }
+
+    /// 走っている人が着くまでの秒数。
+    pub fn left(&self, w: usize) -> f64 {
+        self.legs[w].as_ref().map_or(0.0, |leg| leg.time - leg.t)
+    }
+
+    /// `w` を、今の並びで `whose` の立つ所へ動かす。
+    pub fn send(&mut self, w: usize, whose: usize, gait: Gait) {
+        self.place[w] = whose;
+        let to = to_court(self.spots()[whose]);
+        self.legs[w] = Some(Leg::new(self.at[w], to, gait));
+    }
+
+    /// 並びを切り替える。全員が、自分の名前の所へ戻る。
+    pub fn go(&mut self, formation: usize) {
+        self.current = formation;
+        for w in 0..PEOPLE {
+            self.send(w, w, Gait::to_stop(RUN));
+        }
+    }
+
+    pub fn cycle(&mut self) {
+        self.cycling = !self.cycling;
+        self.rest = 0.0;
+    }
+
+    /// 攻守が入れ替わって、相手だった 6 人が、今いる所（`from`）と勢い（`rush`）から、この並びへ走る。
+    pub fn enter(&mut self, from: [Point; PEOPLE], rush: [Rush; PEOPLE]) {
+        self.shown = from;
+        self.place = from_fn(|w| w);
+        self.regroup(rush);
+    }
+
+    /// 今いる所と勢い（`rush`）から、それぞれの所へ走る。入れ替わった人は、入れ替わった所へ。
+    pub fn regroup(&mut self, rush: [Rush; PEOPLE]) {
+        self.rush = rush;
+        self.dragged = None;
+        self.legs = from_fn(|_| None);
+        self.rest = 0.0;
+        self.crossing = [true; PEOPLE];
+        self.at = self.goals();
+    }
+
+    /// 道のりを進める。順に切り替えていて、次の並びへ移る時なら、それを返す。
+    pub fn run(&mut self, dt: f64) -> Option<usize> {
+        if self.moving() {
+            for (slot, at) in self.legs.iter_mut().zip(&mut self.at) {
+                let Some(leg) = slot else { continue };
+                leg.t += dt;
+                *at = leg.at();
+                if leg.t >= leg.time {
+                    *slot = None;
+                }
+            }
+            if !self.moving() {
+                self.rest = 0.0;
+            }
+            return None;
+        }
+        if !self.cycling || self.still_crossing() {
+            return None;
+        }
+        self.rest += dt;
+        (self.rest > PAUSE).then(|| (self.current + 1) % self.data.formations.len())
+    }
+
+    /// 行き先が変わっても飛ばないよう、今いる所から `speed` でまっすぐ向かう。
+    pub fn head_for(&mut self, goals: [Point; PEOPLE], speed: f64, dt: f64) {
+        for (w, (shown, goal)) in self.shown.iter_mut().zip(goals).enumerate() {
+            let long = between(*shown, goal);
+            if !self.crossing[w] && long > 0.0 {
+                *shown = mix(*shown, goal, (speed * dt / long).min(1.0));
+            }
+        }
+    }
+
+    /// 反対のゴールの前の `goals` へ走る。`keep_out` なら、スローオフの円の中を通らない。
+    /// ボールを持つ `carrier` は、勢いで線を越えそうなら、向きを変える前に止まる。
+    pub fn cross(
+        &mut self,
+        goals: [Point; PEOPLE],
+        keep_out: bool,
+        carrier: Option<usize>,
+        dt: f64,
+    ) {
+        for (w, goal) in goals.into_iter().enumerate() {
+            if !self.crossing[w] {
+                continue;
+            }
+            let shown = &mut self.shown[w];
+            let dir = if keep_out {
+                skirt(*shown, goal)
+            } else {
+                heading(*shown, goal)
+            };
+            let rush = &mut self.rush[w];
+            if carrier == Some(w) && !stops_inside(*shown, rush.v) {
+                rush.brake(shown, dt);
+            } else {
+                rush.on(shown, dir, between(*shown, goal), CROSS, dt);
+            }
+            self.crossing[w] = between(*shown, goal) > ARRIVED;
+        }
+    }
+}
+
+/// 長く走るときの走り方（m と秒）。
+#[derive(Debug, Clone, Copy)]
+pub struct Pace {
+    pub top: f64,
+    /// 速くなる強さと、着く前に緩める強さ。
+    pub speed_up: f64,
+    pub ease: f64,
+}
+
+/// 走る人の勢い。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Rush {
+    pub v: Point,
+    /// 走り出すまでの残り（秒）。宙にいる間なら、それまでの勢いのまま進む。
+    pub wait: f64,
+}
+
+impl Rush {
+    /// `dir` へ向かって、残り `long` を走る。逆へ動いていたか、着いていたら、まず止まる。
+    pub fn on(&mut self, at: &mut Point, dir: Point, long: f64, pace: Pace, dt: f64) {
+        if self.wait > 0.0 {
+            self.wait -= dt;
+        } else {
+            let speed = pace.top.min((2.0 * pace.ease * long).sqrt());
+            let change: Point = from_fn(|i| dir[i] * speed - self.v[i]);
+            let most = if long == 0.0 || dot(self.v, dir) < 0.0 {
+                STOP
+            } else {
+                pace.speed_up.max(pace.ease)
+            };
+            let part = (most * dt / length(change).max(1e-9)).min(1.0);
+            self.v = from_fn(|i| self.v[i] + change[i] * part);
+        }
+        *at = ahead(*at, self.v, dt);
+    }
+
+    /// 向きを変えずに止まる。
+    fn brake(&mut self, at: &mut Point, dt: f64) {
+        let part = (STOP * dt / length(self.v).max(1e-9)).min(1.0);
+        self.v = self.v.map(|v| v * (1.0 - part));
+        *at = ahead(*at, self.v, dt);
+    }
+}
+
+/// `at` を `v` で走る人が、今から止まれば、足がコートの線もゴールエリアの縁も越えないか。
+/// もう縁のすぐそばにいる人は、それより近づかなければよい。
+pub fn stops_inside(at: Point, v: Point) -> bool {
+    let there = ahead(at, v, length(v) / (2.0 * STOP));
+    edge(there) >= edge(at).min(CLEAR) - 1e-6
+}
+
+/// 所から所への移り方。
+#[derive(Debug, Clone, Copy)]
+pub struct Gait {
+    speed: f64,
+    /// ゴールから遠い側へ、弧でふくらむ大きさ（m）。0 ならまっすぐ。
+    behind: f64,
+    /// 着くときに止まらず、RUN_IN の速さのまま受ける。
+    receiving: bool,
+}
+
+impl Gait {
+    /// 平均 `speed` で走り、着くと止まる。
+    pub fn to_stop(speed: f64) -> Self {
+        Gait {
+            speed,
+            behind: 0.0,
+            receiving: false,
+        }
+    }
+
+    /// RUN_IN まで速くなって、そのまま着く。
+    pub fn to_receive(behind: f64) -> Self {
+        Gait {
+            speed: RUN_IN,
+            behind,
+            receiving: true,
+        }
+    }
+}
+
+/// 道を刻む数。
+const PARTS: usize = 20;
+
+/// 1 人の道のり。
+#[derive(Debug, Clone)]
+pub struct Leg {
+    from: Point,
+    pub to: Point,
+    gait: Gait,
+    /// 刻んだ所までの、始めからの長さ（m）。
+    marks: [f64; PARTS + 1],
+    time: f64,
+    t: f64,
+    /// 着くときの向き。
+    pub dir: Point,
+}
+
+impl Leg {
+    fn new(from: Point, to: Point, gait: Gait) -> Self {
+        let mut leg = Leg {
+            from,
+            to,
+            gait,
+            marks: [0.0; PARTS + 1],
+            time: 0.0,
+            t: 0.0,
+            dir: [0.0; 2],
+        };
+        for n in 1..=PARTS {
+            leg.marks[n] = leg.marks[n - 1] + between(leg.on(n as f64 - 1.0), leg.on(n as f64));
+        }
+        let long = leg.marks[PARTS];
+        leg.time = if !gait.receiving {
+            long / gait.speed
+        } else if long < RUSH {
+            (2.0 * long / SPEED_UP).sqrt()
+        } else {
+            RUSH_TIME + (long - RUSH) / RUN_IN
+        };
+        leg.dir = heading(leg.on(PARTS as f64 - 1.0), to);
+        leg
+    }
+
+    /// 道の、`part` 番目に刻んだ所。
+    fn on(&self, part: f64) -> Point {
+        let s = part / PARTS as f64;
+        let [x, y] = mix(self.from, self.to, s);
+        [x, y + self.gait.behind * 4.0 * s * (1.0 - s)]
+    }
+
+    pub fn receiving(&self) -> bool {
+        self.gait.receiving
+    }
+
+    /// 今いる所。
+    fn at(&self) -> Point {
+        let (t, long) = (self.t, self.marks[PARTS]);
+        if t >= self.time {
+            return self.to;
+        }
+        let gone = if !self.gait.receiving {
+            long * ease(t / self.time)
+        } else if t < RUSH_TIME {
+            SPEED_UP * t * t / 2.0
+        } else {
+            RUSH + RUN_IN * (t - RUSH_TIME)
+        };
+        let Some(n) = self.marks.iter().position(|m| *m > gone) else {
+            return self.to;
+        };
+        let (a, b) = (self.marks[n - 1], self.marks[n]);
+        self.on(n as f64 - 1.0 + (gone - a) / (b - a))
+    }
+}
+
+/// ゆっくり動き出して、ゆっくり止まる。
+fn ease(s: f64) -> f64 {
+    s * s * (3.0 - 2.0 * s)
+}

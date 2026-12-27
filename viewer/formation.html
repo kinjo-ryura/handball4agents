@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>並び</title>
+<style>
+__PARTS_CSS__
+  svg { user-select: none; }
+  #items { display: grid; grid-template-columns: repeat(auto-fit, minmax(116px, 1fr)); gap: 6px; }
+  #items .wide { grid-column: span 2; }
+  #now { display: block; min-height: 1.4em; margin-top: 6px; }
+  .act { text-align: center; white-space: pre; }
+  .who { cursor: grab; }
+  .keeper { pointer-events: none; }
+  .ball { fill: #f2c21a; stroke: #1c2733; stroke-width: .05; pointer-events: none; }
+  #sticks iframe { position: absolute; width: 100%; height: 100%; border: 0; }
+  @media (max-width: 700px) { #items { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  /* 棒人形の画面（body.sticks）と、駒の画面。図の下の項目は共通で、片方だけで使うものを隠す。 */
+  .sticks small { color: inherit !important; } /* 棒人形の色とは別なので */
+  .sticks :is(svg, h1, .dots-only, #now:empty), body:not(.sticks) :is(#sticks, .sticks-only) { display: none; }
+  .who text { font-size: .44px; fill: #fff; text-anchor: middle; dominant-baseline: central; }
+</style>
+<h1></h1>
+<div id="stage">
+  <svg aria-label="真上から見たコート。左右がゴール"></svg>
+  <div id="sticks"></div>
+</div>
+<div id="bar">
+  <div id="items"></div>
+  <span id="now"></span>
+</div>
+<script type="application/json" id="data">__FORMATIONS__</script>
+<script type="text/plain" id="wasm">__WASM__</script>
+<script type="module">
+__PARTS_JS__
+// ここは、描くことと操作だけ。動きの計算は src/dots、入口は src/page.rs。
+const { teams, moves } = JSON.parse(document.getElementById('data').textContent);
+const $ = (id) => document.getElementById(id);
+const svg = document.querySelector('svg');
+document.querySelector('h1').textContent = document.title = teams.map((t) => t.title).join('・');
+
+const module = await WebAssembly.compile(Uint8Array.from(atob($('wasm').textContent), (c) => c.charCodeAt(0)));
+const load = async () => (await WebAssembly.instantiate(module)).exports;
+function call(made, name, input) {
+  let given = input === undefined ? [] : [input];
+  if (typeof input === 'string') {
+    const bytes = new TextEncoder().encode(input);
+    const at = made.room(bytes.length);
+    new Uint8Array(made.memory.buffer, at, bytes.length).set(bytes);
+    given = [at, bytes.length];
+  }
+  const out = made[name](...given);
+  const [ok, length] = new Uint32Array(made.memory.buffer.slice(out, out + 8));
+  const text = new TextDecoder().decode(new Uint8Array(made.memory.buffer, out + 8, length));
+  if (!ok) throw new Error(text);
+  return text;
+}
+const floor = await load();
+// 図に描くもの。駒を動かすたびに替わる。
+let view = JSON.parse(call(floor, 'open', $('data').textContent));
+
+function el(parent, name, attrs) {
+  const e = document.createElementNS('http://www.w3.org/2000/svg', name);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  parent.append(e);
+  return e;
+}
+
+// 所はコートの座標（単位は m）。図は、長さを横に、y の大きい側を上に描く。
+const LENGTH = 40;
+const flipped = ([x, y]) => [x, 20 - y];
+const place = (e, p) => e.setAttribute('transform', `translate(${flipped(p).join(' ')})`);
+
+const red = { fill: 'none', stroke: '#c0453a', 'stroke-width': 0.05 };
+const reach = Math.sqrt(81 - 8.5 * 8.5);
+// 守りだけなら、片方のゴールの前だけを見せる。
+const halves = teams[1] ? ['matrix(0 -1 1 0 0 10)', 'matrix(0 1 -1 0 40 10)'] : ['matrix(0 -1 1 0 0 10)'];
+svg.setAttribute('viewBox', `-1.4 -.6 ${halves.length * 20 + (teams[1] ? 2.8 : 2)} 21.2`);
+for (const transform of halves) {
+  const half = el(svg, 'g', { transform });
+  el(half, 'rect', { x: -10, y: 0, width: 20, height: 20, fill: '#fff' });
+  el(half, 'path', { d: 'M-10 20V0H10V20Z', ...red });
+  el(half, 'path', { d: 'M-1.5 0V-1H1.5V0', ...red, 'stroke-width': 0.1 });
+  el(half, 'path', { d: 'M-7.5 0A6 6 0 0 0 -1.5 6H1.5A6 6 0 0 0 7.5 0', ...red });
+  el(half, 'path', { d: `M-10 ${reach}A9 9 0 0 0 -1.5 9H1.5A9 9 0 0 0 10 ${reach}`, ...red, 'stroke-dasharray': '.15 .15' });
+  el(half, 'path', { d: 'M-.5 7H.5', ...red });
+}
+
+if (teams[1]) el(svg, 'circle', { cx: 20, cy: 10, r: 2, ...red });
+
+const COLORS = ['#1f6fd1', '#d2661c'];
+const slider = (parent, text, range, oninput) => {
+  const label = document.createElement('label');
+  const input = Object.assign(document.createElement('input'), { type: 'range', ...range });
+  const value = document.createElement('output');
+  input.oninput = () => oninput(Number(input.value));
+  label.append(`${text} `, input, value);
+  parent.append(label);
+  return { input, value };
+};
+const only = (screen, e) => { e.classList.add(`${screen}-only`); return e; };
+const line = (l, a, b) => {
+  const [[x1, y1], [x2, y2]] = [a, b].map(flipped);
+  for (const [k, v] of Object.entries({ x1, y1, x2, y2 })) l.setAttribute(k, v);
+};
+
+// 操作を伝えて、すぐ描く。できる操作は src/dots/mod.rs の Order。
+const order = (what) => draw(JSON.parse(call(floor, 'order', JSON.stringify(what))));
+const inSticks = () => document.body.classList.contains('sticks');
+// 並びを切り替える。棒人形の画面なら、切り替わる所から棒人形で見せる。
+const act = (what) => inSticks() ? foresee(what) : order(what);
+
+// 操作の後の動きを、終わるまで先に計算して、棒人形で再生する。続けて呼ぶと、前の動きの終わりから始まる。
+const foresee = (what, name) => showSticks(() => call(floor, 'foresee', JSON.stringify(what)), name);
+
+// 項目は、作った順に並ぶ。
+const items = $('items');
+const move = teams[1] && choice(items, '動き');
+move?.b.classList.add('wide');
+let back = false;
+const round = teams[1] && item(items, '返しの攻め', () => { back = !back; draw(view); });
+
+const sight = el(svg, 'g', {}), watch = el(svg, 'g', {}), trail = el(svg, 'g', {});
+const SIDES = ['defense', 'attack'].slice(0, teams.length);
+// 棒人形で見せている、決まった動きの名前。パス回しと並びの切り替えなら無い。
+let showing;
+// 描き直すときに呼ぶもの。
+const painters = SIDES.map((side, n) => team(teams[n], side, n, el(svg, 'g', {})));
+function draw(now) {
+  view = now;
+  for (const paint of painters) paint();
+}
+
+// チームごとに、別々に切り替えられる。
+function team(data, side, n, layer) {
+  const dots = Object.fromEntries(view[side].people.map(([w]) => {
+    const g = el(layer, 'g', { class: 'who' });
+    el(g, 'circle', { r: 0.42 });
+    el(g, 'text', {}).textContent = w;
+    // 動かさずに離したら、押しただけ（攻めなら、ボールを持たせる）。
+    let pressed;
+    g.onpointerdown = (e) => { pressed = { x: e.clientX, y: e.clientY }; g.setPointerCapture(e.pointerId); };
+    g.onpointermove = (e) => {
+      if (!pressed || (!pressed.drags && Math.hypot(e.clientX - pressed.x, e.clientY - pressed.y) <= 4)) return;
+      const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(svg.getScreenCTM().inverse());
+      order({ do: 'drag', side, who: w, to: flipped([p.x, p.y]) });
+      // 動いている間は、引っぱれない。
+      if (!view[side].dragged) return;
+      pressed.drags = true;
+      const [, [out, aside]] = view[side].dragged;
+      $('now').textContent = `${w}: ゴールから ${out} m・横 ${Math.abs(aside)} m`;
+    };
+    g.onpointerup = () => {
+      if (pressed?.drags) order({ do: 'drop', side });
+      else if (pressed && side === 'attack') order({ do: 'pass', to: w });
+      pressed = undefined;
+    };
+    g.onpointercancel = () => { if (pressed?.drags) order({ do: 'drop', side }); pressed = undefined; };
+    return [w, g];
+  }));
+
+  const keeper = el(layer, 'g', { class: 'who keeper' });
+  el(keeper, 'circle', { r: 0.42 });
+  el(keeper, 'text', {}).textContent = 'GK';
+
+  const lineup = choice(items, side === 'attack' ? '攻めの並び' : '守りの並び');
+  const names = data.formations.map(({ name }) => button(lineup.panel, name, () => act({ do: 'formation', side, name })));
+  const cycle = only('dots', button(lineup.panel, '順に切り替える', () => order({ do: 'cycle', side })));
+  const paintMore = side === 'attack' ? ballAndLines(layer) : teams[1] ? watchers() : () => {};
+  // 書類と同じ、並び 1 つを 1 行にした形で出す。
+  only('dots', button(lineup.panel, '直した値をコピー', async () => {
+    try {
+      await navigator.clipboard.writeText(call(floor, 'written', n));
+      $('now').textContent = `${data.title}をコピーした`;
+    } catch {
+      $('now').textContent = 'コピーできなかった';
+    }
+  }));
+
+  return () => {
+    // 攻守が入れ替わっても、人の色は変わらない。
+    const color = COLORS[view.goal[0] ? 1 - n : n];
+    lineup.show(view[side].formation);
+    lineup.b.firstChild.style.color = color;
+    for (const [w, p] of view[side].people) {
+      place(dots[w], p);
+      dots[w].firstChild.setAttribute('fill', color);
+    }
+    place(keeper, view[side].keeper);
+    keeper.firstChild.setAttribute('fill', color);
+    for (const b of names) b.ariaPressed = b.textContent === view[side].formation;
+    cycle.ariaPressed = view[side].cycling;
+    paintMore();
+  };
+}
+
+// 攻めの人とゴールの中央を結ぶ線・足を着いた所・ボール。守りは、この線の上が基本になる。
+function ballAndLines(layer) {
+  const lines = view.attack.people.map(() => el(sight, 'line', { stroke: '#9aa7b4', 'stroke-width': 0.04 }));
+  const prints = [1, 2, 3].map(() => el(trail, 'circle', { r: 0.12, fill: '#1c2733' }));
+  const ball = el(layer, 'circle', { class: 'ball', r: 0.2 });
+  return () => {
+    view.attack.people.forEach(([, p], n) => line(lines[n], view.goal, p));
+    prints.forEach((c, n) => {
+      c.style.display = view.prints[n] ? '' : 'none';
+      if (view.prints[n]) place(c, view.prints[n]);
+    });
+    const [x, y] = view.ball;
+    place(ball, [x + 0.4, y - 0.4]);
+  };
+}
+
+// 守りだけの、寄り方を直すつまみと、見る相手への線。
+function watchers() {
+  const lines = view.watching.map(() => el(watch, 'line', { 'stroke-width': 0.08 }));
+  const ways = choice(items, '守りの寄り方', true);
+  only('dots', ways.b);
+  const pulls = [['mark', '自分の相手へ横'], ['cover', '隣の相手へ横']].map(([k, text]) => [k, slider(ways.panel, text, { min: 0, max: 1, step: 0.05 }, (side) => {
+    order({ do: 'follow', ...view.defense.follow, [k]: { ...view.defense.follow[k], side } });
+  })]);
+  const stepOut = slider(ways.panel, '前へ出る上限', { min: 6, max: 11, step: 0.5 }, (m) => {
+    order({ do: 'step_out', limit: m > 6 ? m : null });
+  });
+  const swap = button(ways.panel, 'すれ違ったら受け渡す', () => order({ do: 'exchange' }));
+  return () => {
+    const { people, follow, step_out: limit } = view.defense;
+    const at = Object.fromEntries([...people, ...view.attack.people]);
+    view.watching.forEach(({ by, whom, pivot }, n) => {
+      line(lines[n], at[by], at[whom]);
+      lines[n].setAttribute('stroke', pivot ? '#b0318f' : '#2f8f5b');
+    });
+    for (const [k, { input, value }] of pulls) {
+      input.value = follow[k].side;
+      value.textContent = `${Math.round(follow[k].side * 100)}%`;
+    }
+    stepOut.input.value = limit ?? 6;
+    stepOut.value.textContent = limit ? `${limit} m` : '出ない';
+    swap.ariaPressed = view.exchange;
+    ways.show([...pulls.map(([, { value }]) => value.textContent), limit ? `${limit}m` : '–'].join(' '));
+  };
+}
+
+if (teams[1]) {
+  const note = (parent, text) => parent.append(Object.assign(document.createElement('p'), { textContent: text }));
+  const circulate = () => {
+    // 決まった動きを見せている間は、回すのをやめずに、パス回しを見せる。
+    if (showing && view.circulating) order({ do: 'circulate' });
+    foresee({ do: 'circulate' });
+  };
+  const plays = [['パスを回す', circulate], ...moves.map(({ name }) => [name, () => foresee({ do: 'move', name, back }, name)])]
+    .map(([name, press]) => button(move.panel, name, press));
+  painters.push(() => {
+    const now = showing ?? (view.circulating ? 'パスを回す' : 'なし');
+    move.show(now);
+    for (const b of plays) b.ariaPressed = b.textContent === now;
+    round.show(back ? '続ける' : '続けない');
+    round.b.ariaPressed = back;
+  });
+  // 開いたら、パスを回す所から見せる。
+  requestAnimationFrame(circulate);
+
+  let steps = 1;
+  const paces = choice(items, '受けてから進む');
+  note(paces.panel, 'パスを回すとき、受けた人が進む歩数');
+  const counts = [0, 1, 2, 3].map((n) => button(paces.panel, `${n} 歩`, () => {
+    steps = n;
+    (inSticks() && view.circulating && !showing ? foresee : order)({ do: 'paces', steps });
+  }));
+  painters.push(() => {
+    paces.show(`${steps} 歩`);
+    counts.forEach((b, n) => { b.ariaPressed = n === steps; });
+  });
+  const corners = [['far_low', '遠い側の下'], ['far_high', '遠い側の上'], ['near_low', '近い側の下'], ['near_high', '近い側の上']];
+  for (const [title, what, text, spots] of [
+    ['打つ人が狙う所', 'aim', '次のシュートで、打つ人が狙う所', [...corners, ['wide', '枠の外']]],
+    ['キーパーの手', 'guard', '次のシュートで、キーパーが手を出す側', corners],
+  ]) {
+    const { panel, show } = choice(items, title);
+    note(panel, text);
+    const buttons = spots.map(([to, name]) => [button(panel, name, () => order({ do: what, to })), to]);
+    painters.push(() => {
+      show(spots.find(([to]) => to === view[what])[1]);
+      for (const [b, to] of buttons) b.ariaPressed = to === view[what];
+    });
+  }
+
+  const trace = choice(items, '線', true);
+  only('dots', trace.b);
+  const traces = [['ゴールへの線', 'ゴール', sight, true], ['見る相手への線', '相手', watch, false], ['足を着いた所', '足', trail, true]].map(([text, short, lines, first]) => {
+    const show = (on) => {
+      lines.style.display = on ? '' : 'none';
+      b.ariaPressed = on;
+    };
+    const b = button(trace.panel, text, () => { show(b.ariaPressed !== 'true'); draw(view); });
+    show(first);
+    return [b, short];
+  });
+  painters.push(() => trace.show(traces.filter(([b]) => b.ariaPressed === 'true').map(([, short]) => short).join(' ') || 'なし'));
+  for (const [screen, text, press] of [
+    ['sticks', '駒の画面を開く', openDots],
+    ['dots', '攻守を\n入れ替える', () => order({ do: 'swap' })],
+    ['dots', '直前の 12 秒を\n棒人形で見る', () => showSticks(() => call(floor, 'recent'), '直前の 12 秒')],
+  ]) only(screen, button(items, text, press)).classList.add('item', 'act');
+}
+draw(view);
+
+// 棒人形の画面で、カメラと速さを次の動きへ引き継ぐ入れ物（中身は viewer/index.html が書く）。
+const kept = {};
+// make が返す点の動きを、棒人形で再生する。
+async function showSticks(make, name) {
+  shut();
+  let dots;
+  try {
+    dots = make();
+  } catch (e) {
+    $('now').textContent = e.message;
+    return;
+  } finally {
+    draw(JSON.parse(call(floor, 'look')));
+  }
+  $('now').textContent = '';
+  document.body.classList.add('sticks');
+  let text;
+  try {
+    // 大きいページを作ると場所を多く使うので、毎回新しく読み込んで、終わったら捨てる。
+    text = call(await load(), 'sticks', dots);
+  } catch (e) {
+    if (!$('sticks').firstChild) openDots();
+    $('now').textContent = `棒人形にできなかった: ${e.message}`;
+    return;
+  }
+  showing = name;
+  draw(view);
+  // 読み終わるまで、前の動きを出しておく。
+  const title = JSON.parse(dots).title;
+  const page = Object.assign(document.createElement('iframe'), { srcdoc: text, title, kept });
+  page.style.visibility = 'hidden';
+  page.onload = () => {
+    while (page.previousSibling) page.previousSibling.remove();
+    page.style.visibility = '';
+    page.focus();
+  };
+  $('sticks').append(page);
+}
+
+function openDots() {
+  shut();
+  showing = undefined;
+  document.body.classList.remove('sticks');
+  $('sticks').replaceChildren();
+  $('now').textContent = '攻めの人を押すと、その人へパスを出す';
+}
+let before;
+function tick(now) {
+  const dt = Math.min(0.1, (now - (before ?? now)) / 1000);
+  before = now;
+  // 棒人形の画面では、点を止めておく。
+  if (!inSticks()) draw(JSON.parse(call(floor, 'step', dt)));
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script>
+</html>

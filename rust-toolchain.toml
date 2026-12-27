@@ -1,0 +1,7 @@
+# rustup と、Nix の rust-overlay（flake.nix）が読む。
+[toolchain]
+channel = "1.97.0"
+profile = "minimal"
+components = ["clippy", "rustfmt", "rust-analyzer"]
+# 点の図のページの中で、棒人形を作るため（build.rs）。
+targets = ["wasm32-unknown-unknown"]

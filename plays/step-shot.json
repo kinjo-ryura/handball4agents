@@ -1,0 +1,61 @@
+{
+  "format": 1,
+  "title": "9m からのステップシュート（右利き・左足を前に着けたまま・3 歩）",
+  "state": {
+    "period": "second_half",
+    "remaining_seconds": 900,
+    "ball": {"possession": "white"}
+  },
+  "people": {
+    "white:9": {
+      "height": 1.85,
+      "throwing_hand": "right",
+      "feet": [
+        {"foot": "right", "toe": [27.25, 12.12], "down": 0.88, "up": 1.12},
+        {"foot": "left",  "toe": [28.40, 12.03], "deg": -45, "down": 1.24, "up": 1.50},
+        {"foot": "right", "toe": [29.47, 11.80], "deg": -80, "down": 1.59, "up": "shot.release-0.08"},
+        {"foot": "left",  "toe": [30.60, 11.60], "deg": -25, "down": 1.79, "up": 2.50},
+        {"foot": "right", "toe": [30.98, 11.20], "down": 2.36, "up": 3.00}
+      ],
+      "facing": [
+        {"at": 0.88, "deg": -20},
+        {"at": 1.24, "deg": -60},
+        {"at": "shot.release+0.40", "deg": -10}
+      ]
+    },
+    "black:5": {
+      "height": 1.92,
+      "feet": [
+        {"foot": "left",  "toe": [32.70, 11.45], "down": 0.00, "up": 3.00},
+        {"foot": "right", "toe": [32.60, 12.00], "down": 0.00, "up": 3.00}
+      ],
+      "facing": [{"at": 0.00, "deg": 170}]
+    },
+    "black:1": {
+      "height": 1.92,
+      "feet": [
+        {"foot": "left",  "toe": [38.62, 9.98], "down": 0.00, "up": "save.start+0.35"},
+        {"foot": "right", "toe": [38.96, 10.92], "down": 0.00, "up": "save.start+0.17"},
+        {"foot": "right", "toe": [38.92, 11.25], "down": "save.start+0.35", "up": 3.00},
+        {"foot": "left",  "toe": [38.68, 10.25], "down": "save.start+0.57", "up": 3.00}
+      ],
+      "facing": [{"at": 0.00, "deg": 159}]
+    }
+  },
+  "actions": [
+    {"id": "catch", "type": "catch", "by": "white:9", "at": 0.95, "point": [27.65, 11.95, 1.25]},
+    {
+      "id": "shot", "type": "throw", "by": "white:9", "to": "goal", "aim": [40.00, 8.90, 0.50],
+      "draw": 1.20, "swing": 1.86, "release": 2.00,
+      "draw_path": "circle",
+      "release_pose": {"arm_up": 22, "trunk_forward": 32, "trunk_side": 18, "forearm_forward": 0}
+    },
+    {
+      "id": "save", "type": "save", "by": "black:1",
+      "start": {"sees": "shot.open", "after": 0.21}, "reach": "save.start+0.49",
+      "reach_point": [38.95, 11.70, 1.60]
+    },
+    {"id": "goal", "type": "ball_in_goal", "goal": "black", "at": 2.41}
+  ],
+  "ball_from": {"at": 0.45, "point": [24.50, 8.50, 1.60]}
+}

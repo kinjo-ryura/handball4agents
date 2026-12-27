@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>プレーの再生</title>
+<style>
+__PARTS_CSS__
+  canvas { cursor: grab; }
+  /* 幅が足りれば、時刻のつまみと項目を 1 行に並べる。 */
+  #controls { display: flex; flex-wrap: wrap; gap: 6px; }
+  #run { flex: 2 1 330px; display: flex; gap: 8px; align-items: center; }
+  #play { min-width: 5em; }
+  #time { flex: 1; min-width: 0; margin: 0; }
+  #items { flex: 1 1 330px; min-width: 0; display: flex; gap: 6px; }
+  #items .item { flex: 1 1 auto; }
+  #items .item:first-child { flex: 1 0 5.8em; font-variant-numeric: tabular-nums; }
+  .under button { font-size: 13px; }
+</style>
+<h1></h1>
+<div id="stage"><canvas></canvas></div>
+<div id="bar">
+  <div id="controls">
+    <div id="run"><button id="play"></button><input id="time" type="range" min="0" step="0.001" aria-label="時刻"></div>
+    <div id="items"></div>
+  </div>
+</div>
+<script type="application/json" id="data">__PLAY__</script>
+<script>
+__PARTS_JS__
+const data = JSON.parse(document.getElementById('data').textContent);
+const $ = (id) => document.getElementById(id);
+const canvas = document.querySelector('canvas');
+const ctx = canvas.getContext('2d');
+document.querySelector('h1').textContent = document.title = data.title;
+// 並びの図の中では、題と同じことが、図の下の項目に出ている。
+document.querySelector('h1').hidden = Boolean(window.frameElement);
+
+const end = (data.frames.length - 1) / data.fps;
+const releases = data.marks.filter(([name]) => name.endsWith('.release'))
+  .map(([name, at]) => ({ at, ...data.actions[name.split('.')[0]] }));
+// 見る中心はシュートする人。シュートが無ければ、最後に投げる人。
+const shot = releases.find((r) => r.kind === 'shot') ?? releases.at(-1);
+const frameNear = (t) => data.frames[Math.round(t * data.fps)];
+const shotFrame = frameNear(shot?.at ?? 0);
+const shooter = shot?.by ?? Object.keys(shotFrame.people)[0];
+const passes = releases.filter((r) => r.kind === 'pass');
+
+// カメラの所は x = 40 を攻めるときで書き、x = 0 を攻めるなら、コートの中央を軸に半回転する。
+const toward = data.goal ? 1 : -1;
+// 放す瞬間のシュートする人から見た、カメラの中心。
+const [sx, sy] = shotFrame.people[shooter].hips;
+const beside = (x, y, z) => [sx + toward * x, sy + toward * y, z];
+// yaw はカメラのある向き（度。コートの角度と同じ取り方）、pitch は見下ろす角度。
+const VIEWS = {
+  'ベンチ側から': { yaw: -90, pitch: 10, far: 9, at: beside(0.7, -0.8, 1.1) },
+  '斜め後ろから': { yaw: -155, pitch: 18, far: 10, at: beside(1.2, -1.3, 1.1) },
+  'ゴール側から': { yaw: 10, pitch: 12, far: 10, at: beside(1.2, -1.0, 1.2) },
+  '真上から': { yaw: -90, pitch: 89, far: 19, at: beside(0.7, -1.8, 0) },
+};
+if (Object.values(data.actions).some((a) => a.kind === 'save')) {
+  VIEWS['キーパーを正面から'] = { yaw: 170, pitch: 8, far: 5, at: [20 + 18.9 * toward, 10 + 0.7 * toward, 1.0] };
+}
+const focalOf = (width, height) => Math.min(width * 1.5, height * 1.9);
+// パスがあれば、出す人とシュートする人の真ん中を、広く見る。
+if (passes.length) {
+  // 幅が足りなければ、回しているボールが画面の外へ出ないように離れる。
+  const back = Math.min(1.3, Math.max(1, focalOf(canvas.clientWidth, canvas.clientHeight) / (canvas.clientWidth * 0.8)));
+  const [px, py] = frameNear(passes[0].at).people[passes[0].by].hips;
+  const at = [(px + sx) / 2 - toward, (py + sy) / 2, 0.9];
+  VIEWS['パスから広く'] = { yaw: -165, pitch: 22, far: 19 * back, at };
+  VIEWS['真上から広く'] = { yaw: -90, pitch: 89, far: 24 * back, at };
+}
+const turnRound = (cam) => { cam.yaw += 180; };
+if (toward < 0) Object.values(VIEWS).forEach(turnRound);
+// シュートの後も続くなら、攻守が入れ替わってから、全員の真ん中が動いた分だけ、付いていく。
+const turned = data.turns[0];
+const ENDINGS = ['goal', 'out', 'touch'];
+const over = data.marks.find(([name]) => ENDINGS.includes(data.actions[name.split('.')[0]].kind))?.[1];
+const goesOn = data.marks.some(([, at]) => at > over + 0.5);
+const middle = ({ people }) => {
+  const all = Object.values(people);
+  return all.reduce((sum, j) => sum + j.hips[0], 0) / all.length;
+};
+const from = goesOn && turned ? middle(frameNear(turned)) : 0;
+const pans = data.frames.map((f, i) => (goesOn && i > turned * data.fps ? middle(f) - from : 0));
+// シュートだけなら、その 1 人を見る。パスを回すだけなら、投げた人から選ぶ。
+const isShot = shot?.kind === 'shot';
+const throwers = new Set(releases.filter((r) => !isShot || r.at > over).map((r) => r.by));
+const followed = [...(isShot ? new Set([shooter, ...throwers]) : throwers)];
+const state = { t: 0, playing: true, speed: isShot && !goesOn ? 0.25 : 0.5, follow: undefined, view: '斜め後ろから' };
+let cam;
+const look = (name) => { state.view = name; cam = structuredClone(VIEWS[name]); };
+look(passes.length ? 'パスから広く' : state.view);
+// 並びの図の中では、次の動きに替わっても、カメラと速さを引き継ぐ。入れ物は viewer/formation.html が渡す。
+const kept = window.frameElement?.kept;
+if (kept?.cam) {
+  cam = structuredClone(kept.cam);
+  if (kept.goal !== data.goal) {
+    cam.at = [40 - cam.at[0], 20 - cam.at[1], cam.at[2]];
+    turnRound(cam);
+  }
+  state.view = kept.view;
+  state.speed = kept.speed;
+  if (followed.includes(kept.follow)) state.follow = kept.follow;
+  else if (kept.follow) look(state.view);
+}
+
+const NAMES = { plant: '踏み込み', takeoff: '踏み切り', landing: '着地', draw: '腕を引き始める', open: '開き切る', swing: '振り出し',
+  release: '放す', grab: 'つかむ', raise: '守る人が腕を上げる', lower: '守る人が腕を下ろす', start: 'キーパーの動き出し', reach: 'キーパーが伸び切る' };
+const colored = (who) => who.replace('white:', '白').replace('black:', '黒');
+// 名前は、攻守が入れ替わるたびに、攻めるときと守るときで入れ替わる。
+const called = (who, t) => data.names[who]?.[data.turns.filter((turn) => turn <= t).length % 2] ?? colored(who);
+const label = ([name, t]) => {
+  const [id, mark] = name.split('.');
+  const { by, kind } = data.actions[id];
+  const what = NAMES[mark] ?? ({ catch: '受ける', pick_up: '拾う', goal: 'ゴール', touch: '当たる', out: '外れる', whistle: '笛', foul: 'つかんで止め、笛' }[kind] ?? id);
+  // 投げる人が 2 人以上いるときだけ、誰の目印かを付ける。
+  return releases.length > 1 && by ? `${called(by, t)} ${what}` : what;
+};
+
+const pause = (t) => { state.playing = false; state.t = Math.min(end, Math.max(0, t)); };
+const clock = choice($('items'), '時刻', true);
+button(clock.panel, '−0.01 秒', () => pause(state.t - 0.01));
+button(clock.panel, '＋0.01 秒', () => pause(state.t + 0.01));
+const speed = choice($('items'), '速さ');
+const pace = (s) => (s === 1 ? '等速' : `${s} 倍`);
+const speeds = [1, 0.5, 0.25, 0.1].map((s) => [button(speed.panel, pace(s), () => { state.speed = s; }), s]);
+const view = choice($('items'), '見る向き');
+const views = Object.keys(VIEWS).map((v) => [button(view.panel, v, () => look(v)), v]);
+// 何度もパスを回すなら、受けると放すだけを並べる。
+const main = data.marks.filter(([name]) => releases.length < 3 || /\.(at|release)$/.test(name));
+const marks = main.map(([name, t]) => [button(clock.panel, `${label([name, t])} ${t.toFixed(2)}`, () => pause(t)), t]);
+const toggle = () => { if (!state.playing && state.t >= end) state.t = 0; state.playing = !state.playing; };
+$('play').onclick = toggle;
+// 両チームから選ぶときは、色も書く。攻めるときの名前で呼ぶ。
+const both = new Set(followed.map((who) => who.split(':')[0])).size > 1;
+const thrower = (who) => (both ? colored(who).slice(0, 1) : '') + called(who, releases.find((r) => r.by === who).at);
+const nameOf = (who) => (isShot && who === shooter ? '打つ人' : thrower(who));
+const chase = choice($('items'), '追う人');
+chase.b.hidden = !followed.length;
+const follow = [undefined, ...followed].map((who) => [button(chase.panel, who ? `${nameOf(who)}を追う` : '追わない', () => {
+  state.follow = who;
+  if (!who) look(state.view);
+  else cam.far = Math.min(cam.far, 8);
+}), who]);
+$('time').max = end;
+$('time').oninput = (e) => pause(+e.target.value);
+addEventListener('keydown', (e) => {
+  if (e.key === ' ') { e.preventDefault(); toggle(); }
+  if (e.target === $('time')) return;
+  if (e.key === 'ArrowLeft') pause(state.t - 0.01);
+  if (e.key === 'ArrowRight') pause(state.t + 0.01);
+});
+// 押したボタンに残ったフォーカスで、スペースが 2 重に効かないように。
+addEventListener('keyup', (e) => { if (e.key === ' ') e.preventDefault(); });
+
+const fingers = new Map();
+canvas.onpointerdown = (e) => { canvas.setPointerCapture(e.pointerId); fingers.set(e.pointerId, [e.clientX, e.clientY]); };
+canvas.onpointerup = canvas.onpointercancel = (e) => fingers.delete(e.pointerId);
+canvas.onpointermove = (e) => {
+  const from = fingers.get(e.pointerId);
+  if (!from) return;
+  const to = [e.clientX, e.clientY];
+  if (fingers.size === 1) {
+    cam.yaw -= (to[0] - from[0]) * 0.4;
+    cam.pitch = Math.min(89, Math.max(1, cam.pitch + (to[1] - from[1]) * 0.3));
+  } else {
+    const other = [...fingers].find(([id]) => id !== e.pointerId)[1];
+    zoom(Math.hypot(from[0] - other[0], from[1] - other[1]) / Math.hypot(to[0] - other[0], to[1] - other[1]));
+  }
+  fingers.set(e.pointerId, to);
+};
+const zoom = (k) => { cam.far = Math.min(45, Math.max(2.5, cam.far * k)); };
+canvas.addEventListener('wheel', (e) => { e.preventDefault(); zoom(Math.exp(e.deltaY * 0.002)); }, { passive: false });
+
+// #t=2.51&view=真上から で、その瞬間を開く。follow=black:1 なら、その人を追う。
+const open = new URLSearchParams(decodeURIComponent(location.hash.slice(1)));
+if (VIEWS[open.get('view')]) look(open.get('view'));
+if (open.has('t')) pause(+open.get('t'));
+if (followed.includes(open.get('follow'))) follow.find(([, who]) => who === open.get('follow'))[0].click();
+
+const mix = (a, b, s) => Array.isArray(a) ? a.map((v, i) => mix(v, b[i], s)) : a + (b - a) * s;
+function frameAt(t) {
+  const x = t * data.fps, i = Math.min(data.frames.length - 1, Math.floor(x));
+  const a = data.frames[i], b = data.frames[i + 1] ?? a, s = x - i;
+  const people = Object.fromEntries(Object.entries(a.people).map(([who, j]) =>
+    [who, Object.fromEntries(Object.entries(j).map(([k, v]) => [k, mix(v, b.people[who][k], s)]))]));
+  return { people, ball: a.ball && b.ball ? mix(a.ball, b.ball, s) : a.ball };
+}
+
+let project, size;
+function aim() {
+  const rad = Math.PI / 180, r = devicePixelRatio;
+  size = [canvas.clientWidth, canvas.clientHeight];
+  if (canvas.width !== Math.round(size[0] * r) || canvas.height !== Math.round(size[1] * r)) {
+    canvas.width = Math.round(size[0] * r);
+    canvas.height = Math.round(size[1] * r);
+  }
+  ctx.setTransform(r, 0, 0, r, 0, 0);
+  const [sy, cy] = [Math.sin(cam.yaw * rad), Math.cos(cam.yaw * rad)];
+  const [sp, cp] = [Math.sin(cam.pitch * rad), Math.cos(cam.pitch * rad)];
+  const pan = state.follow ? 0 : pans[Math.min(pans.length - 1, Math.round(state.t * data.fps))];
+  const eye = [cam.at[0] + pan + cam.far * cp * cy, cam.at[1] + cam.far * cp * sy, cam.at[2] + cam.far * sp];
+  const right = [-sy, cy, 0], ahead = [-cp * cy, -cp * sy, -sp], up = [-sp * cy, -sp * sy, cp];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const focal = focalOf(...size);
+  project = (p) => {
+    const v = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
+    const deep = dot(v, ahead);
+    const k = focal / Math.max(deep, 0.2);
+    return { x: size[0] / 2 + dot(v, right) * k, y: size[1] / 2 - dot(v, up) * k, k, deep };
+  };
+}
+// 線を細かく切り、カメラの後ろに回った所だけを捨てる。
+function line(points, color, metres) {
+  ctx.strokeStyle = color;
+  ctx.lineCap = 'round';
+  for (let i = 1; i < points.length; i++) {
+    const steps = Math.max(1, Math.ceil(apart(points[i - 1], points[i])));
+    let from = project(points[i - 1]);
+    for (let n = 1; n <= steps; n++) {
+      const to = project(mix(points[i - 1], points[i], n / steps));
+      if (from.deep > 0.3 && to.deep > 0.3) {
+        ctx.beginPath();
+        ctx.moveTo(from.x, from.y);
+        ctx.lineTo(to.x, to.y);
+        ctx.lineWidth = Math.max(1, metres * (from.k + to.k) / 2);
+        ctx.stroke();
+      }
+      from = to;
+    }
+  }
+}
+const apart = (a, b) => Math.hypot(...a.map((v, i) => v - b[i]));
+// フリースローラインの破線（15 cm おき）。
+function dashes(points) {
+  const out = [];
+  let walked = 0;
+  for (let i = 1; i < points.length; i++) {
+    const long = apart(points[i - 1], points[i]);
+    const steps = Math.max(1, Math.round(long / 0.05));
+    for (let n = 0; n < steps; n++) {
+      if ((walked + long * (n + 0.5) / steps) % 0.3 < 0.15) {
+        out.push([mix(points[i - 1], points[i], n / steps), mix(points[i - 1], points[i], (n + 1) / steps)]);
+      }
+    }
+    walked += long;
+  }
+  return out;
+}
+function disc(p, radius, fill, stroke) {
+  const q = project(p);
+  if (q.deep < 0.3) return;
+  ctx.beginPath();
+  ctx.arc(q.x, q.y, radius * q.k, 0, 7);
+  ctx.fillStyle = fill;
+  ctx.fill();
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = Math.max(1, 0.025 * q.k); ctx.stroke(); }
+}
+function shadow(p, radius) {
+  const ring = [...Array(17)].map((_, i) => [p[0] + radius * Math.cos(i * Math.PI / 8), p[1] + radius * Math.sin(i * Math.PI / 8), 0]).map(project);
+  if (ring.some((q) => q.deep < 0.3)) return;
+  ctx.beginPath();
+  ring.forEach((q) => ctx.lineTo(q.x, q.y));
+  ctx.fillStyle = 'rgba(20, 40, 70, .16)';
+  ctx.fill();
+}
+
+// ゴールの柱の内側（y = 8.5 と 11.5）を中心にした線。
+function around(x, radius) {
+  const inward = x ? -1 : 1, points = [];
+  const reach = Math.acos(Math.max(-1, Math.min(1, 8.5 / radius)));
+  const from = radius > 8.5 ? reach : 0;
+  for (let i = 0; i <= 24; i++) {
+    const a = from + (Math.PI / 2 - from) * i / 24;
+    points.push([x + inward * radius * Math.sin(a), 11.5 + radius * Math.cos(a), 0]);
+  }
+  return [...points, ...points.map(([px, py]) => [px, 20 - py, 0]).reverse()];
+}
+const FREE_THROW = { 0: dashes(around(0, 9)), 40: dashes(around(40, 9)) };
+// スローオフエリア。
+const CENTRE_CIRCLE = [...Array(33)].map((_, i) => [20 + 2 * Math.cos(i * Math.PI / 16), 10 + 2 * Math.sin(i * Math.PI / 16), 0]);
+function court() {
+  const red = '#c0453a', grid = '#d5dee8';
+  for (let x = 0; x <= 40; x++) line([[x, 0, 0], [x, 20, 0]], grid, 0.01);
+  for (let y = 0; y <= 20; y++) line([[0, y, 0], [40, y, 0]], grid, 0.01);
+  line([[0, 0, 0], [40, 0, 0], [40, 20, 0], [0, 20, 0], [0, 0, 0]], red, 0.05);
+  line([[20, 0, 0], [20, 20, 0]], red, 0.05);
+  line(CENTRE_CIRCLE, red, 0.05);
+  for (const x of [0, 40]) {
+    const inward = x ? -1 : 1;
+    line(around(x, 6), red, 0.05);
+    for (const d of FREE_THROW[x]) line(d, red, 0.05);
+    line([[x + 7 * inward, 9.5, 0], [x + 7 * inward, 10.5, 0]], red, 0.05);
+    line([[x + 4 * inward, 9.93, 0], [x + 4 * inward, 10.07, 0]], red, 0.05);
+    const back = x - inward;
+    for (let y = 8.5; y <= 11.5; y += 0.5) line([[x, y, 2], [back, y, 0]], '#aab6c4', 0.01);
+    for (let s = 0; s < 1; s += 0.25) line([[x + (back - x) * s, 8.5, 2 - 2 * s], [x + (back - x) * s, 11.5, 2 - 2 * s]], '#aab6c4', 0.01);
+    line([[x, 8.5, 0], [x, 8.5, 2], [x, 11.5, 2], [x, 11.5, 0]], red, 0.08);
+  }
+}
+function person(who, j) {
+  // 左、右の順。
+  const side = who.startsWith('white') ? ['#1f6fd1', '#e8762c'] : ['#4a5562', '#98a3b0'];
+  const parts = [{ deep: project(mix(j.hips, j.neck, 0.5)).deep, draw() {
+    line([j.hip[0], j.hip[1]], '#1c2733', 0.06);
+    line([j.hips, j.neck], '#1c2733', 0.07);
+    line([j.shoulder[0], j.shoulder[1]], '#1c2733', 0.06);
+  } }, { deep: project(j.head).deep, draw() { disc(j.head, 0.12, '#fff', '#1c2733'); } }];
+  for (const s of [0, 1]) {
+    parts.push({ deep: project(j.knee[s]).deep, draw() {
+      line([j.hip[s], j.knee[s], j.ankle[s], j.heel[s], j.toe[s], j.ankle[s]], side[s], 0.06);
+    } }, { deep: project(j.elbow[s]).deep, draw() {
+      line([j.shoulder[s], j.elbow[s], j.hand[s]], side[s], 0.055);
+    } });
+  }
+  return parts;
+}
+
+let before;
+function tick(now) {
+  const dt = Math.min(0.1, (now - (before ?? now)) / 1000);
+  before = now;
+  if (state.playing) {
+    state.t += dt * state.speed;
+    if (state.t >= end) state.t = 0;
+  }
+  const f = frameAt(state.t);
+  if (state.follow) cam.at = [f.people[state.follow].hips[0], f.people[state.follow].hips[1], 1.1];
+  aim();
+  ctx.clearRect(0, 0, ...size);
+  court();
+  ctx.font = '12px system-ui';
+  ctx.textAlign = 'center';
+  for (const j of Object.values(f.people)) shadow(j.hips, 0.25);
+  const parts = Object.entries(f.people).flatMap(([who, j]) => person(who, j));
+  if (f.ball) {
+    shadow(f.ball, 0.09);
+    parts.push({ deep: project(f.ball).deep, draw() { disc(f.ball, 0.095, '#f2c200', '#7a5c00'); } });
+  }
+  parts.sort((a, b) => b.deep - a.deep).forEach((p) => p.draw());
+  ctx.fillStyle = '#1c2733';
+  for (const who of Object.keys(data.names)) {
+    const q = project([f.people[who].head[0], f.people[who].head[1], f.people[who].head[2] + 0.3]);
+    if (q.deep > 0.3) ctx.fillText(called(who, state.t), q.x, q.y);
+  }
+
+  if (kept) Object.assign(kept, { cam, goal: data.goal, view: state.view, speed: state.speed, follow: state.follow });
+
+  $('time').value = state.t;
+  clock.show(`${state.t.toFixed(2)} 秒`);
+  speed.show(pace(state.speed));
+  view.show(state.view);
+  chase.show(state.follow ? nameOf(state.follow) : 'なし');
+  $('play').textContent = state.playing ? '止める' : '再生';
+  for (const [b, s] of speeds) b.ariaPressed = s === state.speed;
+  for (const [b, v] of views) b.ariaPressed = v === state.view;
+  for (const [b, t] of marks) b.ariaPressed = Math.abs(t - state.t) < 0.005;
+  for (const [b, who] of follow) b.ariaPressed = who === state.follow;
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script>
+</html>

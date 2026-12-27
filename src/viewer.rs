@@ -1,0 +1,145 @@
+//! ブラウザで見る 1 枚の HTML を書き出す。描き方は、プレーが viewer/index.html、並びが viewer/formation.html、
+//! 両方に出る操作の項目が viewer/parts.css と viewer/parts.js。
+
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+use crate::court::{End, LENGTH};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::formation::Formations;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::moves::Play as MovePlay;
+use crate::play::{Kind, Play, Target, Throw};
+use crate::pose::Motion;
+use crate::scene::Team;
+
+const PAGE: &str = include_str!("../viewer/index.html");
+const SLOT: &str = "__PLAY__";
+const FRAMES_PER_SECOND: f64 = 100.0;
+
+pub fn html(play: &Play) -> String {
+    let motion = Motion::new(play);
+    let count = (play.duration * FRAMES_PER_SECOND).round() as u32;
+    let frames: Vec<_> = (0..=count)
+        .map(|n| motion.at(f64::from(n) / FRAMES_PER_SECOND))
+        .collect();
+    // 目印の名前から、誰のどの動作かを引く表。
+    let actions: BTreeMap<_, _> = play
+        .actions
+        .iter()
+        .map(|a| {
+            let (by, kind) = match &a.kind {
+                Kind::Catch { by, at, .. } => {
+                    let picked_up = lying(play, *at);
+                    (Some(by), if picked_up { "pick_up" } else { "catch" })
+                }
+                Kind::Throw(Throw { by, to, .. }) => match to {
+                    Target::Goal => (Some(by), "shot"),
+                    Target::Person(_) => (Some(by), "pass"),
+                },
+                Kind::Block { by, .. } => (Some(by), "block"),
+                Kind::Save { by, .. } => (Some(by), "save"),
+                Kind::Touch { by, .. } => (Some(by), "touch"),
+                Kind::BallInGoal { .. } => (None, "goal"),
+                Kind::BallOut { .. } => (None, "out"),
+                Kind::Whistle { .. } => (None, "whistle"),
+                Kind::Foul { by, .. } => (Some(by), "foul"),
+            };
+            (&a.id, serde_json::json!({ "by": by, "kind": kind }))
+        })
+        .collect();
+    // 始めの名前と、攻守が入れ替わっている間の名前。
+    let names: BTreeMap<_, _> = play
+        .people
+        .iter()
+        .filter_map(|(p, b)| {
+            let name = b.name.as_ref()?;
+            Some((p, [name, b.turned_name.as_ref().unwrap_or(name)]))
+        })
+        .collect();
+    // 始めに攻めているゴール。
+    let attack = play.state.ball.possession.unwrap_or(Team::White);
+    let goal = match play.state.positions.end(attack.other()) {
+        End::X0 => 0.0,
+        End::X40 => LENGTH,
+    };
+    let mut data = serde_json::json!({
+        "title": play.title,
+        "goal": goal,
+        "actions": actions,
+        "marks": play.marks,
+        "turns": play.turns(),
+        "names": names,
+        "fps": FRAMES_PER_SECOND,
+        "frames": frames,
+    });
+    to_millimetres(&mut data);
+    embed(PAGE, SLOT, &data)
+}
+
+/// その時刻の前に、ボールが誰の手にも無く、落ちていたか。
+fn lying(play: &Play, at: f64) -> bool {
+    let last = play.actions.iter().filter_map(|a| match &a.kind {
+        Kind::Throw(s) => Some((s.release, false)),
+        Kind::Catch { at, .. } => Some((*at, false)),
+        Kind::Touch { at, .. } | Kind::BallInGoal { at, .. } | Kind::BallOut { at, .. } => {
+            Some((*at, true))
+        }
+        _ => None,
+    });
+    let last = last.filter(|(t, _)| *t < at);
+    last.max_by(|a, b| a.0.total_cmp(&b.0))
+        .is_some_and(|(_, lying)| lying)
+}
+
+/// チームごとの並びを、同じコートに重ねて見る。動きがあれば、それも再生できる。
+#[cfg(not(target_arch = "wasm32"))]
+pub fn formations_html(teams: &[Formations], moves: &[MovePlay]) -> String {
+    let page = include_str!("../viewer/formation.html");
+    let data = serde_json::json!({ "teams": teams, "moves": moves });
+    // 動きの計算と、棒人形にする所（src/page.rs）。build.rs が作る。
+    let wasm = base64(include_bytes!(concat!(env!("OUT_DIR"), "/page.wasm")));
+    embed(page, "__FORMATIONS__", &data).replace("__WASM__", &wasm)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn base64(bytes: &[u8]) -> String {
+    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for three in bytes.chunks(3) {
+        let bits = (0..3).fold(0, |sum, i| {
+            sum << 8 | u32::from(three.get(i).copied().unwrap_or(0))
+        });
+        for i in 0..4 {
+            let letter = LETTERS[(bits >> (18 - 6 * i) & 63) as usize];
+            text.push(if i <= three.len() {
+                letter as char
+            } else {
+                '='
+            });
+        }
+    }
+    text
+}
+
+fn embed(page: &str, slot: &str, data: &Value) -> String {
+    let page = page
+        .replace("__PARTS_CSS__", include_str!("../viewer/parts.css"))
+        .replace("__PARTS_JS__", include_str!("../viewer/parts.js"));
+    // 題に </script> が入っても、データの途中で閉じないように。
+    page.replace(slot, &data.to_string().replace("</", "<\\/"))
+}
+
+/// 1 mm より細かい桁は見えず、書くと 3 倍の大きさになる。
+fn to_millimetres(v: &mut Value) {
+    match v {
+        Value::Number(n) => {
+            if let Some(x) = n.as_f64() {
+                *v = ((x * 1000.0).round() / 1000.0).into();
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(to_millimetres),
+        Value::Object(o) => o.values_mut().for_each(to_millimetres),
+        _ => {}
+    }
+}
