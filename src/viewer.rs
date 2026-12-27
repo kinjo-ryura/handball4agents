@@ -8,7 +8,7 @@ use crate::court::{End, LENGTH};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::formation::Formations;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::moves::Play as MovePlay;
+use crate::moves::CastMove;
 use crate::play::{Kind, Play, Target, Throw};
 use crate::pose::Motion;
 use crate::scene::Team;
@@ -94,7 +94,7 @@ fn lying(play: &Play, at: f64) -> bool {
 
 /// チームごとの並びを、同じコートに重ねて見る。動きがあれば、それも再生できる。
 #[cfg(not(target_arch = "wasm32"))]
-pub fn formations_html(teams: &[Formations], moves: &[MovePlay]) -> String {
+pub fn formations_html(teams: &[Formations], moves: &[CastMove]) -> String {
     let page = include_str!("../viewer/formation.html");
     let data = serde_json::json!({ "teams": teams, "moves": moves });
     // 動きの計算と、棒人形にする所（src/page.rs）。build.rs が作る。

@@ -82,7 +82,7 @@ fn formations_become_one_page() {
     all.title = "</script>".into();
     let page = viewer::formations_html(
         &[all, formation::parse(ATTACK).unwrap()],
-        &plays(MOVES).unwrap(),
+        &cast_all(MOVES).unwrap(),
     );
     assert!(page.contains(r#""3-2-1""#));
     assert!(page.contains(r#""2-4""#));
@@ -95,8 +95,8 @@ fn formations_become_one_page() {
     assert_eq!(page.matches("</script>").count(), 3);
 }
 
-fn plays(text: &str) -> Result<Vec<moves::Play>, String> {
-    moves::parse(text).and_then(|all| moves::plays(&all, &formation::parse(ATTACK).unwrap()))
+fn cast_all(text: &str) -> Result<Vec<moves::CastMove>, String> {
+    moves::parse(text).and_then(|all| moves::cast_all(&all, &formation::parse(ATTACK).unwrap()))
 }
 
 #[test]
@@ -105,9 +105,9 @@ fn yugo_is_one_move_shifted_along_the_line() {
     let line = ["LW", "LB", "CB", "RB", "RW"];
     let at = |who: &str| line.iter().position(|w| *w == who).unwrap().cast_signed();
     let mut keepers = vec![];
-    let yugo = |play: &moves::Play| play.name.starts_with("ユーゴ");
-    for play in plays(MOVES).unwrap().into_iter().filter(yugo) {
-        let [first, last] = &play.steps[..] else {
+    let yugo = |m: &moves::CastMove| m.name.starts_with("ユーゴ");
+    for m in cast_all(MOVES).unwrap().into_iter().filter(yugo) {
+        let [first, last] = &m.steps[..] else {
             panic!("パスは 2 つ")
         };
         let [next, keeper] = &first.pass;
@@ -132,7 +132,7 @@ fn moves_that_cannot_be_played_are_refused() {
     let refused = |from: &str, to: &str| {
         let text = MOVES.replacen(from, to, 1);
         assert_ne!(text, MOVES, "{from} がありません");
-        plays(&text).unwrap_err()
+        cast_all(&text).unwrap_err()
     };
     assert!(refused("\"3-3\"", "\"4-2\"").contains("攻めにありません"));
     assert!(refused("[\"預かる\", \"もらう\"]", "[\"隣\", \"もらう\"]").contains("持っていません"));

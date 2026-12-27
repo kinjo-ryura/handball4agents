@@ -1,6 +1,6 @@
 # 場面の書き方
 
-場面の JSON の形と、書ける出来事・状態、返ってくる問いの一覧。用語は [CONTEXT.md](../CONTEXT.md)。
+場面の JSON の形と、書ける出来事・状態、返ってくる問いの一覧。
 名前の抜けと、もう無い名前は `tests/scene_doc.rs` が見つける。
 
 ## 形と終了コード
@@ -125,11 +125,13 @@
 | `unwarranted_whistle` | | レフェリー以外の、理由の無い笛 |
 | `outside_interference` | | 観客の介入・停電など |
 | `neutral_stop` | | 違反が無いのに止めた |
-| `referees_differ_on_punishment` | `by` `levels` `agreed`? | 2 人のレフェリーで罰則の重さが違う。`levels` は 2 つ並べる |
+| `referees_differ_on_punishment` | `by` `levels` `agreed`? | 2 人のレフェリーで段階が違う。`levels` は 2 つ並べる |
 | `referees_differ_on_team` | `throw` `court_referee` `goal_line_referee` `agreed`? | 2 人のレフェリーで、どちらのボールかが違う |
 | `shootout_throw` | `by` `scored` | 7m スローコンテストの 1 本 |
 
 段階（`level`・`levels`・`agreed`）: `none` / `progressive` / `suspension` / `disqualification` / `disqualification_with_report`
+
+段階は、その違反だけの重さ。それまでの罰則は hb4 が数えるので、3 回目の退場で失格になるときも、`disqualification` とは書かない。
 
 ### 位置
 

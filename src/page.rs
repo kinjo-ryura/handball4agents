@@ -23,7 +23,7 @@ thread_local! {
 #[derive(Deserialize)]
 struct Data {
     teams: Vec<Formations>,
-    moves: Vec<moves::Play>,
+    moves: Vec<moves::CastMove>,
 }
 
 /// 入力を書き込む場所を用意する。
@@ -126,11 +126,11 @@ pub extern "C" fn begin() -> *const u8 {
     let made = || {
         let defense = formation::parse(include_str!("../formations/defense.json"))?;
         let attack = formation::parse(include_str!("../formations/attack.json"))?;
-        let plays = moves::plays(
+        let moves = moves::cast_all(
             &moves::parse(include_str!("../formations/moves.json"))?,
             &attack,
         )?;
-        Stream::new(Floor::new(vec![defense, attack], plays)?)
+        Stream::new(Floor::new(vec![defense, attack], moves)?)
     };
     answer(made().map(|stream| {
         STREAM.set(Some(stream));

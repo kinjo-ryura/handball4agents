@@ -1,6 +1,6 @@
 # プレーの書き方
 
-時刻つきで再生できる 1 つのプレーの JSON。例は [`../plays/jump-shot.json`](../plays/jump-shot.json)（跳んで打つ）・[`../plays/step-shot.json`](../plays/step-shot.json)（床から打つ）・[`../plays/yugo-pass-shot.json`](../plays/yugo-pass-shot.json)（2 人のパスからシュート）。用語は [CONTEXT.md](../CONTEXT.md)、
+時刻つきで再生できる 1 つのプレーの JSON。例は [`../plays/jump-shot.json`](../plays/jump-shot.json)（跳んで打つ）・[`../plays/step-shot.json`](../plays/step-shot.json)（床から打つ）・[`../plays/yugo-pass-shot.json`](../plays/yugo-pass-shot.json)（2 人のパスからシュート）。
 `hb4 play` が棒人形で再生する HTML を出し、`hb4 judge-play` が裁く。`hb4 judge` は [場面](scene.md) だけを読む。
 
 - **変わる瞬間だけを書く。** 間は再生する側がつなぐ
