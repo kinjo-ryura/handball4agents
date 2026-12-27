@@ -41,7 +41,7 @@ fn play(path: &str) -> Result<ExitCode, String> {
 }
 
 /// 守りの並び・攻めの並び・攻めの動きの順に読む。後ろの 2 つは無くてもよい。
-fn read_formations(paths: &[&str]) -> Result<(Vec<Formations>, Vec<moves::Play>), String> {
+fn read_formations(paths: &[&str]) -> Result<(Vec<Formations>, Vec<moves::CastMove>), String> {
     let read =
         |path: &str| std::fs::read_to_string(path).map_err(|e| format!("{path} を読めません: {e}"));
     let teams = paths
@@ -56,7 +56,7 @@ fn read_formations(paths: &[&str]) -> Result<(Vec<Formations>, Vec<moves::Play>)
     }
     let moves = match paths.get(2) {
         Some(path) => handball4agents::moves::parse(&read(path)?)
-            .and_then(|moves| handball4agents::moves::plays(&moves, &teams[1]))
+            .and_then(|moves| handball4agents::moves::cast_all(&moves, &teams[1]))
             .map_err(|e| format!("{path}: {e}"))?,
         None => vec![],
     };

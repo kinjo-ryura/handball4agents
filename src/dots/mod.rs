@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, VecDeque};
 use crate::court::{End, GOAL_AREA, HALF_GOAL, LENGTH, WIDTH};
 use crate::formation::{self, Follow, Formations, PEOPLE};
 use crate::gait::jump;
-use crate::moves::{MOST_STEPS, Play};
+use crate::moves::{CastMove, MOST_STEPS};
 use crate::play::Point3;
 use crate::rebound::Line;
 use crate::scene::{Id, Person, Team};
@@ -64,7 +64,7 @@ pub struct Floor {
     restart: Option<Restart>,
     /// 攻守が入れ替わったら、守っていた側が返す動き（`moves` の番号）。
     answer: Option<usize>,
-    moves: Vec<Play>,
+    moves: Vec<CastMove>,
     clock: f64,
     /// 棒人形で見るために覚えておく、これまでの動き。
     seen: VecDeque<Moment>,
@@ -200,7 +200,7 @@ pub struct Watching<'a> {
 
 impl Floor {
     /// `teams` は、守りと、あれば攻め。
-    pub fn new(teams: Vec<Formations>, moves: Vec<Play>) -> Result<Self, String> {
+    pub fn new(teams: Vec<Formations>, moves: Vec<CastMove>) -> Result<Self, String> {
         let mut teams = teams.into_iter();
         let defense = teams.next().ok_or("並びがありません")?;
         let attack = teams.next();
@@ -333,7 +333,7 @@ impl Floor {
             }
             Order::Cycle { side } => {
                 self.squad_mut(*side)?.cycle();
-                self.drop_play(*side)?;
+                self.drop_move(*side)?;
             }
             Order::Circulate => {
                 let attack = self.attack_mut()?;
@@ -349,13 +349,10 @@ impl Floor {
             }
             Order::Guard { to } => self.guard = *to,
             Order::Move { name, back } => {
-                let play = self.moves.iter().position(|m| m.name == *name);
-                let play = play.ok_or_else(|| format!("動き {name} がありません"))?;
-                self.attack
-                    .as_mut()
-                    .ok_or(ALONE)?
-                    .start(&self.moves[play])?;
-                self.answer = back.then_some(play);
+                let n = self.moves.iter().position(|m| m.name == *name);
+                let n = n.ok_or_else(|| format!("動き {name} がありません"))?;
+                self.attack.as_mut().ok_or(ALONE)?.start(&self.moves[n])?;
+                self.answer = back.then_some(n);
             }
             Order::Pass { to } => {
                 let attack = self.attack_mut()?;
@@ -542,9 +539,9 @@ impl Floor {
         }
     }
 
-    fn drop_play(&mut self, side: Side) -> Result<(), String> {
+    fn drop_move(&mut self, side: Side) -> Result<(), String> {
         if side == Side::Attack {
-            self.attack_mut()?.drop_play();
+            self.attack_mut()?.drop_move();
         }
         Ok(())
     }
@@ -599,8 +596,8 @@ impl Floor {
         let on = attack.holder;
         attack.win_back(v.map(|v| Rush { v, wait: 0.0 }), on);
         self.restart = Some(Restart::free_throw(attack, on));
-        if let Some(play) = hold.again {
-            let started = attack.start(&play);
+        if let Some(cast) = hold.again {
+            let started = attack.start(&cast);
             started.expect("今の並びでした動き");
         }
     }
@@ -630,8 +627,8 @@ impl Floor {
                 }
             }
             self.restart = Some(restart);
-            if let Some(play) = self.answer {
-                let started = attack.start(&self.moves[play]);
+            if let Some(n) = self.answer {
+                let started = attack.start(&self.moves[n]);
                 started.expect("今の並びでした動き");
             }
             return;
@@ -645,8 +642,8 @@ impl Floor {
         self.defense.squad.enter(back, running);
         let thrower = restart::thrower(&forth);
         attack.line_up(forth, [restart::seen(); PEOPLE], thrower);
-        if let Some(play) = self.answer.take() {
-            let started = attack.start(&self.moves[play]);
+        if let Some(n) = self.answer.take() {
+            let started = attack.start(&self.moves[n]);
             started.expect("打った側が、同じ並びからした動き");
         }
         self.change_ends();
@@ -681,7 +678,7 @@ impl Floor {
             }
             squad.dragged = Some(w);
             squad.cycling = false;
-            self.drop_play(side)?;
+            self.drop_move(side)?;
         }
         let spot = match (side, &self.attack) {
             (Side::Defense, Some(rivals)) => self.defense.unpulled(w, spot, rivals),

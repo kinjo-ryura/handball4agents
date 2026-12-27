@@ -21,9 +21,9 @@ const TICK: f64 = 1.0 / 60.0;
 const NAMES: [&str; 6] = ["LW", "LB", "CB", "RB", "RW", "PV"];
 const CORNERS: [&str; 4] = ["far_low", "far_high", "near_low", "near_high"];
 
-fn read() -> (Formations, Formations, Vec<moves::Play>) {
+fn read() -> (Formations, Formations, Vec<moves::CastMove>) {
     let attack = formation::parse(ATTACK).unwrap();
-    let moves = moves::plays(&moves::parse(MOVES).unwrap(), &attack).unwrap();
+    let moves = moves::cast_all(&moves::parse(MOVES).unwrap(), &attack).unwrap();
     (formation::parse(DEFENSE).unwrap(), attack, moves)
 }
 

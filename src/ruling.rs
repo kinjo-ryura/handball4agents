@@ -176,7 +176,7 @@ impl Throw {
     }
 }
 
-/// 罰則の段階（8:3〜8:10）。重い順に並べられる。
+/// 違反の段階（重さ。8:3〜8:10）。それまでの罰則は数えない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {

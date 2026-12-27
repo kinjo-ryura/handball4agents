@@ -35,9 +35,9 @@ pub struct Cast {
     pub who: BTreeMap<String, String>,
 }
 
-/// 役に人を当てた、再生できる形。
+/// 役に人を当てた動き。
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct Play {
+pub struct CastMove {
     pub name: String,
     pub formation: String,
     /// 人は、並びの名前で書く。
@@ -86,29 +86,29 @@ pub fn parse(text: &str) -> Result<Moves, String> {
 }
 
 /// 役に人を当て、この攻めの並びから終わりまで続けられることを確かめる。
-pub fn plays(moves: &Moves, attack: &Formations) -> Result<Vec<Play>, String> {
-    let mut all: Vec<Play> = vec![];
+pub fn cast_all(moves: &Moves, attack: &Formations) -> Result<Vec<CastMove>, String> {
+    let mut all: Vec<CastMove> = vec![];
     for m in &moves.moves {
         if m.casts.is_empty() {
             return Err(format!("{}: 役をする人が書かれていません", m.name));
         }
         for cast in &m.casts {
             let name = format!("{}（{}）", m.name, cast.name);
-            let play = m
+            let made = m
                 .cast(cast, &name)
-                .and_then(|play| play.check(attack).map(|()| play))
+                .and_then(|made| made.check(attack).map(|()| made))
                 .map_err(|e| format!("{name}: {e}"))?;
             if all.iter().any(|other| other.name == name) {
                 return Err(format!("{name}: 同じ名前が 2 つあります"));
             }
-            all.push(play);
+            all.push(made);
         }
     }
     Ok(all)
 }
 
 impl Move {
-    fn cast(&self, cast: &Cast, name: &str) -> Result<Play, String> {
+    fn cast(&self, cast: &Cast, name: &str) -> Result<CastMove, String> {
         let roles: BTreeSet<&String> = self
             .steps
             .iter()
@@ -134,7 +134,7 @@ impl Move {
                 })
             })
             .collect::<Result<_, _>>()?;
-        Ok(Play {
+        Ok(CastMove {
             name: name.into(),
             formation: self.formation.clone(),
             steps,
@@ -142,7 +142,7 @@ impl Move {
     }
 }
 
-impl Play {
+impl CastMove {
     fn check(&self, attack: &Formations) -> Result<(), String> {
         let spots = &attack
             .formations

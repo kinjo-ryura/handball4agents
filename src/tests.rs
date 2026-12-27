@@ -826,6 +826,32 @@ fn referees_who_disagree() {
     );
     restart(&r, "throw_in", "black");
     assert_eq!(r["timeout"], true);
+
+    // 段階が違えば、重い方（17:6）。
+    for (levels, kind, minutes, report) in [
+        (["progressive", "none"], "warning", 0, false),
+        (["progressive", "suspension"], "suspension", 2, false),
+        (
+            ["disqualification", "suspension"],
+            "disqualification",
+            2,
+            false,
+        ),
+        (
+            ["disqualification", "disqualification_with_report"],
+            "disqualification",
+            2,
+            true,
+        ),
+    ] {
+        let r = only(
+            white_ball(),
+            json!([{"type": "referees_differ_on_punishment", "by": "black:4", "levels": levels}]),
+            json!({"e1.clear_chance": false}),
+        );
+        punished(&r, "black:4", kind, minutes);
+        assert_eq!(r["punishments"][0]["report"], report);
+    }
 }
 
 // --- 位置 ---

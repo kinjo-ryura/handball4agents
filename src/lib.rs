@@ -1,7 +1,7 @@
 //! ハンドボールの場面を入れると、競技規則での判定が返るモデル。
 //!
 //! 場面（状態・出来事・判断）を [`judge`] に渡すと、判定か、足りない判断の問いが返る。
-//! 用語は CONTEXT.md、条文ごとの扱いは docs/coverage.md。
+//! 条文ごとの扱いは docs/coverage.md。
 
 pub mod blocking;
 pub mod court;

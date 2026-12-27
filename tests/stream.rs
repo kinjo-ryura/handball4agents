@@ -18,8 +18,8 @@ fn stream() -> Stream {
     let defense = formation::parse(include_str!("../formations/defense.json")).unwrap();
     let attack = formation::parse(include_str!("../formations/attack.json")).unwrap();
     let all = moves::parse(include_str!("../formations/moves.json")).unwrap();
-    let plays = moves::plays(&all, &attack).unwrap();
-    Stream::new(Floor::new(vec![defense, attack], plays).unwrap()).unwrap()
+    let moves = moves::cast_all(&all, &attack).unwrap();
+    Stream::new(Floor::new(vec![defense, attack], moves).unwrap()).unwrap()
 }
 
 fn order(value: Value) -> Order {
