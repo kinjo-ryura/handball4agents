@@ -28,6 +28,7 @@ const SETTLE: f64 = 1.5;
 /// （打つ人と守る人が一番近づいたときの実測で、近い方から 4 分の 1）。
 const BODY: f64 = 0.4;
 
+#[derive(Clone)]
 pub struct Defense {
     pub squad: Squad,
     /// 今の寄る割合。並びを切り替えても、少しずつ変える。
@@ -57,6 +58,7 @@ pub enum Duty {
 type Layout = (usize, [[f64; 2]; PEOPLE]);
 
 /// 誰が誰を見るか。どちらかの並びが変わったときだけ組み直し、動いている間は、受け渡しでだけ替わる。
+#[derive(Clone)]
 struct Pairs {
     /// 組んだときの、守りと攻めの並び。
     layouts: [Layout; 2],

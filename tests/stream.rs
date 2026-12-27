@@ -1,6 +1,6 @@
 //! ボタンで頼んだ動きが、前の動きから切れ目なく続き、つかまれずにシュートまで行くことを確かめる。
 
-use handball4agents::dots::{Floor, Order};
+use handball4agents::dots::{Floor, Now, Order};
 use handball4agents::pose::{Frame, Joints};
 use handball4agents::scene::Team;
 use handball4agents::stream::{Part, RATE, Stream};
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 const MOVES: [&str; 3] = [
     "ユーゴ（左バックに預ける）",
     "ユーゴ（左サイドに預ける）",
-    "すぐ打つ（センター）",
+    "すぐ打つ",
 ];
 /// 1 度に頼む長さ（秒）。
 const PART: f64 = 0.2;
@@ -52,12 +52,21 @@ fn parts(j: &Joints) -> [(&'static str, [f64; 3], f64); 7] {
     ]
 }
 
+fn apart(a: [f64; 3], b: [f64; 3]) -> f64 {
+    (0..3).map(|k| (b[k] - a[k]).powi(2)).sum::<f64>().sqrt()
+}
+
+/// 白の攻めるゴールに入っているか。
+fn scored(p: &[f64; 3]) -> bool {
+    p[0] >= 40.0 && (p[1] - 10.0).abs() < 1.5 && p[2] < 2.0
+}
+
 fn unbroken(frames: &[Frame]) {
     for (n, w) in frames.windows(2).enumerate() {
         for (who, was) in &w[0].people {
             let now = parts(&w[1].people[who]);
             for ((part, a, fast), (_, b, _)) in parts(was).into_iter().zip(now) {
-                let gone = (0..3).map(|k| (b[k] - a[k]).powi(2)).sum::<f64>().sqrt() * RATE;
+                let gone = apart(a, b) * RATE;
                 assert!(
                     gone < fast,
                     "{n} コマ目に、{who} の{part}が秒速 {gone:.0} m"
@@ -89,6 +98,127 @@ fn a_button_carries_on_from_the_last_move() {
     }
     assert!(frames.len() as f64 / RATE >= 150.0 * PART);
     unbroken(&frames);
+}
+
+/// 押した所まで戻して頼み直しても、見えているコマからは飛ばない。押した動きは、すぐ始まる。
+#[test]
+fn a_button_works_from_the_frame_on_screen() {
+    for name in MOVES {
+        for turn in 0..12 {
+            let mut stream = stream();
+            let mut frames = stream
+                .more(&[], 1.0 + 0.3 * f64::from(turn))
+                .unwrap()
+                .frames;
+            let on_screen = frames.len() - 10;
+            stream.back(on_screen as u64);
+            let part = stream.more(&[move_by(name, Team::White)], PART).unwrap();
+            assert_eq!(part.first, on_screen as u64);
+            assert!(part.shown[1].playing, "{name}: {turn}: まだ始まらない");
+            frames.truncate(on_screen);
+            frames.extend(part.frames);
+            for _ in 0..15 {
+                frames.extend(stream.more(&[], PART).unwrap().frames);
+            }
+            unbroken(&frames);
+        }
+    }
+}
+
+/// 打つ人がボールを持ってから踏み切るまでなら、どのコマからでも、狙う所とキーパーの手を選び直せる。
+#[test]
+fn a_shot_can_be_aimed_while_the_ball_is_in_hand() {
+    for name in MOVES {
+        for n in 0.. {
+            let mut stream = stream();
+            let before = stream.more(&[], 3.0).unwrap();
+            stream.back(60);
+            let first = stream.more(&[move_by(name, Team::White)], PART).unwrap();
+            let mut frames = before.frames[..60].to_vec();
+            let mut shown = before.shown[..60].to_vec();
+            frames.extend(first.frames);
+            shown.extend(first.shown);
+            let from = loop {
+                let start = shown.iter().position(|now| now.aiming.is_some());
+                if let Some(start) = start
+                    && shown.last().unwrap().aiming.is_none()
+                {
+                    break start + n;
+                }
+                assert!(shown.len() as f64 / RATE < 20.0, "{name}: 狙えない");
+                let part = stream.more(&[], PART).unwrap();
+                frames.extend(part.frames);
+                shown.extend(part.shown);
+            };
+            if shown[from].aiming.is_none() {
+                assert!(n >= 8, "{name}: 選べるのが {n} コマしかない");
+                break;
+            }
+            let same = n % 2 == 0;
+            let (aim, guard) = ("left_high", if same { "left_high" } else { "right_low" });
+            let orders = [
+                order(json!({"do": "aim", "to": aim})),
+                order(json!({"do": "guard", "to": guard})),
+            ];
+            stream.back(from as u64);
+            let part = stream
+                .more(&orders, PART)
+                .unwrap_or_else(|e| panic!("{name}: {n}: {e}"));
+            frames.truncate(from);
+            frames.extend(part.frames);
+            let mut ball = part.ball;
+            for _ in 0..15 {
+                let part = stream.more(&[], PART).unwrap();
+                frames.extend(part.frames);
+                ball.extend(part.ball);
+            }
+            unbroken(&frames);
+            let goal = ball.iter().any(scored);
+            assert_eq!(goal, !same, "{name}: {n}: キーパーの手と結果が合わない");
+        }
+    }
+}
+
+/// 打つのを待っている動きは、その前へ戻しても無くならない。
+#[test]
+fn a_waiting_move_outlives_going_back() {
+    let mut stream = stream();
+    let mut shown = stream.more(&[move_of("すぐ打つ")], PART).unwrap().shown;
+    let aimed = |shown: &[Now]| shown.iter().position(|now| now.aiming.is_some());
+    while aimed(&shown).is_none() {
+        shown.extend(stream.more(&[], PART).unwrap().shown);
+    }
+    let start = aimed(&shown).unwrap();
+    stream.back(start as u64 - 3);
+    let part = stream.more(&[move_of(MOVES[0])], PART).unwrap();
+    assert!(part.shown[4].aiming.is_some());
+    stream.back(start as u64 + 2);
+    let aim = json!({"do": "aim", "to": "left_high"});
+    let mut shown = stream.more(&[order(aim)], PART).unwrap().shown;
+    while shown.len() < 1000 {
+        shown.extend(stream.more(&[], PART).unwrap().shown);
+    }
+    let shots = shown.chunk_by(|a, b| a.aiming.is_some() == b.aiming.is_some());
+    let shots = shots.filter(|now| now[0].aiming.is_some()).count();
+    assert_eq!(shots, 2, "待っていた動きが始まらない");
+}
+
+/// 何も頼まずに戻しただけなら、同じ動きが続く。
+#[test]
+fn going_back_alone_changes_nothing() {
+    let mut stream = stream();
+    let mut frames = stream.more(&[], 2.0).unwrap().frames;
+    let last = frames.len() - 10;
+    stream.back(last as u64);
+    let part = stream.more(&[], PART).unwrap();
+    for (was, now) in frames.split_off(last).iter().zip(&part.frames) {
+        for (who, was) in &was.people {
+            for ((part, a, _), (_, b, _)) in parts(was).into_iter().zip(parts(&now.people[who])) {
+                let off = apart(a, b);
+                assert!(off < 0.02, "{who} の{part}が {off:.2} m ずれる");
+            }
+        }
+    }
 }
 
 /// 打つ人が走り込んだ後に頼むと、シュートが終わるまで待つので、攻守が入れ替わっている。
@@ -156,7 +286,6 @@ fn every_button_ends_in_a_shot() {
             shown.extend(part.shown);
             part = stream.more(&[], PART).unwrap();
         }
-        let scored = |p: &[f64; 3]| p[0] >= 40.0 && (p[1] - 10.0).abs() < 1.5 && p[2] < 2.0;
         let goal = ball.iter().position(scored);
         let goal = goal.unwrap_or_else(|| panic!("{name}: ゴールに入らない")) as f64 / 2.0;
         // 見えている攻守も、見えているゴールと一緒に替わる。

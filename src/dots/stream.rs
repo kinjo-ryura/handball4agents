@@ -10,6 +10,9 @@ pub struct Now {
     pub attacker: Team,
     /// 決まった動きの途中か。シュートなら、入るか、止められるか、外れるまで。
     pub playing: bool,
+    /// 打つ人がボールを持ってから、踏み切る（床からなら、放す）までは、狙う所とキーパーの手を替えられる。
+    /// その間だけ、打つ人の、背番号より 1 小さい数を入れる。
+    pub aiming: Option<usize>,
 }
 
 impl Floor {
@@ -28,11 +31,7 @@ impl Floor {
     /// 覚えている中で、時刻 `t` のこと。
     pub(crate) fn at(&self, t: f64) -> Now {
         let known = self.seen.partition_point(|m| m.t <= t);
-        let m = &self.seen[known.saturating_sub(1)];
-        Now {
-            attacker: m.attacker,
-            playing: m.playing,
-        }
+        self.seen[known.saturating_sub(1)].now
     }
 
     /// 誰かがボールを持っていて、つかまれてもいないか。パスもシュートもつかまれたことも、終わって 1 コマ経つまで点の動きに書けない。
@@ -41,6 +40,24 @@ impl Floor {
             |m: &Moment| matches!(m.ball, Ball::Held(_) | Ball::Dead(_)) && m.holds.is_none();
         let last = |m: &&Moment| m.t > self.clock - EVERY - TICK;
         self.seen.iter().rev().take_while(last).all(held)
+    }
+
+    /// 後で `back_to` で戻るための、今の所。
+    pub(crate) fn mark(&mut self) -> Floor {
+        let seen = std::mem::take(&mut self.seen);
+        let mark = self.clone();
+        self.seen = seen;
+        mark
+    }
+
+    /// `mark` を取った所まで戻し、同じ動きで時刻 `at` まで進める。
+    pub(crate) fn back_to(&mut self, mark: Floor, at: f64) {
+        let mut seen = std::mem::take(&mut self.seen);
+        seen.truncate(seen.partition_point(|m| m.t <= mark.clock));
+        *self = Floor { seen, ..mark };
+        while self.clock + TICK <= at {
+            self.tick();
+        }
     }
 
     /// `from` より後の、始まった時刻と、点の動き。それより前は忘れる。

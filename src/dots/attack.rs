@@ -65,6 +65,11 @@ pub enum Aim {
     FarHigh,
     NearLow,
     NearHigh,
+    /// 打つ人から見て、左か右の隅。
+    LeftLow,
+    LeftHigh,
+    RightLow,
+    RightHigh,
     /// 遠い側の柱の脇。
     Wide,
 }
@@ -72,17 +77,22 @@ pub enum Aim {
 impl Aim {
     /// ゴールラインの上の所。`far` は、遠い側の符号。
     pub fn on_line(self, far: f64) -> Point3 {
-        let (aside, high) = match self {
-            Aim::FarLow => (ASIDE, LOW),
-            Aim::FarHigh => (ASIDE, HIGH),
-            Aim::NearLow => (-ASIDE, LOW),
-            Aim::NearHigh => (-ASIDE, HIGH),
-            Aim::Wide => (WIDE, LOW),
+        let (x, high) = match self {
+            Aim::FarLow => (far * ASIDE, LOW),
+            Aim::FarHigh => (far * ASIDE, HIGH),
+            Aim::NearLow => (-far * ASIDE, LOW),
+            Aim::NearHigh => (-far * ASIDE, HIGH),
+            Aim::LeftLow => (-ASIDE, LOW),
+            Aim::LeftHigh => (-ASIDE, HIGH),
+            Aim::RightLow => (ASIDE, LOW),
+            Aim::RightHigh => (ASIDE, HIGH),
+            Aim::Wide => (far * WIDE, LOW),
         };
-        [far * aside, 0.0, high]
+        [x, 0.0, high]
     }
 }
 
+#[derive(Clone)]
 pub struct Attack {
     pub squad: Squad,
     /// ボールを持つ人。放した瞬間から、受ける人を指す。
@@ -112,6 +122,7 @@ pub struct Attack {
     feet: [Feet; PEOPLE],
 }
 
+#[derive(Clone)]
 pub struct Throw {
     pub to: usize,
     /// 腰と胸を開き切ってからの秒数。
@@ -119,6 +130,7 @@ pub struct Throw {
 }
 
 /// 再生している決まった動き。`next` は次に出すパス。
+#[derive(Clone)]
 struct Running {
     cast: moves::CastMove,
     steps: Vec<Step>,
@@ -137,11 +149,13 @@ struct Step {
 }
 
 /// 受ける人の動き。パスが放された瞬間に動き出す。
+#[derive(Clone)]
 enum Carry {
     ToPass(Walk),
     ToShoot(RunUp),
 }
 
+#[derive(Clone)]
 struct Walk {
     steps: u8,
     /// 速さと向き。放された次の計算で決まる。
@@ -150,7 +164,7 @@ struct Walk {
     caught: Option<(Point, f64)>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RunUp {
     steps: u8,
     v: Point,
@@ -268,6 +282,11 @@ impl Attack {
         matches!(self.carry, Some(Carry::ToShoot(_)))
     }
 
+    /// 打つ人がボールを持ってから、踏み切る（床からなら、放す）までか。狙う所は、この間まで替えられる。
+    pub fn aiming(&self) -> bool {
+        matches!(&self.carry, Some(Carry::ToShoot(run)) if run.since.is_some())
+    }
+
     pub fn go(&mut self, formation: usize) {
         (self.running, self.carry, self.shot, self.throw) = (None, None, None, None);
         self.hold = None;
@@ -279,6 +298,28 @@ impl Attack {
         self.running = None;
     }
 
+    /// `cast` を始められるまでの、パスの数。同じ数なら、ボールが来た向きのまま出すものを小さくする。
+    pub fn wait_for(&self, cast: &moves::CastMove) -> (usize, bool) {
+        let first = cast.steps[0].pass.each_ref();
+        let [Ok(from), Ok(to)] = first.map(|name| self.squad.standing(name)) else {
+            return (usize::MAX, false);
+        };
+        let goals = self.squad.goals();
+        let passes = |a: usize, b: usize| {
+            let (one, other) = (goals[a][0], goals[b][0]);
+            let between = |w: &usize| {
+                let x = goals[*w][0];
+                one.min(other) < x && x < one.max(other) && !is_pivot(goals[*w])
+            };
+            usize::from(a != b) + (0..PEOPLE).filter(between).count()
+        };
+        let wait = match &self.throw {
+            Some(next) if from != self.holder || to != next.to => 1 + passes(next.to, from),
+            _ => passes(self.holder, from),
+        };
+        (wait, (goals[to][0] - goals[from][0]) * self.way < 0.0)
+    }
+
     /// 決まった動きを始める。動きに書いた名前は所として読み、今その所にいる人に当てるので、入れ替わったまま続けられる。
     pub fn start(&mut self, cast: &moves::CastMove) -> Result<(), String> {
         let formation = self.squad.formation_named(&cast.formation)?;
@@ -286,12 +327,7 @@ impl Attack {
         if formation != self.squad.current {
             self.go(formation);
         }
-        let place = |name: &String| self.squad.index(name);
-        let here = |name: &String| {
-            let whose = place(name)?;
-            let found = self.squad.place.iter().position(|p| *p == whose);
-            found.ok_or_else(|| format!("{name} の所に誰もいません"))
-        };
+        let here = |name: &String| self.squad.standing(name);
         let steps = cast
             .steps
             .iter()
@@ -301,19 +337,17 @@ impl Attack {
                     from: here(&s.pass[0])?,
                     to: here(&s.pass[1])?,
                     runs: runs
-                        .map(|(w, whose)| Ok((here(w)?, place(whose)?)))
+                        .map(|(w, whose)| Ok((here(w)?, self.squad.index(whose)?)))
                         .collect::<Result<_, String>>()?,
                     carry: s.carry,
                     shoot: s.shoot,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        // 回していなければ、始める人の方へ回し始める。回している途中なら、その流れのまま来るのを待つ。
-        if !self.circulating {
-            let goals = self.squad.goals();
-            let toward = goals[steps[0].from][0] - goals[self.holder][0];
-            self.way = sign(toward).unwrap_or(self.way);
-        }
+        // 始める人の方へ回す。
+        let goals = self.squad.goals();
+        let toward = goals[steps[0].from][0] - goals[self.holder][0];
+        self.way = sign(toward).unwrap_or(self.way);
         self.running = Some(Running {
             cast: cast.clone(),
             steps,

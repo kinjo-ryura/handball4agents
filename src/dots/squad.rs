@@ -33,6 +33,7 @@ const ARRIVED: f64 = 0.1;
 const PAUSE: f64 = 1.0;
 
 /// 人は、左（守る人から見て）から並べた番号で指す。
+#[derive(Clone)]
 pub struct Squad {
     /// 図で直すと、ここが変わる。
     pub data: Formations,
@@ -82,6 +83,13 @@ impl Squad {
     pub fn index(&self, name: &str) -> Result<usize, String> {
         let found = self.who.iter().position(|w| w == name);
         found.ok_or_else(|| format!("{name} がいません"))
+    }
+
+    /// 並びの `name` の所に、今いる人。
+    pub fn standing(&self, name: &str) -> Result<usize, String> {
+        let whose = self.index(name)?;
+        let found = self.place.iter().position(|p| *p == whose);
+        found.ok_or_else(|| format!("{name} の所に誰もいません"))
     }
 
     pub fn formation(&self) -> &Formation {

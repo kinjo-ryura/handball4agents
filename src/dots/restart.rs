@@ -76,6 +76,7 @@ pub const BACK: f64 = 3.5;
 /// 並び終えたとみなす、行き先までの長さ（m。仮の値）。
 const SET: f64 = 0.2;
 
+#[derive(Clone)]
 pub struct Restart {
     pub stage: Stage,
     /// その段に入ってからの秒数。
@@ -100,6 +101,7 @@ pub struct Restart {
 }
 
 /// 誰も持っていないボールの道。
+#[derive(Clone)]
 enum Fall {
     /// 当たった所から、止まる所へ転がる。
     Roll([Point; 2]),

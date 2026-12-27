@@ -14,6 +14,7 @@ pub const GRIP: f64 = 0.5;
 const WHISTLE: f64 = 1.15;
 const HALT: f64 = 2.9;
 
+#[derive(Clone)]
 pub struct Hold {
     /// つかんだ守り。
     pub by: usize,
