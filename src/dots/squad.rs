@@ -3,7 +3,10 @@
 use std::array::from_fn;
 
 use super::loose::CLEAR;
-use super::place::{Point, ahead, between, dot, edge, heading, length, mix, skirt, to_court};
+use super::place::{
+    Point, ahead, around, between, dot, edge, heading, length, mix, skirt, to_court,
+};
+use crate::court::GOAL_AREA;
 use crate::formation::{Formation, Formations, PEOPLE};
 
 /// 並びを切り替えるときと、守る人が動くときの速さ（m/秒。仮の値）。
@@ -191,7 +194,7 @@ impl Squad {
     }
 
     /// 反対のゴールの前の `goals` へ走る。`keep_out` なら、スローオフの円の中を通らない。
-    /// ボールを持つ `carrier` は、勢いで線を越えそうなら、向きを変える前に止まる。
+    /// ボールを持つ `carrier` は、ゴールエリアを回り、勢いで線を越えそうなら、向きを変える前に止まる。
     pub fn cross(
         &mut self,
         goals: [Point; PEOPLE],
@@ -204,13 +207,16 @@ impl Squad {
                 continue;
             }
             let shown = &mut self.shown[w];
+            let carries = carrier == Some(w);
             let dir = if keep_out {
                 skirt(*shown, goal)
+            } else if carries {
+                around(*shown, goal, GOAL_AREA + CLEAR)
             } else {
                 heading(*shown, goal)
             };
             let rush = &mut self.rush[w];
-            if carrier == Some(w) && !stops_inside(*shown, rush.v) {
+            if carries && !stops_inside(*shown, rush.v, goal) {
                 rush.brake(shown, dt);
             } else {
                 rush.on(shown, dir, between(*shown, goal), CROSS, dt);
@@ -264,11 +270,11 @@ impl Rush {
     }
 }
 
-/// `at` を `v` で走る人が、今から止まれば、足がコートの線もゴールエリアの縁も越えないか。
-/// もう縁のすぐそばにいる人は、それより近づかなければよい。
-pub fn stops_inside(at: Point, v: Point) -> bool {
+/// `to` へ向かって `at` を `v` で走る人が、今から止まれば、足がコートの線もゴールエリアの縁も越えないか。
+/// もう縁のすぐそばにいるか、すぐそばへ行く人は、それより近づかなければよい。
+pub fn stops_inside(at: Point, v: Point, to: Point) -> bool {
     let there = ahead(at, v, length(v) / (2.0 * STOP));
-    edge(there) >= edge(at).min(CLEAR) - 1e-6
+    edge(there) >= edge(at).min(edge(to)).min(CLEAR) - 1e-6
 }
 
 /// 所から所への移り方。
@@ -379,4 +385,51 @@ impl Leg {
 /// ゆっくり動き出して、ゆっくり止まる。
 fn ease(s: f64) -> f64 {
     s * s * (3.0 - 2.0 * s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::TICK;
+    use super::super::place::flip;
+    use super::*;
+    use crate::formation;
+
+    /// ボールを持つ人は、ゴールエリアが間にあっても、走っていた向きがそちらでも、足を入れずに回って、行き先に着く。
+    #[test]
+    fn the_carrier_goes_around_the_goal_area() {
+        let data = include_str!("../../formations/attack.json");
+        let data = formation::parse(data).unwrap();
+        let (left, right) = ([-9.0, 0.5], [8.1, 1.5]);
+        let (pivot, back) = ([2.5, 6.22], [-5.5, 9.7]);
+        let ways = [
+            (left, right),
+            (right, left),
+            (left, pivot),
+            (pivot, left),
+            (back, right),
+            (right, pivot),
+        ];
+        let ways = ways.into_iter().flat_map(|(from, to)| {
+            let there = [(from, to), (flip(from), flip(to))];
+            there.into_iter().flat_map(|w| [(w, 0.0), (w, 2.0)])
+        });
+        for ((from, to), speed) in ways {
+            let mut squad = Squad::new(data.clone());
+            squad.shown[0] = from;
+            let v = heading(from, to).map(|d| d * speed);
+            if stops_inside(from, v, to) {
+                squad.rush[0].v = v;
+            }
+            squad.crossing[0] = true;
+            let least = edge(from).min(edge(to)).min(CLEAR);
+            let mut t = 0.0;
+            while squad.crossing[0] {
+                squad.cross([to; PEOPLE], false, Some(0), TICK);
+                let at = squad.shown[0];
+                assert!(edge(at) > least - 0.02, "{from:?} から {to:?}: {at:?}");
+                t += TICK;
+                assert!(t < 12.0, "{from:?} から {to:?}: {at:?} で止まる");
+            }
+        }
+    }
 }

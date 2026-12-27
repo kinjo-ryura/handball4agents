@@ -393,6 +393,8 @@ fn a_deflected_ball_goes_on() {
     let support = ["white:1", "white:4"];
     let side = Some((json!("side"), [37.0, 20.0, 0.6]));
     let goal = Some((json!("goal"), [40.0, 10.5, 0.8]));
+    let far_goal = Some((json!("far_goal"), [0.0, 10.5, 0.8]));
+    let far_outer_goal = Some((json!("far_outer_goal"), [0.0, 12.5, 0.6]));
     let save = Some((json!({"save": "allowed"}), [38.9, 10.0, 1.0]));
     let floor = 0.095;
     for (end, who, point, restart, turned) in [
@@ -429,6 +431,21 @@ fn a_deflected_ball_goes_on() {
         ),
         (None, ["black:4", "black:1"], [33.0, 17.0, 1.0], None, true),
         (goal, mates, [0.0; 3], Some(["throw_off", "black"]), true),
+        // 打った側が守るゴールラインを越えても、攻守は入れ替わらない。
+        (
+            far_outer_goal,
+            support,
+            [0.3, 12.5, floor],
+            Some(["goalkeeper_throw", "white"]),
+            false,
+        ),
+        (
+            far_goal,
+            support,
+            [0.0; 3],
+            Some(["throw_off", "white"]),
+            false,
+        ),
     ] {
         let scored = point == [0.0; 3];
         let mut dots = deflected(end.clone(), who, point);

@@ -118,16 +118,14 @@ impl Chasers<'_> {
             let ball = [x, y];
             // ゴールエリアの中は、そこを守るキーパーだけが拾える。
             let then = if out(ball) < GOAL_AREA {
-                let stand = beside(ball, self.keeper.settles());
-                let there = out(stand) <= GOAL_AREA - CLEAR && comes(self.keeper, stand, t);
-                there.then_some(Then::Kept {
+                let stand = within(ball, self.keeper.settles());
+                comes(self.keeper, stand, t).then_some(Then::Kept {
                     again: false,
                     stand,
                 })
             } else if out(flip(ball)) < GOAL_AREA {
-                let stand = beside(ball, self.support.settles());
-                let there = out(flip(stand)) <= GOAL_AREA - CLEAR && comes(self.support, stand, t);
-                there.then_some(Then::Kept { again: true, stand })
+                let stand = flip(within(flip(ball), flip(self.support.settles())));
+                comes(self.support, stand, t).then_some(Then::Kept { again: true, stand })
             } else {
                 self.taken(ball, v, t)
             };
@@ -189,7 +187,8 @@ impl Chase {
             }
         }
         let on_time = self.arrives(high, t).is_some_and(|at| t - at < EVERY);
-        (on_time && stops_inside(self.stand, dir.map(|d| d * high))).then_some(high)
+        let v = dir.map(|d| d * high);
+        (on_time && stops_inside(self.stand, v, self.stand)).then_some(high)
     }
 
     fn stops(&self, t: f64) -> bool {
@@ -235,6 +234,17 @@ pub fn beside(ball: Point, from: Point) -> Point {
     ahead(ball, heading(ball, from), reach)
 }
 
+/// `from` から来るキーパーが、ゴールエリアの中の `ball` を拾うときに立つ所。足もゴールエリアの中に置く。
+/// 手前では足が外に出るなら、ボールよりゴールの側に立つ。
+fn within(ball: Point, from: Point) -> Point {
+    let stand = beside(ball, from);
+    if out(stand) <= GOAL_AREA - CLEAR {
+        stand
+    } else {
+        put_at(ball, out(ball) - REACH - BEHIND)
+    }
+}
+
 /// 気づくまではその場で止まり、それから拾いに走る。コートプレーヤーなので、ゴールエリアには入らず、脇を回る。
 /// `pace` は、着くときに残す速さ。`since` は、当たってからの秒数。
 pub fn chase(at: &mut Point, rush: &mut Rush, stand: Point, pace: f64, since: f64, dt: f64) {
@@ -257,12 +267,18 @@ pub fn chase(at: &mut Point, rush: &mut Rush, stand: Point, pace: f64, since: f6
 
 /// ゴールからの距離が `least` より近ければ、その距離まで離した所。
 pub fn outside(p: Point, least: f64) -> Point {
-    let far = out(p);
-    if far >= least {
-        return p;
-    }
+    if out(p) >= least { p } else { put_at(p, least) }
+}
+
+/// ゴールからの距離が `most` より遠ければ、その距離まで寄せた所。
+pub fn inside(p: Point, most: f64) -> Point {
+    if out(p) <= most { p } else { put_at(p, most) }
+}
+
+/// ゴールから見た向きはそのままで、ゴールからの距離を `far` にした所。
+fn put_at(p: Point, far: f64) -> Point {
     let post = p[0].clamp(-HALF_GOAL, HALF_GOAL);
-    let more = least / far.max(1e-9);
+    let more = far / out(p).max(1e-9);
     [post + (p[0] - post) * more, p[1] * more]
 }
 
@@ -270,7 +286,7 @@ pub fn outside(p: Point, least: f64) -> Point {
 mod tests {
     use super::super::keeper::behind_attack;
     use super::*;
-    use crate::court::WIDTH;
+    use crate::court::{LENGTH, WIDTH};
     use crate::play::BALL_RADIUS;
     use crate::rebound::Surface;
 
@@ -355,20 +371,68 @@ mod tests {
         assert!((at - 1.1).abs() < 0.06, "{at}");
     }
 
-    /// 守りの手に当たったボールの、この後。`off` は、手のひらの向き。
-    fn after(off: Point3, v: Point3, saved: Option<(f64, BodyPart)>) -> Loose {
+    /// どこで止まったボールにも、誰かが届く。ゴールエリアの中なら、そこを守るキーパーが、足も中に置いて拾う。
+    #[test]
+    fn a_ball_at_rest_is_picked_up_anywhere() {
+        let (shooters, foes) = ([[-3.0, 9.5]; PEOPLE], [[2.0, 7.0]; PEOPLE]);
+        let all = chasers(&shooters, &foes);
+        let rim = (0..=12).flat_map(|n| {
+            let (sin, cos) = (f64::from(n) * 15.0).to_radians().sin_cos();
+            [5.0, 5.5, 5.9, 5.99, 6.01, 6.3].map(|far| {
+                let x = HALF_GOAL.copysign(cos) + far * cos;
+                [x, (far * sin).max(0.1)]
+            })
+        });
+        let floor = (-9..=9).step_by(3).flat_map(|x| {
+            let along = (1..40).step_by(6);
+            along.map(move |y| [f64::from(x), f64::from(y)])
+        });
+        for ball in rim.flat_map(|p| [p, flip(p)]).chain(floor) {
+            let [x, y] = ball;
+            let Some((_, then)) = all.first(|_| [x, y, BALL_RADIUS], LONGEST) else {
+                panic!("{ball:?} に誰も届かない");
+            };
+            let far = out(flip(ball)) < GOAL_AREA;
+            if !far && out(ball) >= GOAL_AREA {
+                continue;
+            }
+            let Then::Kept { again, stand } = then else {
+                panic!("{ball:?}: {then:?}");
+            };
+            assert_eq!(again, far, "{ball:?}");
+            let feet = if far { flip(stand) } else { stand };
+            assert!(out(feet) <= GOAL_AREA - CLEAR + 1e-9, "{ball:?}: {stand:?}");
+            assert!(between(ball, stand) <= REACH + BEHIND + 1e-9, "{ball:?}");
+        }
+    }
+
+    /// 押されて動く重さが `mass` の所に、`v` で飛んできたボールが当たった。`off` は、当たった面の向き。
+    fn met(mass: f64, off: Point3, v: Point3) -> Met {
         let long = (off[0] * off[0] + off[1] * off[1] + off[2] * off[2]).sqrt();
-        let surface = Surface {
-            off: off.map(|o| o / long),
-            mass: 1.9,
-        };
-        let met = Met {
+        let off = off.map(|o| o / long);
+        Met {
             at: 0.3,
             with: BodyPart::Allowed,
-            path: Path::new([0.5, 7.0, 2.2], v, surface),
-        };
+            path: Path::new([0.5, 7.0, 2.2], v, Surface { off, mass }),
+        }
+    }
+
+    /// 守りの手に当たったボールの、この後。`off` は、手のひらの向き。
+    fn after(off: Point3, v: Point3, saved: Option<(f64, BodyPart)>) -> Loose {
         let shooters = [[0.0, 9.5]; PEOPLE];
-        Loose::new(met, saved, &chasers(&shooters, &FAR))
+        Loose::new(met(1.9, off, v), saved, &chasers(&shooters, &FAR))
+    }
+
+    /// 胴に強く当たって隅へ転がると、誰も追いつけずに、打った側が守るゴールラインを越える。シュートは、当たったところで終わる。
+    #[test]
+    fn a_hard_rebound_crosses_the_far_goal_line() {
+        let (shooters, foes) = ([[0.0, 9.5]; PEOPLE], [[0.0, 7.0]; PEOPLE]);
+        let met = met(37.0, [0.12, 1.0, 0.1], [0.0, -23.0, -4.0]);
+        let loose = Loose::new(met, None, &chasers(&shooters, &foes));
+        assert_eq!(loose.then, Then::Cross(Line::FarOuterGoal), "{loose:?}");
+        let [_, y, _] = loose.met.path.at(loose.until);
+        assert!((y - LENGTH).abs() < 1e-6, "{y}");
+        assert_eq!(loose.ended(0.3).unwrap().how, How::Block(BodyPart::Allowed));
     }
 
     /// かすめただけなら、そのまま入る。途中でキーパーに当たれば、そこで止まる。シュートは、それまで続く。

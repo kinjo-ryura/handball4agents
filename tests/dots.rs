@@ -150,6 +150,7 @@ impl After {
         match shot.off.as_ref().unwrap().end.map(|end| end.how) {
             Some(Stop::Goal) => After::ThrowOff,
             Some(Stop::OuterGoal | Stop::Side) => After::ThrowIn,
+            Some(Stop::FarGoal | Stop::FarOuterGoal) => panic!("今ある動きと並びでは起きない"),
             Some(Stop::Save(_)) => After::GoalkeeperThrow,
             None => {
                 let restart = shot.restart.as_ref().unwrap();
@@ -966,6 +967,22 @@ fn defenders_start_after_the_wind_up() {
     let (moved, thrown) = (moved.unwrap(), thrown.unwrap());
     assert!((moved - 0.2).abs() < 0.04, "{moved:.2} 秒");
     assert!((thrown - 0.33).abs() < 0.04, "{thrown:.2} 秒");
+}
+
+/// 前の動きの途中で頼んだ動きは、いつ頼んでも、最後のシュートまで行く。
+#[test]
+fn a_move_asked_for_during_another_is_not_lost() {
+    for ticks in (0..300).step_by(10) {
+        let mut floor = floor();
+        floor.foresee(&Order::Circulate).unwrap();
+        floor.order(&move_of("すぐ打つ（左バック）")).unwrap();
+        for _ in 0..ticks {
+            floor.step(TICK);
+        }
+        let dots = floor.foresee(&move_of("すぐ打つ（右バック）")).unwrap();
+        let last = dots.shots.last().map(|s| s.by.id);
+        assert_eq!(last, Some(Id::Player(5)), "{ticks} 刻みの後");
+    }
 }
 
 /// 攻守を入れ替えると、12 人とも、今いる所から反対のゴールの前へ走る。
