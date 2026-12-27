@@ -1,7 +1,16 @@
 //! 続けて見せるために、動きを少しずつ進める。
 
-use super::{Attack, Ball, EVERY, Floor, Moment, TICK};
+use super::{Ball, EVERY, Floor, Moment, TICK};
+use crate::scene::Team;
 use crate::steps::Dots;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Now {
+    /// 攻めているチーム。
+    pub attacker: Team,
+    /// 決まった動きの途中か。シュートなら、入るか、止められるか、外れるまで。
+    pub playing: bool,
+}
 
 impl Floor {
     pub(crate) fn now(&self) -> f64 {
@@ -16,9 +25,14 @@ impl Floor {
         }
     }
 
-    /// 決まった動きをしているか。
-    pub(crate) fn playing(&self) -> bool {
-        self.attack.as_ref().is_some_and(Attack::playing)
+    /// 覚えている中で、時刻 `t` のこと。
+    pub(crate) fn at(&self, t: f64) -> Now {
+        let known = self.seen.partition_point(|m| m.t <= t);
+        let m = &self.seen[known.saturating_sub(1)];
+        Now {
+            attacker: m.attacker,
+            playing: m.playing,
+        }
     }
 
     /// 誰かがボールを持っていて、つかまれてもいないか。パスもシュートもつかまれたことも、終わって 1 コマ経つまで点の動きに書けない。
