@@ -20,7 +20,7 @@
       "name": "すぐ打つ",
       "formation": "3-3",
       "steps": [
-        {"pass": ["出す", "打つ"], "carry": 0, "shoot": true}
+        {"pass": ["出す", "打つ"], "carry": 3, "shoot": true}
       ],
       "casts": [
         {"name": "左バック", "who": {"出す": "CB", "打つ": "LB"}},

@@ -739,6 +739,13 @@ impl Figure {
                 });
             }
         }
+        let caught = play.actions.iter().filter_map(|a| match a.kind {
+            Kind::Catch { by, at, point } if by == who => Some((at, point)),
+            _ => None,
+        });
+        // しゃがんで拾うものと、立ったまま受けるもの。
+        let (stoops, upright): (_, Vec<_>) =
+            caught.partition(|(_, point)| point[2] < stooping::BELOW * body.height);
         let mut f = Figure {
             height: body.height,
             goalkeeper: play.state.is_goalkeeper(who),
@@ -796,21 +803,10 @@ impl Figure {
                     _ => None,
                 })
                 .collect(),
-            stoops: play
-                .actions
-                .iter()
-                .filter_map(|a| match a.kind {
-                    Kind::Catch { by, at, point }
-                        if by == who && point[2] < stooping::BELOW * body.height =>
-                    {
-                        Some((at, point))
-                    }
-                    _ => None,
-                })
-                .collect(),
+            stoops,
         };
         f.place_hips(&jumps, &braked);
-        f.place_tilt(&throws, body.throwing_hand, &jumps);
+        f.place_tilt(&throws, body.throwing_hand, &jumps, &upright);
         let legs: Vec<&Throw> = throws
             .iter()
             .filter(|s| s.leap.is_some() || braked.iter().any(|b| b.release == s.release))
@@ -1167,7 +1163,14 @@ impl Figure {
         tilt
     }
 
-    fn place_tilt(&mut self, throws: &[&Throw], hand: Side, jumps: &[Jump]) {
+    /// `upright` は、立ったまま受ける時刻と、ボールの所。
+    fn place_tilt(
+        &mut self,
+        throws: &[&Throw],
+        hand: Side,
+        jumps: &[Jump],
+        upright: &[(f64, Point3)],
+    ) {
         let mut tilt = Track::default();
         let ready = [if self.goalkeeper { keeping::LEAN } else { 0.14 }, 0.0, 0.0];
         // 投げている途中から始まるなら、0 秒はもう構えていない。
@@ -1215,12 +1218,28 @@ impl Figure {
             tilt.push(s.reach + 0.15, bent);
             tilt.push(s.reach + 0.5, ready);
         }
+        // 倒す前と起きた後が、投げている途中なら、投げる動きのほうに任せる。
+        let throwing = |t: f64| throws.iter().any(|s| s.draw < t && t < settle(s) + 0.1);
+        let mut bend = |at: f64, bent: Point3| {
+            let keys = [
+                (at - stooping::DOWN, ready),
+                (at, bent),
+                (at + stooping::UP, ready),
+            ];
+            for (t, lean) in keys.into_iter().filter(|(t, _)| !throwing(*t)) {
+                tilt.push(t, lean);
+            }
+        };
+        for (at, point) in upright {
+            let bent = self.reach(self.near_hand(*at, *point), *at, ready, *point);
+            if bent != ready {
+                bend(*at, bent);
+            }
+        }
         for (at, point) in &self.stoops {
             let side = self.near_hand(*at, *point);
             let bent = self.reach(side, *at, [stooping::LEAN, 0.0, 0.0], *point);
-            tilt.push(at - stooping::DOWN, ready);
-            tilt.push(*at, bent);
-            tilt.push(at + stooping::UP, ready);
+            bend(*at, bent);
             // 肩がボールの真上に来ても届かなければ、届くまで腰を落とす。
             let gap = sub(*point, self.shoulder(side, *at, bent));
             let arm = 0.98 * ARM * self.height;

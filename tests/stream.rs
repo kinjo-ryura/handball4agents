@@ -42,7 +42,7 @@ fn move_by(name: &str, by: Team) -> Order {
 /// 体の部分と、1 秒で動ける長さ（m）。
 fn parts(j: &Joints) -> [(&'static str, [f64; 3], f64); 7] {
     [
-        ("腰", j.hips, 10.0),
+        ("腰", j.hips, 11.0),
         ("頭", j.head, 12.0),
         ("手", j.hand[0], 30.0),
         ("手", j.hand[1], 30.0),

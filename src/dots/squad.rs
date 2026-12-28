@@ -4,10 +4,11 @@ use std::array::from_fn;
 
 use super::loose::CLEAR;
 use super::place::{
-    Point, ahead, around, between, dot, edge, heading, length, mix, skirt, to_court,
+    Point, ahead, around, between, dot, edge, heading, length, mix, nearest, out, skirt, to_court,
 };
 use crate::court::GOAL_AREA;
 use crate::formation::{Formation, Formations, PEOPLE};
+use crate::gait::{QUICK, jump};
 
 /// 並びを切り替えるときと、守る人が動くときの速さ（m/秒。仮の値）。
 pub const RUN: f64 = 3.0;
@@ -21,9 +22,13 @@ pub const CROSS: Pace = Pace {
 const STOP: f64 = 8.5;
 /// 決まった動きで、ボールを持たずに走る速さ（m/秒。仮の値）。
 pub const DASH: f64 = 5.0;
-/// 走り込んで受ける人の、受けるときの速さ（m/秒）と、その速さになるまでの加速（m/秒²）。どちらも仮の値。
+/// 走り込んで受ける人の、一番速いとき（m/秒）と、その速さになるまでの加速（m/秒²）。走って受けて打った人の実測の中央値。
 pub const RUN_IN: f64 = 4.0;
-pub const SPEED_UP: f64 = 5.0;
+pub const SPEED_UP: f64 = 2.6;
+/// 打つ人が受けるときの、一番近い守りまでの間（m。実測の中央値）。守りが前にいるほど、走り込む長さが縮む。
+const RECEIVE_AWAY: f64 = 3.6;
+/// 受けてから、1 歩で踏み切って床を離れるまでに進む長さ（m）。
+const LEAP: f64 = RUN_IN * (QUICK + jump::PLANT_TO_TAKEOFF);
 /// 走り込む人が、その速さになるまでの時間（秒）と、進む長さ（m）。
 const RUSH_TIME: f64 = RUN_IN / SPEED_UP;
 const RUSH: f64 = RUN_IN * RUSH_TIME / 2.0;
@@ -128,7 +133,7 @@ impl Squad {
 
     /// 走っている人が着くまでの秒数。
     pub fn left(&self, w: usize) -> f64 {
-        self.legs[w].as_ref().map_or(0.0, |leg| leg.time - leg.t)
+        self.legs[w].as_ref().map_or(0.0, Leg::left)
     }
 
     /// `w` を、今の並びで `whose` の立つ所へ動かす。
@@ -136,6 +141,20 @@ impl Squad {
         self.place[w] = whose;
         let to = to_court(self.spots()[whose]);
         self.legs[w] = Some(Leg::new(self.at[w], to, gait));
+    }
+
+    /// `w` が、自分の立つ所の前で受けて打つための、走り込み。`foes` は、守る人が今いる所。
+    pub fn run_in(&self, w: usize, behind: f64, foes: &[Point; PEOPLE]) -> Leg {
+        let mut to = self.goals()[w];
+        loop {
+            let room = nearest(to, foes) - RECEIVE_AWAY;
+            let room = room.min(out(to) - GOAL_AREA - LEAP);
+            if room < ARRIVED {
+                break;
+            }
+            to = ahead(to, heading(to, [0.0; 2]), room);
+        }
+        Leg::new(self.at[w], to, Gait::to_receive(behind))
     }
 
     /// 並びを切り替える。全員が、自分の名前の所へ戻る。
@@ -173,9 +192,8 @@ impl Squad {
         if self.moving() {
             for (slot, at) in self.legs.iter_mut().zip(&mut self.at) {
                 let Some(leg) = slot else { continue };
-                leg.t += dt;
-                *at = leg.at();
-                if leg.t >= leg.time {
+                *at = leg.step(dt);
+                if leg.left() <= 0.0 {
                     *slot = None;
                 }
             }
@@ -291,7 +309,7 @@ pub struct Gait {
     speed: f64,
     /// ゴールから遠い側へ、弧でふくらむ大きさ（m）。0 ならまっすぐ。
     behind: f64,
-    /// 着くときに止まらず、RUN_IN の速さのまま受ける。
+    /// 着くときに止まらず、走ってきた速さのまま受ける。
     receiving: bool,
 }
 
@@ -305,7 +323,7 @@ impl Gait {
         }
     }
 
-    /// RUN_IN まで速くなって、そのまま着く。
+    /// RUN_IN になるまで速くなり続けて、そのまま着く。
     pub fn to_receive(behind: f64) -> Self {
         Gait {
             speed: RUN_IN,
@@ -321,7 +339,7 @@ const PARTS: usize = 20;
 /// 1 人の道のり。
 #[derive(Debug, Clone)]
 pub struct Leg {
-    from: Point,
+    pub from: Point,
     pub to: Point,
     gait: Gait,
     /// 刻んだ所までの、始めからの長さ（m）。
@@ -367,6 +385,22 @@ impl Leg {
 
     pub fn receiving(&self) -> bool {
         self.gait.receiving
+    }
+
+    /// 走り込んで受けるときの速さ（m/秒）。
+    pub fn pace(&self) -> f64 {
+        RUN_IN.min(SPEED_UP * self.time)
+    }
+
+    /// `dt` 秒進めて、着いた所。
+    pub fn step(&mut self, dt: f64) -> Point {
+        self.t += dt;
+        self.at()
+    }
+
+    /// 着くまでの秒数。
+    pub fn left(&self) -> f64 {
+        self.time - self.t
     }
 
     /// 今いる所。

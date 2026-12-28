@@ -15,7 +15,7 @@ use crate::scene::{BodyPart, Id, Person, Team};
 type Point = [f64; 2];
 
 /// 足が宙にある時間（秒）。歩いても走っても、ほぼ同じ。
-const IN_AIR: f64 = 0.4;
+pub const IN_AIR: f64 = 0.4;
 /// どちらのチームでも、キーパーの番号。
 const KEEPER: Id = Id::Player(1);
 /// 規則で、持って進めるのは 3 歩まで（7:3）。
