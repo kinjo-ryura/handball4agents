@@ -1126,7 +1126,7 @@ mod tests {
         let all = moves::parse(include_str!("../../formations/moves.json")).unwrap();
         let moves = moves::cast_all(&all, &attack).unwrap();
         let mut floor = Floor::new(vec![defense, attack], moves).unwrap();
-        let (side, name) = (Side::Defense, "5-1".into());
+        let (side, name) = (Side::Defense, "6-0".into());
         floor.foresee(&Order::Formation { side, name }).unwrap();
         floor.foresee(&Order::Circulate).unwrap();
         let name = "すぐ打つ（センター）".into();

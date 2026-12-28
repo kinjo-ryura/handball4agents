@@ -23,6 +23,12 @@ pub fn between(a: Point, b: Point) -> f64 {
     length([b[0] - a[0], b[1] - a[1]])
 }
 
+/// `p` から、`others` の一番近い人まで。
+pub fn nearest(p: Point, others: &[Point]) -> f64 {
+    let gaps = others.iter().map(|other| between(p, *other));
+    gaps.fold(f64::INFINITY, f64::min)
+}
+
 /// `from` から `to` への、長さ 1 の向き。同じ所なら 0。
 pub fn heading(from: Point, to: Point) -> Point {
     let long = between(from, to);

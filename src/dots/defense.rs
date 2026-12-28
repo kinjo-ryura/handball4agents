@@ -27,6 +27,8 @@ const SETTLE: f64 = 1.5;
 /// ぶつかった 2 人の、体の中心どうしの間（m）。これより近くには入れない
 /// （打つ人と守る人が一番近づいたときの実測で、近い方から 4 分の 1）。
 const BODY: f64 = 0.4;
+/// ぶつかった人とゴールエリアにはさまれたとき、どちらにも掛からない所へ寄せ直す回数。
+const SQUEEZE: usize = 8;
 
 #[derive(Clone)]
 pub struct Defense {
@@ -189,15 +191,20 @@ impl Defense {
         }
         let ran = self.squad.shown;
         // ボールを持つ人とぶつかったら、守る人が押される。戻る途中の人は、よけたことにする。
-        for (shown, crossing) in self.squad.shown.iter_mut().zip(self.squad.crossing) {
-            if !crossing && between(foe, *shown) < BODY {
-                *shown = ahead(foe, heading(foe, *shown), BODY);
-            }
-        }
         // まっすぐ行くか押されるかして、ゴールエリアに入るなら、縁に沿って回る。
-        for ((shown, was), goal) in self.squad.shown.iter_mut().zip(was).zip(goals) {
-            let least = out(was).min(out(goal)).min(GOAL_AREA + CLEAR);
-            *shown = outside(*shown, least);
+        for w in 0..PEOPLE {
+            let least = out(was[w]).min(out(goals[w])).min(GOAL_AREA + CLEAR);
+            let (shown, crossing) = (&mut self.squad.shown[w], self.squad.crossing[w]);
+            for _ in 0..SQUEEZE {
+                let was = *shown;
+                if !crossing && between(foe, *shown) < BODY {
+                    *shown = ahead(foe, heading(foe, *shown), BODY);
+                }
+                *shown = outside(*shown, least);
+                if *shown == was {
+                    break;
+                }
+            }
         }
         // さえぎられた向きの勢いは、無くなる。
         for (w, (ran, shown)) in ran.into_iter().zip(self.squad.shown).enumerate() {
