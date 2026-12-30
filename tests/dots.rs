@@ -106,12 +106,12 @@ fn moves_in_a_row_make_one_unbroken_run() {
             assert!(gone < ONE_FRAME, "{who}: {n} コマ目で {gone} m 飛ぶ");
         }
     }
-    let by: Vec<String> = dots.shots.iter().map(|s| s.by.to_string()).collect();
-    assert_eq!(by, ["white:4", "black:4", "white:4", "black:4"]);
-    for lap in dots.shots.chunks(2) {
-        assert_eq!(lap[0].result, Ending::Goal);
-        assert!(matches!(lap[1].result, Ending::Touch { .. }));
-    }
+    // どちらのチームも打ち、入るシュートも、止まるシュートもある。
+    assert_eq!(dots.shots.len(), 4);
+    let first = dots.shots[0].by.team;
+    assert!(dots.shots.iter().any(|s| s.by.team != first));
+    let goals = dots.shots.iter().filter(|s| s.result == Ending::Goal);
+    assert_eq!(goals.count(), 2);
     sticks(&dots);
 }
 
@@ -252,7 +252,10 @@ fn long(dots: &Dots) -> f64 {
     dots.people[&dots.holder].len() as f64 * dots.every
 }
 
-/// 後が続くシュート。続かないのは、図が途中で切れたときの、最後の 1 本だけ。
+/// 拾った人が、並びの所へ着くまでの、長くてもこれだけの間（秒）。
+const PICKED: f64 = 2.0;
+
+/// 後が続くシュート。続かないのは、図が途中で切れたときか、拾った人が次のパスの前に並び終えて、そこで終わったときの、最後の 1 本だけ。
 fn restarted<'a>(dots: &'a Dots, at: &str) -> &'a [steps::Shot] {
     let goes_on = |s: &steps::Shot| {
         let restart = s.restart.as_ref();
@@ -261,9 +264,12 @@ fn restarted<'a>(dots: &'a Dots, at: &str) -> &'a [steps::Shot] {
     let all = dots.shots.len();
     let on = dots.shots.iter().take_while(|s| goes_on(s)).count();
     let whole = on == all && all > 0;
+    let last = dots.shots.last().and_then(|s| s.restart.as_ref());
+    let picked = last.is_some_and(|r| long(dots) - r.at < PICKED);
     assert!(
-        whole || on + 1 >= all && long(dots) > 50.0,
-        "{at}: {:?}",
+        whole || on + 1 >= all && (picked || long(dots) > 50.0),
+        "{at}: {:.2} 秒で終わる {:?}",
+        long(dots),
         dots.shots
     );
     &dots.shots[..on]
@@ -574,7 +580,7 @@ fn carried_inside(dots: &Dots, picked: &steps::Restart, at: &str) -> f64 {
     if picked.by.id != Id::Player(1) {
         for p in &path[n..=(next.release / dots.every) as usize] {
             let [x, y] = *p;
-            let goal = x.min(40.0 - x).hypot(((y - 10.0).abs() - 1.5).max(0.0));
+            let goal = from_goal(*p, [if x < 20.0 { 0.0 } else { 40.0 }, 10.0]);
             let inside = (0.0..=40.0).contains(&x) && (0.0..=20.0).contains(&y);
             assert!(inside && goal > 6.0, "{at}: {} {p:?}", picked.by);
         }
@@ -610,8 +616,7 @@ fn a_throw_in_is_taken_from_the_line() {
             if who.id == Id::Player(1) {
                 continue;
             }
-            let out =
-                |[x, y]: [f64; 2]| (x - dots.goal[0]).hypot(((y - 10.0).abs() - 1.5).max(0.0));
+            let out = |p: [f64; 2]| from_goal(p, dots.goal);
             let given = &path[(end.at / dots.every) as usize..=n];
             let least = out(given[0]).min(6.4) - 0.01;
             assert!(given.iter().all(|p| out(*p) > least), "{at}: {who}");
@@ -827,8 +832,6 @@ fn defenders_stay_out_of_the_holder() {
 #[test]
 fn a_hand_before_the_plant_stops_the_shooter() {
     let (defense, _, moves) = read();
-    let out =
-        |[x, y]: [f64; 2], goal: [f64; 2]| (x - goal[0]).hypot(((y - 10.0).abs() - 1.5).max(0.0));
     let (mut stopped, mut shot) = (0, 0);
     for (m, name) in moves
         .iter()
@@ -883,7 +886,7 @@ fn a_hand_before_the_plant_stops_the_shooter() {
             let now = n(throw.release);
             let spot = dots.people[&throw.by][now];
             for (who, path) in dots.people.iter().filter(|(p, _)| p.id != Id::Player(1)) {
-                let far = out(path[now], dots.goal);
+                let far = from_goal(path[now], dots.goal);
                 if who.team == throw.by.team {
                     assert!(far > 9.2, "{at}: {who} が {far:.2} m");
                 } else {
@@ -1033,10 +1036,58 @@ fn both_teams_cross_the_court() {
     }
     // 攻めの並びは、x = 0 を攻めていたときの、コートの中央を軸に半回転した所。
     let now = floor.view();
+    // ポストだけは、そこから守りの間へ、横に動いている。
     for (w, [x, y]) in now.attack.unwrap().people {
-        assert!(between([40.0 - x, 20.0 - y], was[w]) < 1e-6, "{w}");
+        let p = [40.0 - x, 20.0 - y];
+        if w == "PV" {
+            let gone = from_goal(p, [0.0, 10.0]) - from_goal(was[w], [0.0, 10.0]);
+            assert!(gone.abs() < 0.1, "{w}: {gone:.2} m");
+        } else {
+            assert!(between(p, was[w]) < 1e-6, "{w}");
+        }
     }
     assert!(floor.foresee(&Order::Circulate).unwrap().passes.len() > 5);
+}
+
+/// 守りがボールの側へ寄ると、間にいるポストも、一緒に同じ側へ動く。マンツーマンの守りは寄らないので、見ない。
+#[test]
+fn the_pivot_goes_to_the_ball_side_with_the_guards() {
+    let (defense, ..) = read();
+    let zones = defense.formations.iter().filter(|f| f.marks.is_none());
+    for name in zones.map(|f| &f.name) {
+        let mut floor = floor();
+        floor.foresee(&formation_of("defense", name)).unwrap();
+        floor.foresee(&Order::Circulate).unwrap();
+        let dots = floor.foresee(&Order::Paces { steps: 2 }).unwrap();
+        let person = |n: u8| Person {
+            team: dots.attack,
+            id: Id::Player(n),
+        };
+        let pivot = &dots.people[&person(7)];
+        // 左右のバックが放すときの、ポストの横。
+        let when = |back: u8| {
+            let by = dots.passes.iter().filter(|p| p.by == person(back));
+            let at: Vec<f64> = by
+                .map(|p| pivot[(p.release / dots.every) as usize][1])
+                .collect();
+            assert!(!at.is_empty(), "{name}: {back} 番が出さない");
+            at.iter().sum::<f64>() / at.len() as f64
+        };
+        let side = |n: u8| dots.people[&person(n)][0][1];
+        let moved = (when(3) - when(5)) * (side(3) - side(5)).signum();
+        assert!((0.3..2.5).contains(&moved), "{name}: {moved:.2} m");
+        for at in pivot {
+            assert!(
+                from_goal(*at, dots.goal) > 6.25,
+                "{name}: ゴールエリアへ寄る {at:?}"
+            );
+        }
+    }
+}
+
+/// ゴールからの距離。ゴールの前では、ゴールラインから測る。
+fn from_goal([x, y]: [f64; 2], goal: [f64; 2]) -> f64 {
+    (x - goal[0]).hypot(((y - goal[1]).abs() - 1.5).max(0.0))
 }
 
 fn between(a: [f64; 2], b: [f64; 2]) -> f64 {

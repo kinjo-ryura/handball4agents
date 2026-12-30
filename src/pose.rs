@@ -830,6 +830,13 @@ impl Figure {
         let h = self.height;
         let (mut floor, mut level) = (Track::default(), Track::default());
         let mut standing = Vec::new();
+        // 手を出しに跳ぶ前に足を寄せる間は、沈んだまま。
+        let sunk = |t: f64| {
+            let since = |j: &Jump| j.takeoff - blocking::PUSH - blocking::SINK;
+            jumps
+                .iter()
+                .any(|j| j.blocks && since(j) < t && t < j.takeoff)
+        };
         let mut times: Vec<f64> = self.feet.iter().flat_map(|c| [c.down, c.up]).collect();
         times.sort_by(f64::total_cmp);
         times.dedup_by(|a, b| *a - *b < 1e-6);
@@ -947,7 +954,10 @@ impl Figure {
             let near = |at: f64| at - stooping::DOWN < t && t < at + stooping::UP;
             self.stoops.iter().any(|s| near(s.0))
         };
-        level.0.retain(|k| !stooped(k.at));
+        level.0.retain(|k| !stooped(k.at) && !sunk(k.at));
+        for j in jumps.iter().filter(|j| j.blocks) {
+            level.push(j.takeoff - blocking::PUSH, [blocking::CROUCH * h, 0.0, 0.0]);
+        }
         for s in braked {
             self.brake_on_front_foot(s, &mut floor);
         }
@@ -961,12 +971,7 @@ impl Figure {
         for c in &self.feet {
             let mut saving = self.saving.iter();
             let saving = saving.any(|s| s.start < c.down && c.down < s.reach + 0.5);
-            // 跳ぶ前に足を寄せる間は、沈んだまま。
-            let crouched = jumps.iter().any(|j| {
-                let since = j.takeoff - blocking::PUSH - blocking::SINK;
-                j.blocks && since < c.down && c.down < j.takeoff
-            });
-            let stepped = c.down > times[0] && !saving && !crouched && !stooped(c.down);
+            let stepped = c.down > times[0] && !saving && !sunk(c.down) && !stooped(c.down);
             if stepped && !jumps.iter().any(|j| (j.landing - c.down).abs() < 1e-6) {
                 let hips = self.floor.at(c.down);
                 let far = {
