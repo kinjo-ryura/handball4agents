@@ -73,6 +73,23 @@ fn only_the_defense_marks_people_who_are_there() {
     );
 }
 
+/// 右側から打つ 2 人が左手で投げる。書類に戻しても、残る。
+#[test]
+fn only_the_attack_says_who_is_left_handed() {
+    let attack = formation::parse(ATTACK).unwrap();
+    assert!(attack.left_handed.iter().eq(["RB", "RW"]));
+    let who: Vec<_> = attack.formations[0].spots.keys().cloned().collect();
+    let again = formation::parse(&attack.text(&who)).unwrap();
+    assert_eq!(again.left_handed, attack.left_handed);
+    let nobody = ATTACK.replace(r#"["RW", "RB"]"#, r#"["RW", "XX"]"#);
+    let e = formation::parse(&nobody).unwrap_err();
+    assert!(e.contains("左手で投げる XX"), "{e}");
+    let mut defense = formation::parse(DEFENSE).unwrap();
+    defense.left_handed.insert("L1".into());
+    let e = formation::check_against(&defense, &attack).unwrap_err();
+    assert!(e.contains("左手で投げる人を書くのは攻めだけ"), "{e}");
+}
+
 #[test]
 fn formations_become_one_page() {
     let mut all = formation::parse(DEFENSE).unwrap();

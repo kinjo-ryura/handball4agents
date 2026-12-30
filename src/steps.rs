@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::blocking;
 use crate::court::{self, End, LENGTH, LINE_WIDTH, WIDTH};
@@ -96,6 +96,9 @@ pub struct Dots {
     /// 攻守が入れ替わっている間の名前。攻守が入れ替わるたびに、`names` と入れ替わる。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub turned_names: BTreeMap<Person, String>,
+    /// 左手で投げる人。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub left_handed: BTreeSet<Person>,
     pub passes: Vec<Pass>,
     /// 終わると攻守が入れ替わる。跳んで手を出した人に当たって、打った側が拾ったときだけは、入れ替わらない。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -368,6 +371,13 @@ impl Dots {
         }
         if !self.people.contains_key(&self.holder) {
             return Err(format!("{} が people にありません", self.holder));
+        }
+        if let Some(who) = self
+            .left_handed
+            .iter()
+            .find(|p| !self.people.contains_key(p))
+        {
+            return Err(format!("左手で投げる {who} が people にありません"));
         }
         if self.passes.last().is_some_and(|p| p.catch > self.end()) {
             return Err("最後のパスは、受ける所まで入れる".to_string());
@@ -671,7 +681,8 @@ impl Dots {
             if let (Start::ThrowIn, Some(throw)) = (a.start, a.passes.first())
                 && let Some(feet) = walks.get_mut(&throw.by)
             {
-                step_on_line(feet, throw.release);
+                let release = on_floor(throw.release, feet);
+                step_on_line(feet, release);
             }
         }
         let passed: Vec<f64> = self
@@ -691,6 +702,9 @@ impl Dots {
                     .chain(self.shots_by(Some(*p)).map(|s| s.release))
                     .collect();
                 let mut body = self.body(&bodies[p], feet, &releases);
+                if self.hand(Some(*p)) == Side::Left {
+                    body["throwing_hand"] = json!("left");
+                }
                 body["name"] = json!(self.names.get(p));
                 body["turned_name"] = json!(self.turned_names.get(p));
                 (p.to_string(), body)
@@ -782,7 +796,7 @@ impl Dots {
                     l.takeoff - jump::PLANT_TO_TAKEOFF - jump::DRAW_TO_PLANT,
                     json!({
                         "draw_path": "circle", "jump_height": jump::HEIGHT,
-                        "release_pose": {"arm_up": 65, "trunk_forward": 25, "trunk_side": 15},
+                        "release_pose": {"arm_up": 35, "trunk_forward": 15, "trunk_side": 20},
                     }),
                 ),
                 None => (
@@ -894,6 +908,14 @@ impl Dots {
         json!({"height": HEIGHT, "feet": feet, "facing": facing})
     }
 
+    fn hand(&self, who: Option<Person>) -> Side {
+        if who.is_some_and(|who| self.left_handed.contains(&who)) {
+            Side::Left
+        } else {
+            Side::Right
+        }
+    }
+
     /// もう見せた所の終わり。続きでなければ、始まる前。
     fn shown(&self) -> f64 {
         self.before.as_ref().map_or(f64::MIN, |b| b.at)
@@ -947,7 +969,7 @@ impl Dots {
                 let beat = plant - feet[i - 1].down;
                 (tempo - 1.0).abs()
                     + (beat.min(SLOW) / QUICK - 1.0).max(1.0 - beat / QUICK)
-                    + if feet[i].foot == Side::Right {
+                    + if feet[i].foot == self.hand(who) {
                         1.0
                     } else {
                         0.0
@@ -1013,7 +1035,8 @@ impl Dots {
                 let plant = s.plant();
                 // 走っていれば続きの足、立っていれば投げる手と反対の足で打つ。
                 let going = plant - last.down < 1.5 * SLOW;
-                let foot = aloft.unwrap_or((going && last.foot == Side::Left) as usize);
+                let behind = if going { last.foot } else { self.hand(who) };
+                let foot = aloft.unwrap_or((behind == Side::Left) as usize);
                 let side = [Side::Left, Side::Right][foot];
                 let (back, reach, touches, last) = match s.leap {
                     Some(l) => {

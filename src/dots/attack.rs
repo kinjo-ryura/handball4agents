@@ -18,7 +18,7 @@ use crate::court::{GOAL_AREA, HALF_GOAL};
 use crate::formation::{Formations, PEOPLE};
 use crate::gait::{CADENCE, PASS_OPEN, beat, jump, stride};
 use crate::moves::{self, MOST_STEPS};
-use crate::play::Point3;
+use crate::play::{Point3, Side};
 use crate::pose::fly;
 use crate::scene::BodyPart;
 use crate::steps::{FRONT_FOOT, IN_AIR};
@@ -69,8 +69,8 @@ const ASIDE: f64 = 1.0;
 const WIDE: f64 = 1.9;
 const LOW: f64 = 0.5;
 const HIGH: f64 = 1.6;
-/// 放すときの手の、体の中心から前と右への長さと、高さ（m）。跳んで打つ人と、床から打つ人。棒人形の手の所と同じ。
-const HAND_JUMPING: Point3 = [0.50, -0.50, 2.54];
+/// 放すときの手の、体の中心から前と、投げる手の側への長さと、高さ（m）。跳んで打つ人と、床から打つ人。棒人形の手の所と同じ。
+const HAND_JUMPING: Point3 = [0.48, -0.18, 2.58];
 const HAND_STANDING: Point3 = [0.90, 0.08, 1.88];
 
 /// 打つ人が狙う所と、キーパーが手を出す側。近い・遠いは、打つ人から見て。
@@ -278,6 +278,8 @@ impl Attack {
         let squad = Squad::new(data);
         let aside = |w: &usize| squad.at[*w][0].abs();
         let centre = (0..PEOPLE).min_by(|a, b| aside(a).total_cmp(&aside(b)));
+        let hand = |w: usize| squad.data.hand(&squad.who[w]);
+        let feet = std::array::from_fn(|w| Feet::of(hand(w)));
         Attack {
             holder: centre.expect("6 人いる"),
             squad,
@@ -293,7 +295,7 @@ impl Attack {
             shot: None,
             hold: None,
             prints: vec![],
-            feet: Default::default(),
+            feet,
             v: Default::default(),
         }
     }
@@ -468,7 +470,7 @@ impl Attack {
     pub fn line_up(&mut self, from: [Point; PEOPLE], rush: [Rush; PEOPLE], thrower: usize) {
         self.lose_ball();
         self.holder = thrower;
-        self.feet = Default::default();
+        self.feet = self.feet.map(|feet| Feet::of(feet.hand));
         self.squad.enter(from, rush);
     }
 
@@ -1117,10 +1119,10 @@ impl RunUp {
             match self.decided {
                 Some((Choice::Jump, at)) if since >= at + jump::PLANT_TO_TAKEOFF => {
                     let v = clear(p, self.v, foes).map(|d| d * KEPT * length(self.v));
-                    return Some(Shot::new(p, v, true, aim));
+                    return Some(Shot::new(p, v, true, aim, feet.hand));
                 }
                 Some((Choice::Floor, at)) if since >= at + FRONT_FOOT => {
-                    return Some(Shot::new(p, self.v, false, aim));
+                    return Some(Shot::new(p, self.v, false, aim, feet.hand));
                 }
                 _ => {}
             }
@@ -1137,10 +1139,10 @@ impl RunUp {
 }
 
 impl Shot {
-    fn new(from: Point, v: Point, jumps: bool, aim: Aim) -> Self {
+    fn new(from: Point, v: Point, jumps: bool, aim: Aim, hand: Side) -> Self {
         let far = if from[0] > 0.0 { -1.0 } else { 1.0 };
         let aim = aim.on_line(far);
-        let (release, landing, halt, [front, right, high]) = if jumps {
+        let (release, landing, halt, [front, aside, high]) = if jumps {
             let landing = jump::TAKEOFF_TO_LANDING;
             let release = jump::TAKEOFF_TO_RELEASE;
             (release, Some(landing), landing + JUMP_HALT, HAND_JUMPING)
@@ -1151,7 +1153,8 @@ impl Shot {
         let body = ahead(from, v, release);
         // ここの座標は、コートを鏡に映した向きなので、前から右へは反時計回り。
         let way = heading(body, to);
-        let hand = ahead(ahead(body, way, front), [-way[1], way[0]], right);
+        let right = [-way[1], way[0]];
+        let hand = ahead(ahead(body, way, front), right, hand.sign() * aside);
         Shot {
             t: 0.0,
             v,
@@ -1279,7 +1282,7 @@ mod tests {
             v: [0.0, -1.8],
             ..RunUp::default()
         };
-        let (mut at, mut feet) = ([0.0, 11.8], Feet::default());
+        let (mut at, mut feet) = ([0.0, 11.8], Feet::of(Side::Right));
         let mut foes = [[20.0, 20.0]; PEOPLE];
         foes[0] = [0.0, 8.3];
         while run.decided.is_none() {
@@ -1299,7 +1302,7 @@ mod tests {
                 can_give: true,
                 ..RunUp::default()
             };
-            let (mut at, mut feet) = ([0.0, 10.0], Feet::default());
+            let (mut at, mut feet) = ([0.0, 10.0], Feet::of(Side::Right));
             let mut foes = [[20.0, 20.0]; PEOPLE];
             // 放すころに、ちょうどゴールの前を横切る。
             foes[0] = [-2.5, 4.5];

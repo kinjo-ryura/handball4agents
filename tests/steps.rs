@@ -104,9 +104,15 @@ fn shot(hold: f64, jump: bool) -> Value {
 }
 
 /// 放すまでの長さを変えて、足の並びを変えた、いくつかのシュート。
-fn shots(jump: bool) -> Vec<Play> {
+fn shots(jump: bool, hand: Side) -> Vec<Play> {
     (0..6)
-        .map(|n| made(&shot(0.65 + 0.07 * f64::from(n), jump)))
+        .map(|n| {
+            let mut dots = shot(0.65 + 0.07 * f64::from(n), jump);
+            if hand == Side::Left {
+                dots["left_handed"] = json!(["white:4"]);
+            }
+            made(&dots)
+        })
         .collect()
 }
 
@@ -134,6 +140,7 @@ fn down(play: &Play, who: Person, t: f64) -> Vec<&Contact> {
     feet.iter().filter(|c| c.down <= t && t < c.up).collect()
 }
 
+/// 同じ動きを、左手で投げる `white:4` がする。
 fn distance(a: Point3, b: Point3) -> f64 {
     a.iter()
         .zip(b)
@@ -191,7 +198,7 @@ fn the_foot_on_the_floor_throws() {
             let feet = down(&play, s.by, s.release);
             assert!(!feet.is_empty(), "{:.2} 秒に両足が宙", s.release);
             seen.insert(match feet[..] {
-                [c] if c.foot == Side::Right => "投げる手の側",
+                [c] if c.foot == play.people[&s.by].throwing_hand => "投げる手の側",
                 [_] => "反対",
                 _ => "両足",
             });
@@ -274,11 +281,16 @@ fn the_chest_turns_to_the_run_or_to_the_pass() {
 /// 跳ぶ人も床からの人も、投げる手と反対の足で打ち、歩数の規則を守る。
 #[test]
 fn a_shot_goes_off_the_other_foot() {
-    for jump in [true, false] {
-        for play in shots(jump) {
+    let hands = [Side::Left, Side::Right];
+    for (jump, hand) in [true, false]
+        .into_iter()
+        .flat_map(|j| hands.map(|h| (j, h)))
+    {
+        for play in shots(jump, hand) {
             let s = throws(&play).last().unwrap();
+            assert_eq!(play.people[&s.by].throwing_hand, hand);
             assert_eq!(s.leap.is_some(), jump);
-            assert_eq!(s.foot, Side::Left);
+            assert_eq!(s.foot, hand.other());
             assert_eq!(down(&play, s.by, s.release).is_empty(), jump);
             // 前の足は、後ろの足より前にある。
             let feet = &play.people[&s.by].feet;
@@ -293,8 +305,17 @@ fn a_shot_goes_off_the_other_foot() {
 }
 
 #[test]
+fn only_people_there_are_left_handed() {
+    let mut dots = dots(0.65);
+    dots["left_handed"] = json!(["white:9"]);
+    let e = steps::parse(&dots.to_string()).unwrap_err();
+    assert!(e.contains("左手で投げる white:9"), "{e}");
+}
+
+#[test]
 fn bodies_hold_together() {
-    for play in [plays(), shots(true), shots(false)].concat() {
+    let shots = [Side::Left, Side::Right].map(|h| [shots(true, h), shots(false, h)].concat());
+    for play in [plays(), shots.concat()].concat() {
         let motion = Motion::new(&play);
         let frames: Vec<_> = (0..=(play.duration * 100.0) as u32)
             .map(|n| motion.at(f64::from(n) / 100.0))

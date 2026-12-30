@@ -78,7 +78,7 @@
       "draw": 3.02, "swing": 3.69, "release": 3.83,
       "draw_path": "circle",
       "jump_height": 0.40,
-      "release_pose": {"arm_up": 65, "trunk_forward": 25, "trunk_side": 15}
+      "release_pose": {"arm_up": 35, "trunk_forward": 15, "trunk_side": 20}
     },
     {
       "id": "save", "type": "save", "by": "black:1",

@@ -533,6 +533,7 @@ mod tests {
     use super::super::place::flip;
     use super::*;
     use crate::formation;
+    use crate::play::Side;
 
     /// もう受ける所にいる人は、ボールを待つ間に、走り終わっている。
     #[test]
@@ -582,7 +583,7 @@ mod tests {
         let data = include_str!("../../formations/attack.json");
         let data = formation::parse(data).unwrap();
         for wait in (4..40).map(|n| f64::from(n) * 0.05) {
-            let (mut squad, mut feet) = (Squad::new(data.clone()), Feet::default());
+            let (mut squad, mut feet) = (Squad::new(data.clone()), Feet::of(Side::Right));
             let (from, hand) = (squad.at[2], squad.at[1]);
             let to = ahead(from, heading(from, [0.0; 2]), 2.5);
             let leg = Leg::new(from, to, Gait::to_receive(0.0));
