@@ -110,22 +110,35 @@ fn go(
 ) {
     let players: Vec<Point> = running.iter().map(|(p, _)| *p).collect();
     if between(*at, goal) < ROOM
-        && let Some((dir, long)) = aside(*at, running)
+        && let Some((dir, long)) = aside(*at, [0.0; 2], running)
         && clears(*at, dir, long, &players)
     {
         return rush.on(at, dir, long, RUN, dt);
     }
     let goal = beside(goal, &players);
     let long = between(*at, goal);
-    let dir = apart(*at, way(*at, goal, &players), long, &players);
+    let mut dir = apart(*at, way(*at, goal, &players), long, &players);
+    // 前にいる人は `way` がよける。後ろから追いついてくる人の道からは、走りながら離れていく。
+    let behind = |(p, _): &&(Point, Point)| dot(heading(*at, *p), rush.v) < 0.0;
+    let catching: Vec<(Point, Point)> = running.iter().filter(behind).copied().collect();
+    if let Some((away, left)) = aside(*at, rush.v, &catching)
+        && left > 0.0
+    {
+        let to = heading([0.0; 2], ahead(dir, away, left / PASSES)).map(|d| d * length(dir));
+        if clears(*at, to, SEES.min(long), &players) {
+            dir = to;
+        }
+    }
     rush.on(at, dir, long, pace, dt);
 }
 
-/// 立っている所のすぐ近くを選手が通るなら、一番近くを通る人の道から離れる向きと長さ。寄り終えていれば、長さは 0。
-fn aside(at: Point, running: &[(Point, Point)]) -> Option<(Point, f64)> {
-    let passes = |(p, v): &(Point, Point)| {
-        let speed = length(*v);
-        let [front, side] = along(*p, ahead(*p, *v, 1.0), at);
+/// `v` で動く自分のすぐ近くを選手が通るなら、一番近くを通る人の道から離れる向きと長さ。寄り終えていれば、長さは 0。
+fn aside(at: Point, v: Point, running: &[(Point, Point)]) -> Option<(Point, f64)> {
+    let passes = |(p, their): &(Point, Point)| {
+        // 自分から見た速さ。同じ向きに走る人は、追いついてくる分だけを見る。
+        let v: Point = std::array::from_fn(|i| their[i] - v[i]);
+        let speed = length(v);
+        let [front, side] = along(*p, ahead(*p, v, 1.0), at);
         let comes = speed > STILL && (0.0..SOON * speed).contains(&front);
         // 真正面から来るなら、どちらの脇でもよい。
         let left = sign(side).unwrap_or(1.0) / speed;
@@ -263,6 +276,29 @@ mod tests {
                 assert!(nearest > 0.7, "{how}");
                 assert!(turns <= 3, "{how}");
                 assert!(between(at, ON_LINE) < 0.05, "{how}: {at:?}");
+            }
+        }
+    }
+
+    /// 走っている審判に、選手が後ろから追いついて追い越しても、体に当たらない。前に立っている人がいても同じ。
+    #[test]
+    fn a_running_referee_lets_a_faster_runner_by() {
+        let dt = 1.0 / 60.0;
+        for off in [-0.8, -0.4, 0.0, 0.4, 0.8] {
+            for stands in [None, Some([2.0, 16.0]), Some([-2.0, 16.0])] {
+                let (mut at, mut rush) = ([0.0, 0.0], Rush::default());
+                let mut runner = [off, -6.0];
+                let mut nearest = f64::MAX;
+                for _ in 0..360 {
+                    runner[1] += 7.0 * dt;
+                    let running: Vec<(Point, Point)> = [(runner, [0.0, 7.0])]
+                        .into_iter()
+                        .chain(stands.map(|p| (p, [0.0; 2])))
+                        .collect();
+                    go(&mut at, &mut rush, [0.0, 40.0], RUN, &running, dt);
+                    nearest = nearest.min(between(at, runner));
+                }
+                assert!(nearest > 0.7, "横 {off} m・{stands:?}: {nearest:.2} m");
             }
         }
     }

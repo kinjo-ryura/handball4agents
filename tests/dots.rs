@@ -123,7 +123,7 @@ fn moves_in_a_row_make_one_unbroken_run() {
         formation_of("defense", "6-0"),
         order(json!({"do": "aim", "to": "near_high"})),
         order(json!({"do": "guard", "to": "far_low"})),
-        move_of("ユーゴ（左サイドに預ける）"),
+        move_of("ユーゴ（左バックに預ける）"),
         formation_of("defense", "3-2-1"),
         order(json!({"do": "guard", "to": "near_high"})),
         move_of("すぐ打つ（センター）"),
