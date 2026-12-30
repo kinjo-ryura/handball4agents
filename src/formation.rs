@@ -1,5 +1,6 @@
 //! 並び: 6 人の始めに立つ所の JSON を読み、確かめる。書き方は docs/formation.md。
 
+use crate::play::Side;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,6 +20,9 @@ pub struct Formations {
     /// 守りだけ。守る人から、攻めるときの名前。攻守が入れ替わると、この人になる。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attack_as: Option<BTreeMap<String, String>>,
+    /// 攻めだけ。左手で投げる人。守るときも、同じ人は同じ手で投げる。
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub left_handed: BTreeSet<String>,
     pub formations: Vec<Formation>,
 }
 
@@ -37,6 +41,9 @@ pub struct Formation {
 pub fn check_against(defense: &Formations, attack: &Formations) -> Result<(), String> {
     if attack.attack_as.is_some() {
         return Err("攻めるときの名前を書くのは守りだけです（守り、攻めの順に渡す）".into());
+    }
+    if !defense.left_handed.is_empty() {
+        return Err("左手で投げる人を書くのは攻めだけです（守り、攻めの順に渡す）".into());
     }
     if let Some(f) = attack.formations.iter().find(|f| f.marks.is_some()) {
         return Err(format!(
@@ -82,6 +89,13 @@ pub fn parse(text: &str) -> Result<Formations, String> {
             return Err(format!("{}: 同じ名前の並びが 2 つあります", f.name));
         }
     }
+    if let Some(who) = all
+        .left_handed
+        .iter()
+        .find(|w| !first.spots.contains_key(*w))
+    {
+        return Err(format!("左手で投げる {who} が並びにいません"));
+    }
     if let Some(attack_as) = &all.attack_as {
         let names: BTreeSet<_> = attack_as.values().collect();
         if !attack_as.keys().eq(first.spots.keys()) || names.len() != PEOPLE {
@@ -92,6 +106,14 @@ pub fn parse(text: &str) -> Result<Formations, String> {
 }
 
 impl Formations {
+    pub(crate) fn hand(&self, who: &str) -> Side {
+        if self.left_handed.contains(who) {
+            Side::Left
+        } else {
+            Side::Right
+        }
+    }
+
     /// 書類と同じ、並び 1 つを 1 行にした形。人は、`who` の順に並べる。
     pub fn text(&self, who: &[String]) -> String {
         let quoted = |s: &str| serde_json::Value::from(s).to_string();
@@ -114,8 +136,15 @@ impl Formations {
         let attack_as = self.attack_as.as_ref().map_or(String::new(), |names| {
             format!("  \"attack_as\": {},\n", each(&|w| quoted(&names[w])))
         });
+        let left = who.iter().filter(|w| self.left_handed.contains(*w));
+        let left = left.map(|w| quoted(w)).collect::<Vec<_>>().join(", ");
+        let left_handed = if left.is_empty() {
+            left
+        } else {
+            format!("  \"left_handed\": [{left}],\n")
+        };
         format!(
-            "{{\n  \"format\": {},\n  \"title\": {},\n{attack_as}  \"formations\": [\n{rows}\n  ]\n}}\n",
+            "{{\n  \"format\": {},\n  \"title\": {},\n{attack_as}{left_handed}  \"formations\": [\n{rows}\n  ]\n}}\n",
             self.format,
             quoted(&self.title)
         )

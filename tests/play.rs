@@ -156,8 +156,8 @@ fn mistakes_are_refused() {
     for (from, to, why) in [
         ("\"format\": 1", "\"format\": 2", "形の版"),
         (
-            "\"trunk_side\": 15",
-            "\"trunk_side\": 15, \"trunk_sied\": 1",
+            "\"trunk_side\": 20",
+            "\"trunk_side\": 20, \"trunk_sied\": 1",
             "trunk_sied",
         ),
         ("block.raise+0.66", "block.raize+0.66", "raize"),
@@ -175,7 +175,7 @@ fn mistakes_are_refused() {
             "ずらせない",
         ),
         ("\"after\": 0.21", "\"after\": -0.19", "0 秒より長い"),
-        ("\"arm_up\": 65", "\"arm_up\": 165", "arm_up"),
+        ("\"arm_up\": 35", "\"arm_up\": 165", "arm_up"),
         ("\"release\": 2.51", "\"release\": \"block.raise\"", "輪"),
         (
             "\"down\": 1.84, \"up\": 2.10",
@@ -298,7 +298,7 @@ fn check_places(play: &Play) {
 /// 上から打つ 1 本と、値だけを変えた、横から打つ・左手で打つ・まっすぐ引く 1 本。
 fn shots() -> Vec<Play> {
     let (text, play) = jump_shot();
-    let pose = r#""arm_up": 65, "trunk_forward": 25, "trunk_side": 15"#;
+    let pose = r#""arm_up": 35, "trunk_forward": 15, "trunk_side": 20"#;
     let side = r#""arm_up": 5, "trunk_forward": 15, "trunk_side": -10"#;
     let hand = r#""throwing_hand": "right""#;
     assert!(text.contains(pose) && text.contains(hand));

@@ -11,11 +11,10 @@ pub const STILL: f64 = 0.4;
 /// 横へ動き出したとみなす、速さのうちの横の割合。
 const SIDEWAYS: f64 = 0.2;
 
-/// 右手で投げる人の、踏み切る足。
-const TAKE_OFF: Side = Side::Left;
-
 #[derive(Debug, Clone, Copy)]
 pub struct Feet {
+    /// 投げる手。踏み切るのは、反対の足。
+    pub hand: Side,
     /// 次に着く足と、そこまでに済んだ割合。
     next: Side,
     part: f64,
@@ -29,10 +28,11 @@ pub struct Feet {
     to_fit: u32,
 }
 
-impl Default for Feet {
-    fn default() -> Self {
+impl Feet {
+    pub fn of(hand: Side) -> Self {
         Feet {
-            next: Side::Left,
+            hand,
+            next: hand.other(),
             part: 0.0,
             landed: None,
             still: true,
@@ -41,9 +41,7 @@ impl Default for Feet {
             to_fit: 0,
         }
     }
-}
 
-impl Feet {
     /// ゴールを向いている人の足を進める。立っている所から横へ動き出すときは、行く側の足から出す。
     pub fn tread(&mut self, v: Point, dt: f64) {
         let speed = length(v);
@@ -80,7 +78,8 @@ impl Feet {
         }
         self.to_fit = whole as u32;
         let odd = self.to_fit % 2 == 1;
-        self.lead = Some(if odd { TAKE_OFF.other() } else { TAKE_OFF });
+        let take_off = self.hand.other();
+        self.lead = Some(if odd { self.hand } else { take_off });
     }
 
     /// 走る途中で `leg` が変わったら、もう出ている足のまま、残りの 1 歩の時間だけを合わせ直す。
@@ -93,7 +92,7 @@ impl Feet {
         if steps < 0.5 {
             return;
         }
-        let odd = f64::from(u8::from(self.next != TAKE_OFF));
+        let odd = f64::from(u8::from(self.next == self.hand));
         let whole = 2.0 * ((self.part + steps - odd) / 2.0).round() + odd;
         self.fit = (whole - self.part).max(0.0) / steps;
         self.to_fit = whole as u32;
@@ -101,7 +100,7 @@ impl Feet {
 
     /// 踏み切る足が、今着いたか。立ち止まっていれば、いつでも出せる。`floor` なら、床から打てるので、立ち止まった所からは跳ばない。
     pub fn can_take_off(&self, floor: bool) -> bool {
-        self.landed == Some(TAKE_OFF) || self.still && !floor
+        self.landed == Some(self.hand.other()) || self.still && !floor
     }
 }
 

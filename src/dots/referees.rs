@@ -1,7 +1,10 @@
 //! 審判 2 人の立つ所と動き。1 人はゴールラインの後ろ、もう 1 人は攻めの後ろで、選手を間に挟んで対角線に立つ。
 //! 攻守が入れ替わると、左右は替えずに、役だけが入れ替わる。数字の出どころは docs/formation.md の「審判」。
 
-use super::place::{Point, ahead, between, dot, edge_on, flip, graze, heading, mix};
+use super::feet::STILL;
+use super::place::{
+    Point, ahead, along, between, dot, edge_on, flip, graze, heading, length, mix, sign,
+};
 use super::restart::{NOTICE, Restart};
 use super::squad::{CROSS, Pace, Rush, Squad};
 use crate::court::LENGTH;
@@ -21,12 +24,20 @@ const NEAR: f64 = 2.3;
 const ROOM: f64 = 1.5;
 /// ここまで先にいる選手をよける（m。仮の値）。もっと先まで見ると、一緒に走る選手の外側へ大きくふくらむ。
 const SEES: f64 = 4.0;
+/// 走ってくる選手が、これより近くを通るなら、脇へ寄る（m。仮の値）。
+const PASSES: f64 = 1.0;
+/// 選手がここまで先に通る所を見て、脇へ寄り始める（秒。仮の値）。
+const SOON: f64 = 1.0;
+/// 脇へ寄り終えた後、選手が通り過ぎるまで待つ幅（m。仮の値）。無いと、寄ると戻るをくり返す。
+const HOLDS: f64 = 0.3;
 
 /// ゴールラインの後ろの人、攻めの後ろの人の順。
 #[derive(Clone)]
 pub struct Referees {
     pub at: [Point; 2],
     rush: [Rush; 2],
+    /// 1 つ前の刻みに、選手がいた所。
+    was: Vec<Point>,
 }
 
 impl Referees {
@@ -35,6 +46,7 @@ impl Referees {
         Referees {
             at: [ON_LINE, behind(six)],
             rush: [Rush::default(); 2],
+            was: vec![],
         }
     }
 
@@ -50,11 +62,14 @@ impl Referees {
             Some(spot) => (ahead(spot, heading(spot, follows), NEAR), COME),
             None => (behind(&six), RUN),
         };
+        let speed = |(n, p): (usize, &Point)| {
+            let was = self.was.get(n).unwrap_or(p);
+            (*p, std::array::from_fn(|i| (p[i] - was[i]) / dt))
+        };
+        let running: Vec<(Point, Point)> = players.iter().enumerate().map(speed).collect();
+        self.was = players.to_vec();
         for (n, (goal, pace)) in [(ON_LINE, RUN), second].into_iter().enumerate() {
-            let (at, rush) = (&mut self.at[n], &mut self.rush[n]);
-            let goal = beside(goal, players);
-            let dir = way(*at, goal, players);
-            rush.on(at, dir, between(*at, goal), pace, dt);
+            go(&mut self.at[n], &mut self.rush[n], goal, pace, &running, dt);
         }
     }
 
@@ -68,6 +83,7 @@ impl Referees {
         Referees {
             at: [court, line],
             rush: [was_court, was_line],
+            was: vec![],
         }
     }
 }
@@ -77,6 +93,52 @@ fn behind(six: &[Point; PEOPLE]) -> Point {
     deep.sort_by(|a, b| b.total_cmp(a));
     let back = deep[..3].iter().sum::<f64>() / 3.0;
     [ASIDE, (back + BEHIND).min(LENGTH - ON_LINE[1])]
+}
+
+/// 審判 1 人を、選手（所と速さ）をよけながら、`goal` へ 1 刻み進める。
+fn go(
+    at: &mut Point,
+    rush: &mut Rush,
+    goal: Point,
+    pace: Pace,
+    running: &[(Point, Point)],
+    dt: f64,
+) {
+    let players: Vec<Point> = running.iter().map(|(p, _)| *p).collect();
+    if between(*at, goal) < ROOM
+        && let Some((dir, long)) = aside(*at, running)
+        && clears(*at, dir, long, &players)
+    {
+        return rush.on(at, dir, long, RUN, dt);
+    }
+    let goal = beside(goal, &players);
+    let long = between(*at, goal);
+    let dir = apart(*at, way(*at, goal, &players), long, &players);
+    rush.on(at, dir, long, pace, dt);
+}
+
+/// 立っている所のすぐ近くを選手が通るなら、一番近くを通る人の道から離れる向きと長さ。寄り終えていれば、長さは 0。
+fn aside(at: Point, running: &[(Point, Point)]) -> Option<(Point, f64)> {
+    let passes = |(p, v): &(Point, Point)| {
+        let speed = length(*v);
+        let [front, side] = along(*p, ahead(*p, *v, 1.0), at);
+        let comes = speed > STILL && (0.0..SOON * speed).contains(&front);
+        // 真正面から来るなら、どちらの脇でもよい。
+        let left = sign(side).unwrap_or(1.0) / speed;
+        comes.then_some((side.abs(), [-v[1] * left, v[0] * left]))
+    };
+    let near = running.iter().filter_map(passes);
+    let (miss, away) = near.min_by(|a, b| a.0.total_cmp(&b.0))?;
+    (miss < PASSES + HOLDS).then_some((away, (PASSES - miss).max(0.0)))
+}
+
+/// `dir` へ `long` 進む間、どの選手の `ROOM` にも入らないか。もう近くにいる人へは、それより近づかなければよい。
+fn clears(at: Point, dir: Point, long: f64, players: &[Point]) -> bool {
+    let to = ahead(at, dir, long);
+    players.iter().all(|p| {
+        let room = ROOM.min(between(at, *p)) - 1e-6;
+        graze(at, to, dir, (*p, room), 1.0) == dir
+    })
 }
 
 /// `to` に一番近い、どの選手からも `ROOM` 離れた所。
@@ -105,23 +167,33 @@ fn beside(to: Point, players: &[Point]) -> Point {
     near.min_by(|a, b| far(a).total_cmp(&far(b))).unwrap_or(to)
 }
 
+/// もう `ROOM` より近い選手がいれば、`dir` へ進みながら離れる。並んで走る選手が、少しずつ寄ってくるとき。
+fn apart(at: Point, dir: Point, long: f64, players: &[Point]) -> Point {
+    let near = players.iter().filter(|p| between(**p, at) < ROOM);
+    if near.clone().next().is_none() {
+        return dir;
+    }
+    let to = near.fold(dir, |to, p| {
+        ahead(to, heading(*p, at), 1.0 - between(*p, at) / ROOM)
+    });
+    let straight = heading([0.0; 2], to);
+    if !clears(at, straight, SEES.min(long), players) {
+        return dir;
+    }
+    straight.map(|d| d * length(to).min(1.0))
+}
+
 /// `to` へ、どの選手からも `ROOM` 離れて進む向きのうち、一番まっすぐなもの。囲まれていれば、空くまで止まる。
 fn way(at: Point, to: Point, players: &[Point]) -> Point {
     let straight = heading(at, to);
-    let to = ahead(at, straight, SEES.min(between(at, to)));
-    let clear = |dir: &Point| {
-        players.iter().all(|p| {
-            let room = ROOM.min(between(at, *p)) - 1e-6;
-            graze(at, to, *dir, (*p, room), 1.0) == *dir
-        })
-    };
-    if clear(&straight) {
+    let long = SEES.min(between(at, to));
+    if clears(at, straight, long, players) {
         return straight;
     }
     let ways = players
         .iter()
         .flat_map(|p| [1.0, -1.0].map(|side| edge_on(at, (*p, ROOM), side)));
-    ways.filter(clear)
+    ways.filter(|dir| clears(at, *dir, long, players))
         .max_by(|a, b| dot(*a, straight).total_cmp(&dot(*b, straight)))
         .unwrap_or_default()
 }
@@ -145,6 +217,7 @@ mod tests {
             let mut referees = Referees {
                 at: [ON_LINE, [-9.0, 24.0]],
                 rush: Default::default(),
+                was: vec![],
             };
             for _ in 0..600 {
                 let [_, at] = &mut referees.at;
@@ -154,6 +227,53 @@ mod tests {
             }
             assert!(between(referees.at[1], spot) < 0.05, "{:?}", referees.at[1]);
             two.reverse();
+        }
+    }
+
+    /// 立っている審判の所を、どこからどの速さで走り抜けられても、体に当たらず、1 度だけ寄って、元の所へ戻る。
+    #[test]
+    fn a_waiting_referee_lets_runners_pass() {
+        let dt = 1.0 / 60.0;
+        for speed in [1.5, 3.0, 6.0] {
+            for off in [-0.9, -0.3, 0.0, 0.1, 0.6] {
+                let (mut at, mut rush) = (ON_LINE, Rush::default());
+                let (mut nearest, mut turns, mut was) = (f64::MAX, 0, 0.0);
+                for n in 0..(12.0 / speed / dt) as usize + 240 {
+                    let runner = [ON_LINE[0] - 6.0 + speed * n as f64 * dt, ON_LINE[1] + off];
+                    go(
+                        &mut at,
+                        &mut rush,
+                        ON_LINE,
+                        RUN,
+                        &[(runner, [speed, 0.0])],
+                        dt,
+                    );
+                    nearest = f64::min(nearest, between(at, runner));
+                    // 立つ所に着いた後の、目に見えない揺れは数えない。
+                    if rush.v[1].abs() > 0.05 {
+                        turns += usize::from(rush.v[1] * was < 0.0);
+                        was = rush.v[1];
+                    }
+                }
+                let how = format!("{speed} m/秒・横 {off} m: {nearest:.2} m・{turns} 回");
+                assert!(nearest > 0.7, "{how}");
+                assert!(turns <= 3, "{how}");
+                assert!(between(at, ON_LINE) < 0.05, "{how}: {at:?}");
+            }
+        }
+    }
+
+    /// 脇へ寄る側に立っている人がいれば、そちらへは寄らない。
+    #[test]
+    fn stepping_aside_does_not_run_into_another_player() {
+        let dt = 1.0 / 60.0;
+        let (mut at, mut rush) = (ON_LINE, Rush::default());
+        let stands = [ON_LINE[0], ON_LINE[1] - 1.0];
+        for n in 0..240 {
+            let runner = [ON_LINE[0] - 6.0 + 4.0 * n as f64 * dt, ON_LINE[1] + 0.2];
+            let running = [(stands, [0.0; 2]), (runner, [4.0, 0.0])];
+            go(&mut at, &mut rush, ON_LINE, RUN, &running, dt);
+            assert!(between(at, stands) > 0.9, "{at:?}");
         }
     }
 }

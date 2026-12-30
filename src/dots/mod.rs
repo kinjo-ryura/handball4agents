@@ -300,12 +300,24 @@ impl Floor {
         self.recorded("続けた動き")
     }
 
-    /// 落ち着いた後も、`long` 秒と、飛んでいるボールを受けるまで進める。`EVERY` より短いと、最後に受けたパスが図に残らない。
+    /// 落ち着いた後も、`long` 秒と、飛んでいるボールを受け、跳んで打った人が着地するまで進める。`EVERY` より短いと、最後に受けたパスが図に残らない。
     fn linger(&mut self, long: f64) {
         let until = self.clock + long;
-        while self.clock < until || self.flying() {
+        while self.clock < until || self.flying() || self.aloft(self.clock) {
             self.advance(TICK);
         }
+    }
+
+    /// 最後に跳んで打った人が、時刻 `t` に、まだ着地していないか。着地した所が図の 1 コマに残るまでを含む。
+    fn aloft(&self, t: f64) -> bool {
+        let mut last = self.seen.iter().rev();
+        let last = last.find_map(|m| match &m.ball {
+            Ball::Shot(flown) => Some((m.t - flown.shot.t, flown.shot.landing)),
+            _ => None,
+        });
+        last.is_some_and(|(up, landing)| {
+            landing.is_some_and(|long| (up..up + long + EVERY).contains(&t))
+        })
     }
 
     /// 駒の画面での、直前の動き。
@@ -843,7 +855,7 @@ impl Floor {
         }
     }
 
-    /// 覚えている動きのうち、誰かが持っている所から、ボールが飛んでいない所まで。始めに図を開いたときに攻めていたのが白で、x = 40 へ攻める。
+    /// 覚えている動きのうち、誰かが持っている所から、ボールが飛んでおらず、打った人が着地している所まで。始めに図を開いたときに攻めていたのが白で、x = 40 へ攻める。
     fn recorded(&self, title: &str) -> Result<Dots, String> {
         let nothing = "見る動きがまだ無い";
         let from = self.seen.iter();
@@ -852,7 +864,7 @@ impl Floor {
         let to = self.seen.iter();
         let to = to
             .clone()
-            .rposition(|m| !matches!(m.ball, Ball::Flying(_) | Ball::Shot(_)));
+            .rposition(|m| !matches!(m.ball, Ball::Flying(_) | Ball::Shot(_)) && !self.aloft(m.t));
         let part: Vec<&Moment> = self.seen.range(from..=to.ok_or(nothing)?).collect();
         let (first, last) = (part[0], part[part.len() - 1]);
         let Ball::Held(holder) = first.ball else {
@@ -886,24 +898,36 @@ impl Floor {
             t += EVERY;
         }
         let count = people[&holder].len();
-        let mut passes = passes(&part);
-        // 終わりの 1 コマに満たない分に、最後の受ける所が入らないように。
+        // 終わりの 1 コマに満たない分に、受けた所や拾った所が入らないように。
         let end = (count - 1) as f64 * EVERY;
+        let (mut passes, mut shots) = (passes(&part), shots(&part));
         while passes.last().is_some_and(|p| p.catch > end) {
             passes.pop();
         }
+        if let Some(shot) = shots.last_mut() {
+            shot.restart.take_if(|r| r.at > end);
+        }
+        let attacks_as = |who: &Person| match who.id {
+            Id::Player(n) if n > 1 => Some(NAMES[usize::from(n) - 2]),
+            _ => None,
+        };
         let names = |attacker: Team| {
             let named = ids.iter().flatten().map(|who| {
-                let name = match who.id {
-                    Id::Player(n) if n > 1 => NAMES[usize::from(n) - 2],
-                    _ => return (*who, KEEPER.to_string()),
+                let name = match attacks_as(who) {
+                    None => KEEPER,
+                    Some(name) if who.team == attacker => name,
+                    Some(name) => self.defends_as(name),
                 };
-                let attacks = who.team == attacker;
-                let name = if attacks { name } else { self.defends_as(name) };
                 (*who, name.to_string())
             });
             named.collect()
         };
+        let left = |name: &str| {
+            let attack = self.attack.as_ref();
+            attack.is_some_and(|a| a.squad.data.left_handed.contains(name))
+        };
+        let left_handed = ids.iter().flatten();
+        let left_handed = left_handed.filter(|who| attacks_as(who).is_some_and(left));
         Ok(Dots {
             title: title.into(),
             every: EVERY,
@@ -914,8 +938,9 @@ impl Floor {
             referees,
             names: names(first.now.attacker),
             turned_names: names(first.now.attacker.other()),
+            left_handed: left_handed.copied().collect(),
             passes,
-            shots: shots(&part),
+            shots,
             fouls: fouls(&part),
             before: None,
         })

@@ -52,7 +52,7 @@
       "draw": 1.70, "swing": 2.37, "release": 2.51,
       "draw_path": "circle",
       "jump_height": 0.40,
-      "release_pose": {"arm_up": 65, "trunk_forward": 25, "trunk_side": 15}
+      "release_pose": {"arm_up": 35, "trunk_forward": 15, "trunk_side": 20}
     },
     {
       "id": "block", "type": "block", "by": "black:5",
