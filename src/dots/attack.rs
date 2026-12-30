@@ -18,10 +18,10 @@ use crate::court::{GOAL_AREA, HALF_GOAL};
 use crate::formation::{Formations, PEOPLE};
 use crate::gait::{CADENCE, PASS_OPEN, beat, jump, stride};
 use crate::moves::{self, MOST_STEPS};
-use crate::play::{Point3, Side};
+use crate::play::{BALL_RADIUS, Point3, Side};
 use crate::pose::fly;
 use crate::scene::BodyPart;
-use crate::steps::{FRONT_FOOT, IN_AIR};
+use crate::steps::{FRONT_FOOT, HEIGHT, IN_AIR};
 
 /// パスの速さ（m/秒。仮の値）。
 pub const PASS: f64 = 15.0;
@@ -53,8 +53,12 @@ const FLOOR_RUN: f64 = 1.0;
 const FLOOR_AWAY: f64 = 1.5;
 /// 床から打つとき、受けてから放すまでに、短くてもかかる時間（秒。実測の短い方から 4 分の 1）。
 const FLOOR_THROW: f64 = 0.45;
+/// 放す所がゴールからこれより遠ければ、守りの上からは打たない（m。実測の分かれ目）。
+const FAR: f64 = 9.0;
 /// 守りの体の中心からこれより近い所を、放す所とゴールの中央を結ぶ線が通れば、その体の陰になる（m。実測の分かれ目）。
 const SHADE: f64 = 0.6;
+/// 守りが床に立って上げた手の、指先の高さ（m。身長との比は実測）。
+const RAISED: f64 = 1.26 * HEIGHT;
 /// 誰も打てずに並び直すのは、この回数まで。次は、陰に隠れていても打つ（仮の値。試合で、打つまでに走り込んだのは多くて 5 回）。
 const MOST_AGAIN: u8 = 1;
 /// 並びの所からこれより前にいる人は、走り込む長さが足りない（m。仮の値）。
@@ -1070,7 +1074,9 @@ impl RunUp {
         aim: Aim,
     ) -> Option<Shot> {
         let p = *at;
-        let speed = RUN_IN.min(length(self.v) + SPEED_UP * dt);
+        let pace = length(self.v);
+        let faster = |wait: f64| RUN_IN.min(pace + SPEED_UP * wait);
+        let speed = faster(dt);
         if caught {
             self.since = Some(self.since.unwrap_or(0.0) + dt);
         }
@@ -1078,7 +1084,7 @@ impl RunUp {
         if let Some(since) = self.since {
             let near = nearest(p, foes);
             // 受けたときに宙にいれば、初めに着く足は 1 歩に数えない（7:3）。
-            if feet.landed.is_some() && since > IN_AIR - beat(length(self.v)) {
+            if feet.landed.is_some() && since > IN_AIR - beat(pace) {
                 self.marks.push(p);
             }
             let now = (p, *foes, dt);
@@ -1086,13 +1092,13 @@ impl RunUp {
             let closing = (nearest(from, &was) - near) / passed;
             let used_up = self.marks.len() + 2 > usize::from(self.steps);
             // 走り出したばかりなら、まだ速くなる。
-            let ran = length(self.v) / SPEED_UP;
+            let ran = pace / SPEED_UP;
             let gone = |wait: f64| rushed(SPEED_UP, ran + wait) - rushed(SPEED_UP, ran);
             let later = |wait: f64| ahead(p, heading([0.0; 2], self.v), gone(wait));
             // あと何歩か待つと、打てなくなるか。
             let last = |steps: f64| {
-                let wait = steps * beat(length(self.v));
-                let closer = (closing.max(0.0) - length(self.v)) * wait + gone(wait);
+                let wait = steps * beat(pace);
+                let closer = (closing.max(0.0) - pace) * wait + gone(wait);
                 let caught_up = near - closer < REACH;
                 let over = out(later(wait + jump::PLANT_TO_TAKEOFF)) < GOAL_AREA;
                 caught_up || used_up || over
@@ -1103,31 +1109,47 @@ impl RunUp {
                 let jumps = gathered && feet.can_take_off(stays) && last(2.0);
                 let throws = since >= FLOOR_THROW - FRONT_FOOT && stays && last(1.0);
                 if jumps || throws {
-                    let (shot, wait) = if jumps {
-                        let wait = jump::PLANT_TO_TAKEOFF + jump::TAKEOFF_TO_RELEASE;
-                        (Choice::Jump, wait)
+                    // 放すときまで、守る人は今の速さのまま進むと見る。
+                    let then = |wait: f64| -> [Point; PEOPLE] {
+                        std::array::from_fn(|w| mix(was[w], foes[w], 1.0 + wait / passed))
+                    };
+                    let (choice, wait) = if jumps {
+                        (Choice::Jump, jump::PLANT_TO_TAKEOFF)
                     } else {
                         (Choice::Floor, FRONT_FOOT)
                     };
-                    // 放すときまで、守る人は今の速さのまま進むと見る。
-                    let then: [Point; PEOPLE] =
-                        std::array::from_fn(|w| mix(was[w], foes[w], 1.0 + wait / passed));
-                    let gives = self.can_give && shaded(later(wait), &then);
-                    self.decided = Some((if gives { Choice::Give } else { shot }, since));
+                    let from = later(wait);
+                    // 一番低い狙いで見る。選んだ狙いで見ると、狙いを選べると示した後で、選び直すと打たずに出すことになる。
+                    let shot = self.shoot(
+                        jumps,
+                        from,
+                        faster(wait),
+                        &then(wait),
+                        Aim::FarLow,
+                        feet.hand,
+                    );
+                    let body = ahead(from, shot.v, shot.release);
+                    let hides = |foe: &Point| {
+                        let over = between(body, *foe) >= REACH
+                            && shot.clears_hands(*foe)
+                            && out(body) <= FAR;
+                        shaded(body, *foe) && !over
+                    };
+                    let gives = self.can_give && then(wait + shot.release).iter().any(hides);
+                    self.decided = Some((if gives { Choice::Give } else { choice }, since));
                 }
             }
             match self.decided {
                 Some((Choice::Jump, at)) if since >= at + jump::PLANT_TO_TAKEOFF => {
-                    let v = clear(p, self.v, foes).map(|d| d * KEPT * length(self.v));
-                    return Some(Shot::new(p, v, true, aim, feet.hand));
+                    return Some(self.shoot(true, p, pace, foes, aim, feet.hand));
                 }
                 Some((Choice::Floor, at)) if since >= at + FRONT_FOOT => {
-                    return Some(Shot::new(p, self.v, false, aim, feet.hand));
+                    return Some(self.shoot(false, p, pace, foes, aim, feet.hand));
                 }
                 _ => {}
             }
             if caught {
-                self.ran += length(self.v) * dt;
+                self.ran += pace * dt;
             }
         }
         self.v = clear(p, self.v, foes).map(|d| d * speed);
@@ -1135,6 +1157,24 @@ impl RunUp {
             *at = next;
         }
         None
+    }
+
+    /// `pace` で走ってきた人が、`p` で踏み切って（床からなら、踏み込んで）打つ。
+    fn shoot(
+        &self,
+        jumps: bool,
+        p: Point,
+        pace: f64,
+        foes: &[Point; PEOPLE],
+        aim: Aim,
+        hand: Side,
+    ) -> Shot {
+        let v = if jumps {
+            clear(p, self.v, foes).map(|d| d * KEPT * pace)
+        } else {
+            self.v
+        };
+        Shot::new(p, v, jumps, aim, hand)
     }
 }
 
@@ -1169,6 +1209,13 @@ impl Shot {
             off: None,
             ended: None,
         }
+    }
+
+    /// 守り `foe` の横を通るときのボールが、立って上げた手を越えるか。
+    fn clears_hands(&self, foe: Point) -> bool {
+        let ([x, y, _], [to, line, _]) = (self.from, self.aim);
+        let far = dot(heading([x, y], [to, line]), [foe[0] - x, foe[1] - y]);
+        self.ball(self.release + far / SHOT)[2] - BALL_RADIUS >= RAISED
     }
 
     /// 放してからのボールの所。
@@ -1228,12 +1275,10 @@ fn amid(p: Point, home: Point, foes: impl Iterator<Item = f64> + Clone) -> Point
     }
 }
 
-/// `p` から見たゴールの中央が、守りの体の陰になるか。
-fn shaded(p: Point, foes: &[Point; PEOPLE]) -> bool {
-    foes.iter().any(|foe| {
-        let [front, aside] = from_line(p, *foe);
-        between(p, *foe) < SHADE || front > 0.0 && aside.abs() < SHADE
-    })
+/// `p` から見たゴールの中央が、守り `foe` の体の陰になるか。
+fn shaded(p: Point, foe: Point) -> bool {
+    let [front, aside] = from_line(p, foe);
+    between(p, foe) < SHADE || front > 0.0 && aside.abs() < SHADE
 }
 
 /// 歩くより速く動いていた人の速さ `v` を、`dt` 秒で `to` へ近づける。
@@ -1289,6 +1334,48 @@ mod tests {
             run.on(TICK, &mut at, true, &foes, &feet, Aim::Wide);
             assert!(nearest(at, &foes) > REACH, "{:?}", run.since);
             feet.tread(run.v, TICK);
+        }
+    }
+
+    /// 跳べば、立って上げた手を越える。守りが遠ければ、ボールが落ちてきて当たる。床からは、いつも当たる。
+    #[test]
+    fn only_a_jump_clears_the_raised_hands() {
+        let clears = |jumps: bool| {
+            let shot = Shot::new([0.0, 8.0], [0.0; 2], jumps, Aim::FarLow, Side::Right);
+            [1.0, 1.8, 4.0].map(|far| shot.clears_hands([0.0, 8.0 - far]))
+        };
+        assert_eq!(clears(true), [true, false, false]);
+        assert_eq!(clears(false), [false; 3]);
+    }
+
+    /// 前の守りにゴールの中央が隠れていても、上から打てるなら跳んで打ち、手の届く所まで近づくなら出す。
+    #[test]
+    fn a_hidden_goal_is_shot_at_over_a_guard_out_of_reach() {
+        for (from, deep, expected) in [
+            (11.8, 7.0, Choice::Jump),
+            (11.8, 7.5, Choice::Give),
+            // 同じだけ離れていても、ゴールから遠い。
+            (13.3, 8.5, Choice::Give),
+        ] {
+            let mut run = RunUp {
+                steps: 3,
+                v: [0.0, -RUN_IN],
+                can_give: true,
+                ..RunUp::default()
+            };
+            let (mut at, mut feet) = ([0.0, from], Feet::of(Side::Right));
+            let mut foes = [[20.0, 20.0]; PEOPLE];
+            while run.decided.is_none() {
+                // 打つ人とゴールの中央の間に、立ち続ける。
+                foes[0] = [at[0] * deep / at[1], deep];
+                run.on(TICK, &mut at, true, &foes, &feet, Aim::Wide);
+                feet.tread(run.v, TICK);
+            }
+            let (choice, since) = run.decided.unwrap();
+            assert_eq!(
+                choice, expected,
+                "{from} m から・守り {deep} m: {since} 秒・{at:?}"
+            );
         }
     }
 
