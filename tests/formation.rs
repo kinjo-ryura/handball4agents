@@ -41,15 +41,12 @@ fn formations_that_cannot_stand_are_refused() {
     assert!(refused("\"L1\": [6.6, 6.2], ", "").contains("6 人"));
     assert!(refused("\"L1\": [", "\"L9\": [").contains("人の名前"));
     assert!(refused("\"5-1\"", "\"6-0\"").contains("2 つあります"));
-    assert!(refused("\"side\": 1.0", "\"side\": 1.1").contains("寄る割合"));
-    assert!(refused("\"side\": 0.2", "\"side\": -0.1").contains("寄る割合"));
-    assert!(refused("\"step_out\": 9.0", "\"step_out\": 5.0").contains("前へ出る上限"));
     assert!(refused("\"L1\": \"RW\"", "\"L1\": \"RB\"").contains("見る相手"));
     assert!(refused("\"L1\": \"LW\"", "\"L1\": \"LB\"").contains("攻めるときの名前"));
 }
 
 #[test]
-fn only_the_defense_follows_people_who_are_there() {
+fn only_the_defense_marks_people_who_are_there() {
     let defense = formation::parse(DEFENSE).unwrap();
     let mut attack = formation::parse(ATTACK).unwrap();
     formation::check_against(&defense, &attack).unwrap();

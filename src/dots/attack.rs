@@ -488,7 +488,7 @@ impl Attack {
         } else {
             self.walk(dt, foes);
         }
-        self.squad.head_for(self.squad.at, 2.0 * DASH, dt);
+        self.squad.catch_up(dt);
         self.fly(dt);
         self.leave_prints();
     }

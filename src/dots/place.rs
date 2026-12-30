@@ -7,12 +7,8 @@ use crate::play::Point3;
 
 pub type Point = [f64; 2];
 
-pub fn lerp(a: f64, b: f64, s: f64) -> f64 {
-    a + (b - a) * s
-}
-
 pub fn mix(a: Point, b: Point, s: f64) -> Point {
-    from_fn(|i| lerp(a[i], b[i], s))
+    from_fn(|i| a[i] + (b[i] - a[i]) * s)
 }
 
 pub fn length(v: Point) -> f64 {
@@ -172,12 +168,22 @@ pub fn is_wide([x, y]: Point) -> bool {
     x.abs().atan2(y) > NARROW.to_radians()
 }
 
+/// 角度の無い所の相手は、同じ遠さのまま、角度のつく所まで回り込んで来ると見る。
+pub fn entry(rival: Point) -> Point {
+    if !is_wide(rival) {
+        return rival;
+    }
+    let (sin, cos) = NARROW.to_radians().sin_cos();
+    let far = length(rival);
+    [far * sin * rival[0].signum(), far * cos]
+}
+
 /// 守る人が、相手との間に空ける長さ（m）。
 pub const GUARD: f64 = 1.0;
 
-/// 相手とゴールの中央を結ぶ線の上で、ゴールから `depth` の所を、並びの書き方で返す。相手からは GUARD だけ離れる。
+/// 相手とゴールの中央を結ぶ線の上で、ゴールから `depth` の所。相手からは GUARD だけ離れる。
 /// 相手が 6m ラインの近くにいて線の上に入れない分は、中央の側の横へ回る。
-pub fn guard_spot(rival: Point, depth: f64) -> [f64; 2] {
+pub fn guard_spot(rival: Point, depth: f64) -> Point {
     let [x, y] = rival;
     let far = length(rival);
     // 線の上で、ゴールからの距離が d になる所（0 がゴールの中央、1 が相手）。
@@ -197,6 +203,6 @@ pub fn guard_spot(rival: Point, depth: f64) -> [f64; 2] {
     let back = (1.0 - s) * far;
     let round = (GUARD * GUARD - back * back).max(0.0).sqrt();
     let aside = if x < 0.0 { -round } else { round };
-    let on_line = [x * s - (y / far) * aside, y * s + (x / far) * aside];
-    to_spot([on_line[0], on_line[1].max(0.0)])
+    let y_on_line = y * s + (x / far) * aside;
+    [x * s - (y / far) * aside, y_on_line.max(0.0)]
 }
