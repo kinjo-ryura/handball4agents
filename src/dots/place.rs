@@ -84,8 +84,13 @@ pub fn turn(a: Point, b: Point) -> f64 {
 
 /// `p` からゴールの中央への線で見た、`foe` までの前（ゴールの側が正）と横（線の左が正）。
 pub fn from_line(p: Point, foe: Point) -> Point {
-    let (line, to) = (heading(p, [0.0; 2]), [foe[0] - p[0], foe[1] - p[1]]);
-    [dot(to, line), turn(line, to)]
+    along(p, [0.0; 2], foe)
+}
+
+/// `p` から `to` への線で見た、`foe` までの前と横（線の左が正）。
+pub fn along(p: Point, to: Point, foe: Point) -> Point {
+    let (line, off) = (heading(p, to), [foe[0] - p[0], foe[1] - p[1]]);
+    [dot(off, line), turn(line, off)]
 }
 
 /// 速さ `v` を、`most` までの変化で `to` へ近づける。
@@ -189,6 +194,8 @@ pub fn entry(rival: Point) -> Point {
     [far * sin * rival[0].signum(), far * cos]
 }
 
+/// 守りの脇を通るときの間（m。放すときの実測で、近い方から 4 分の 1）。
+pub const BESIDE: f64 = 0.75;
 /// 守る人が、相手との間に空ける長さ（m）。
 pub const GUARD: f64 = 1.0;
 

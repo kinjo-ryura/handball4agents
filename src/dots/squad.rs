@@ -4,8 +4,8 @@ use std::array::from_fn;
 
 use super::loose::CLEAR;
 use super::place::{
-    Point, ahead, around, between, dot, edge, heading, length, mix, nearest, out, skirt, to_court,
-    toward,
+    BESIDE, Point, ahead, along, around, between, dot, edge, heading, length, mix, nearest, out,
+    sign, skirt, to_court, toward,
 };
 use crate::court::GOAL_AREA;
 use crate::formation::{Formation, Formations, PEOPLE};
@@ -26,13 +26,12 @@ pub const DASH: f64 = 5.0;
 /// 走り込んで受ける人の、一番速いとき（m/秒）と、その速さになるまでの加速（m/秒²）。走って受けて打った人の実測の中央値。
 pub const RUN_IN: f64 = 4.0;
 pub const SPEED_UP: f64 = 2.6;
+/// 守りを離すときの、踏み出しの強さ（m/秒²）。攻めの人の一番強い踏み出しの、実測の中央値。
+pub const SHARP: f64 = 5.7;
 /// 打つ人が受けるときの、一番近い守りまでの間（m。実測の中央値）。守りが前にいるほど、走り込む長さが縮む。
 const RECEIVE_AWAY: f64 = 3.6;
 /// 受けてから、1 歩で踏み切って床を離れるまでに進む長さ（m）。
 const LEAP: f64 = RUN_IN * (QUICK + jump::PLANT_TO_TAKEOFF);
-/// 走り込む人が、その速さになるまでの時間（秒）と、進む長さ（m）。
-const RUSH_TIME: f64 = RUN_IN / SPEED_UP;
-const RUSH: f64 = RUN_IN * RUSH_TIME / 2.0;
 /// 走っていた人が、着いたとみなす近さ（m）。
 const ARRIVED: f64 = 0.1;
 /// 順に切り替えるとき、並びに着いてから止まっている時間（秒）。
@@ -146,16 +145,51 @@ impl Squad {
 
     /// `w` が、自分の立つ所の前で受けて打つための、走り込み。`foes` は、守る人が今いる所。
     pub fn run_in(&self, w: usize, behind: f64, foes: &[Point; PEOPLE]) -> Leg {
+        Leg::new(self.at[w], self.receives(w, foes), Gait::to_receive(behind))
+    }
+
+    /// `w` が、つられて出てくる守り `by` の脇を抜けて受けるための、走り込み。すれ違うとき、守りは `foe` にいる。
+    /// 道をふさがれていれば、`from` にいる出す人から見える側を通る。
+    pub fn cut_in(
+        &self,
+        w: usize,
+        (by, foe): (usize, Point),
+        from: Point,
+        foes: &[Point; PEOPLE],
+    ) -> Leg {
+        // 抜いた守りは、もう間に入れない。
+        let rest: Vec<Point> = (0..PEOPLE).filter(|f| *f != by).map(|f| foes[f]).collect();
+        let (at, to) = (self.at[w], self.receives(w, &rest));
+        let ([front, aside], long) = (along(at, to, foe), between(at, to));
+        let mut gait = Gait {
+            speed_up: SHARP,
+            ..Gait::to_receive(0.0)
+        };
+        if front > 0.0 && front < long && aside.abs() < BESIDE {
+            let side = sign(along(at, to, from)[1]).unwrap_or(1.0);
+            let beside = aside + side * BESIDE;
+            let (near, far) = (front.hypot(beside), (long - front).hypot(beside));
+            let s = near / (near + far);
+            // long / 4 を超えると、道が始めか終わりで逆へ戻る。
+            let forth = ((front - s * long) / arc(s)).clamp(-long / 4.0, long / 4.0);
+            let line = heading(at, to);
+            let left = [-line[1], line[0]];
+            gait.bulge = ahead(line.map(|d| d * forth), left, beside / arc(s));
+        }
+        Leg::new(at, to, gait)
+    }
+
+    /// `w` が、自分の立つ所からゴールへ走り込んで受ける所。
+    fn receives(&self, w: usize, foes: &[Point]) -> Point {
         let mut to = self.goals()[w];
         loop {
             let room = nearest(to, foes) - RECEIVE_AWAY;
             let room = room.min(out(to) - GOAL_AREA - LEAP);
             if room < ARRIVED {
-                break;
+                return to;
             }
             to = ahead(to, heading(to, [0.0; 2]), room);
         }
-        Leg::new(self.at[w], to, Gait::to_receive(behind))
     }
 
     /// 走り込む `w` を、今から早くて `wait` 秒後に `from` から速さ `speed` で放せるボールに合わせる。早く着きすぎるなら遅く走り、
@@ -304,7 +338,7 @@ impl Rush {
     }
 
     /// 向きを変えずに止まる。
-    fn brake(&mut self, at: &mut Point, dt: f64) {
+    pub fn brake(&mut self, at: &mut Point, dt: f64) {
         self.v = toward(self.v, [0.0; 2], STOP * dt);
         *at = ahead(*at, self.v, dt);
     }
@@ -321,8 +355,10 @@ pub fn stops_inside(at: Point, v: Point, to: Point) -> bool {
 #[derive(Debug, Clone, Copy)]
 pub struct Gait {
     speed: f64,
-    /// ゴールから遠い側へ、弧でふくらむ大きさ（m）。0 ならまっすぐ。
-    behind: f64,
+    /// 着く前に速くなる強さ（m/秒²）。`receiving` のときだけ使う。
+    speed_up: f64,
+    /// 道の真ん中が、まっすぐの線から弧でふくらむ向きと長さ（m）。
+    bulge: Point,
     /// 着くときに止まらず、走ってきた速さのまま受ける。
     receiving: bool,
 }
@@ -332,16 +368,18 @@ impl Gait {
     pub fn to_stop(speed: f64) -> Self {
         Gait {
             speed,
-            behind: 0.0,
+            speed_up: SPEED_UP,
+            bulge: [0.0; 2],
             receiving: false,
         }
     }
 
-    /// RUN_IN になるまで速くなり続けて、そのまま着く。
+    /// RUN_IN になるまで速くなり続けて、そのまま着く。`behind` は、ゴールから遠い側へふくらむ長さ（m）。
     pub fn to_receive(behind: f64) -> Self {
         Gait {
             speed: RUN_IN,
-            behind,
+            speed_up: SPEED_UP,
+            bulge: [0.0, behind],
             receiving: true,
         }
     }
@@ -382,12 +420,10 @@ impl Leg {
             leg.marks[n] = leg.marks[n - 1] + between(leg.on(n as f64 - 1.0), leg.on(n as f64));
         }
         let long = leg.marks[PARTS];
-        leg.time = if !gait.receiving {
-            long / gait.speed
-        } else if long < RUSH {
-            (2.0 * long / SPEED_UP).sqrt()
+        leg.time = if gait.receiving {
+            rush_time(gait.speed_up, long)
         } else {
-            RUSH_TIME + (long - RUSH) / RUN_IN
+            long / gait.speed
         };
         leg.dir = heading(leg.on(PARTS as f64 - 1.0), to);
         leg
@@ -396,14 +432,13 @@ impl Leg {
     /// 道の、`part` 番目に刻んだ所。
     fn on(&self, part: f64) -> Point {
         let s = part / PARTS as f64;
-        let [x, y] = mix(self.from, self.to, s);
-        [x, y + self.gait.behind * 4.0 * s * (1.0 - s)]
+        ahead(mix(self.from, self.to, s), self.gait.bulge, arc(s))
     }
 
     /// 同じ走り方のまま、あと `left` 秒で着く道。まっすぐ走り込む人だけに使う。
     fn lasting(&self, left: f64) -> Leg {
         let time = self.t + left;
-        let to = ahead(self.from, self.dir, rushed(time));
+        let to = ahead(self.from, self.dir, rushed(self.gait.speed_up, time));
         let mut leg = Leg::new(self.from, to, self.gait);
         leg.t = self.t;
         leg
@@ -415,7 +450,7 @@ impl Leg {
 
     /// 走り込んで受けるときの速さ（m/秒）。
     pub fn pace(&self) -> f64 {
-        self.slow * RUN_IN.min(SPEED_UP * self.time)
+        self.slow * RUN_IN.min(self.gait.speed_up * self.time)
     }
 
     /// `dt` 秒進めて、着いた所。
@@ -442,7 +477,7 @@ impl Leg {
         let gone = if !self.gait.receiving {
             long * ease(t / self.time)
         } else {
-            rushed(t)
+            rushed(self.gait.speed_up, t)
         };
         let Some(n) = self.marks.iter().position(|m| *m > gone) else {
             return self.to;
@@ -452,12 +487,29 @@ impl Leg {
     }
 }
 
-/// 走り込む人が、`t` 秒で走る長さ。
-pub fn rushed(t: f64) -> f64 {
-    if t < RUSH_TIME {
-        SPEED_UP * t * t / 2.0
+/// 道の `s`（0〜1）の所の、弧のふくらみ。真ん中で 1。
+fn arc(s: f64) -> f64 {
+    4.0 * s * (1.0 - s)
+}
+
+/// 止まった所から `speed_up` で RUN_IN まで速くなる人が、`t` 秒で走る長さ。
+pub fn rushed(speed_up: f64, t: f64) -> f64 {
+    let time = RUN_IN / speed_up;
+    if t < time {
+        speed_up * t * t / 2.0
     } else {
-        RUSH + RUN_IN * (t - RUSH_TIME)
+        RUN_IN * time / 2.0 + RUN_IN * (t - time)
+    }
+}
+
+/// `rushed` の逆。`long` を走るのにかかる秒数。
+fn rush_time(speed_up: f64, long: f64) -> f64 {
+    let time = RUN_IN / speed_up;
+    let rush = RUN_IN * time / 2.0;
+    if long < rush {
+        (2.0 * long / speed_up).sqrt()
+    } else {
+        time + (long - rush) / RUN_IN
     }
 }
 
@@ -485,6 +537,35 @@ mod tests {
         squad.run(TICK);
         assert!(squad.legs[2].is_none());
         assert_eq!(squad.at[2], at);
+    }
+
+    /// 守りがどこへ出てきても、抜く道は、受ける所へ、ゴールの側を向いて着く。道をふさがれていれば、脇を通る。
+    #[test]
+    fn a_cut_past_the_guard_never_turns_back() {
+        let data = include_str!("../../formations/attack.json");
+        let squad = Squad::new(formation::parse(data).unwrap());
+        let far = [[20.0, 20.0]; PEOPLE];
+        for w in 0..PEOPLE {
+            let at = squad.at[w];
+            let to = squad.cut_in(w, (0, far[0]), squad.at[2], &far).to;
+            let line = heading(at, to);
+            for (front, aside) in (0..20).flat_map(|f| (-8..9).map(move |a| (f, a))) {
+                let (front, aside) = (0.3 * f64::from(front), 0.25 * f64::from(aside));
+                let foe = ahead(ahead(at, line, front), [-line[1], line[0]], aside);
+                let mut leg = squad.cut_in(w, (0, foe), squad.at[2], &far);
+                let (mut near, mut was) = (f64::MAX, at);
+                while leg.left() > 0.0 {
+                    let now = leg.step(TICK);
+                    let on = dot(heading(was, now), line);
+                    assert!(on > -1e-6, "{w}: {foe:?} で戻る");
+                    (near, was) = (near.min(between(now, foe)), now);
+                }
+                let long = between(at, to);
+                if (0.8..long - 0.8).contains(&front) {
+                    assert!(near > 0.45, "{w}: {foe:?} まで {near:.2} m");
+                }
+            }
+        }
     }
 
     /// 走る途中でボールに合わせて遅くなっても、受けた次の 1 歩で踏み切れる。
