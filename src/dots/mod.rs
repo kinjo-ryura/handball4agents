@@ -42,7 +42,7 @@ const KEEP: f64 = 12.0;
 /// 動きが終わってから見せる長さ（秒）。
 const REST: f64 = 2.0;
 /// ここまで計算しても終わらない動きは、そこで切る（秒）。
-const LONGEST: f64 = 60.0;
+const LONGEST: f64 = 90.0;
 /// 先に計算するときの刻み（秒）。
 const TICK: f64 = 1.0 / 60.0;
 /// 点の動きに書き出す間隔（秒）。
@@ -222,7 +222,10 @@ impl Floor {
 
     /// 駒の画面で、`dt` 秒進める。
     pub fn step(&mut self, dt: f64) {
-        self.advance(dt);
+        // 画面の 1 枚目は 0 秒。速さが割り切れなくなる。
+        if dt > 0.0 {
+            self.advance(dt);
+        }
         self.forget(KEEP);
     }
 

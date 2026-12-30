@@ -21,6 +21,14 @@ const TICK: f64 = 1.0 / 60.0;
 const NAMES: [&str; 6] = ["LW", "LB", "CB", "RB", "RW", "PV"];
 const CORNERS: [&str; 4] = ["far_low", "far_high", "near_low", "near_high"];
 
+/// 点の計算と棒人形で、足の所がずれる分（m）。
+const SLIP: f64 = 0.07;
+
+/// 動きに書いた名前の人の、背番号。
+fn number(name: &String) -> u8 {
+    NAMES.iter().position(|n| n == name).unwrap() as u8 + 2
+}
+
 fn read() -> (Formations, Formations, Vec<moves::CastMove>) {
     let attack = formation::parse(ATTACK).unwrap();
     let moves = moves::cast_all(&moves::parse(MOVES).unwrap(), &attack).unwrap();
@@ -258,8 +266,11 @@ const PICKED: f64 = 2.0;
 /// 後が続くシュート。続かないのは、図が途中で切れたときか、拾った人が次のパスの前に並び終えて、そこで終わったときの、最後の 1 本だけ。
 fn restarted<'a>(dots: &'a Dots, at: &str) -> &'a [steps::Shot] {
     let goes_on = |s: &steps::Shot| {
-        let restart = s.restart.as_ref();
-        restart.is_some_and(|r| dots.passes.iter().any(|p| p.release > r.at))
+        s.restart.as_ref().is_some_and(|r| {
+            // 得点の後は、笛が鳴ってから続く。
+            dots.passes.iter().any(|p| p.release > r.at)
+                && (r.whistle.is_some() || After::of(s) != After::ThrowOff)
+        })
     };
     let all = dots.shots.len();
     let on = dots.shots.iter().take_while(|s| goes_on(s)).count();
@@ -314,7 +325,7 @@ fn circulation_becomes_sticks_and_is_legal() {
     }
 }
 
-/// どの動きも、パスを順に出して、最後に受けた人が打つ。跳んだ守りに当たらなければ、キーパーの逆へ入る。
+/// どの動きも、パスを順に出して、最後に受けた人か、打てずに続けた後の人が打つ。跳んだ守りに当たらなければ、キーパーの逆へ入る。
 /// 入れられた側はスローオフをして、止めた側はそのまま、パスで運びながら上がり、同じ動きで返す。
 /// 跳んだ守りに当たって打った側に戻るか、つかんで止められれば、同じ動きをもう一度する。どの攻めにも、違反が無い。
 #[test]
@@ -335,8 +346,6 @@ fn every_move_goes_there_and_back() {
                 .iter()
                 .filter(|a| matches!(&a.kind, Kind::Throw(t) if t.to == Target::Goal));
             assert_eq!(shots.count(), dots.shots.len(), "{at}");
-            // 動きに書いた名前の人の、背番号の順。
-            let number = |name: &String| NAMES.iter().position(|n| n == name).unwrap() as u8 + 2;
             let written: Vec<_> = m
                 .steps
                 .iter()
@@ -348,6 +357,11 @@ fn every_move_goes_there_and_back() {
                     _ => panic!("{who}"),
                 };
                 passes.iter().map(|p| [id(p.by), id(p.to)]).collect()
+            };
+            // 打てなければ、書いたパスの後にも続く。
+            let done = |from: usize, until: usize| {
+                let made = numbers(&dots.passes[from..until]);
+                made.windows(written.len()).any(|w| w == written)
             };
             let split = |s: &steps::Shot| dots.passes.partition_point(|p| p.release < s.release);
             let ends = dots.shots.iter().skip(1).map(split);
@@ -361,14 +375,16 @@ fn every_move_goes_there_and_back() {
                 && !dots.shots.iter().any(|s| s.release < foul.at)
             {
                 let first = dots.passes.partition_point(|p| p.release < foul.at);
-                assert!(numbers(&dots.passes[..first]).ends_with(&written), "{at}");
+                assert!(done(0, first), "{at}");
             }
+            let mut last = 0;
             for (shot, end) in restarted(&dots, &at).iter().zip(ends) {
                 let first = split(shot);
                 // 打った側が攻め直すときは、入れ替わったままの人が、今いる所の役をする。
                 if was != Some(shot.by.team) && !fouled(shot.by, shot.release) {
-                    assert!(numbers(&dots.passes[..first]).ends_with(&written), "{at}");
+                    assert!(done(last, first), "{at}");
                 }
+                last = first;
                 was = Some(shot.by.team);
                 let (after, passes) = (After::of(shot), &dots.passes[first..end]);
                 let restart = shot.restart.as_ref().unwrap();
@@ -504,7 +520,10 @@ fn a_shot_ends_where_the_ball_goes() {
             let met = gap(shot.ends - 0.001);
             if stopper != keeper {
                 assert_eq!(shot.block, Some(stopper), "{at}");
-                assert!(met < 0.05 && nearest > -0.05, "{at}: {met:.2} m");
+                assert!(
+                    met < 0.05 && nearest > -SLIP,
+                    "{at}: {met:.3} と {nearest:.3} m"
+                );
                 let expected: Vec<_> = after.ruled(shot).into_iter().collect();
                 assert_eq!(throws(given), expected, "{at}");
                 blocked += 1;
@@ -520,8 +539,7 @@ fn a_shot_ends_where_the_ball_goes() {
                 }
                 Ending::Touch { .. } => {
                     assert_eq!(aim, guard, "{at}");
-                    // 点の計算と棒人形では、足の所が少しずれる。
-                    assert!(met < 0.07 && nearest > -0.05, "{at}: {met:.2} m");
+                    assert!(met < SLIP && nearest > -SLIP, "{at}: {met:.2} m");
                     assert_eq!(given["restart"]["throw"], stopped, "{at}");
                 }
                 Ending::Out => {
@@ -665,7 +683,8 @@ fn bodies_hold_together_there_and_back() {
                 assert!(
                     // 預けて走り出す人は、0.4 秒で 7 m/秒になる（squad.rs の DASH）。
                     // 投げ終えて下がり始める人は、足を寄せるときに頭が 0.05 秒で 0.4 m 動くことがある。
-                    head < 12.0 && foot[0].max(foot[1]) < 22.0,
+                    // 走り込んで受けてすぐ出す人は、後ろに残した足が床を離れる 1 コマだけ、足が 22 m/秒になる。
+                    head < 12.0 && foot[0].max(foot[1]) < 23.0,
                     "{}・{aim} を {guard}・{who}・{:.2} 秒: 頭 {head:.0}・足 {foot:.0?} m/秒",
                     m.name,
                     now.at
@@ -736,7 +755,40 @@ fn a_goal_changes_ends_on_the_floor() {
     assert_eq!(floor.view().goal, [0.0, 10.0]);
 }
 
-/// 攻守が入れ替わっても、すれ違うたびに 1 回だけ相手を交換する。マンツーマンと、受け渡しを切ったときは替わらない。
+/// 最後に受けた人は、打つこともあれば、味方へ出して続けることもある。続けても、いつかは打つか、つかまれて終わる。
+#[test]
+fn an_attack_goes_on_until_a_shot_or_a_foul() {
+    let (defense, _, moves) = read();
+    let [mut at_once, mut later] = [0; 2];
+    for (name, m) in names(&defense)
+        .iter()
+        .flat_map(|d| moves.iter().map(move |m| (*d, m)))
+    {
+        let mut floor = floor();
+        floor.foresee(&formation_of("defense", name)).unwrap();
+        floor.foresee(&Order::Circulate).unwrap();
+        let dots = floor.foresee(&move_of(&m.name)).unwrap();
+        let shot = dots.shots.first().map(|s| s.release);
+        let ends = shot
+            .into_iter()
+            .chain(dots.fouls.first().map(|f| f.at))
+            .fold(f64::MAX, f64::min);
+        assert!(ends < 40.0, "{}: {ends:.0} 秒", dots.title);
+        let last = &m.steps.last().unwrap().pass;
+        let [by, to] = last.each_ref().map(|name| Id::Player(number(name)));
+        let made = dots.passes.iter().take_while(|p| p.release < ends);
+        let done = made.map(|p| (p.by.id, p.to.id)).collect::<Vec<_>>();
+        if done.last() == Some(&(by, to)) {
+            at_once += 1;
+        } else {
+            assert!(done.contains(&(by, to)), "{}", dots.title);
+            later += 1;
+        }
+    }
+    assert!(at_once > 5 && later > 5, "すぐ {at_once}・続けて {later}");
+}
+
+/// 攻守が入れ替わっても、すれ違うたびに 1 回だけ相手を交換する。打てずに攻め直せば、もう一度すれ違う。マンツーマンと、受け渡しを切ったときは替わらない。
 #[test]
 fn a_yugo_hands_over_once() {
     let (defense, _, moves) = read();
@@ -757,21 +809,22 @@ fn a_yugo_hands_over_once() {
                     let Some(changed) = hand_overs(&mut floor, &m.name) else {
                         break;
                     };
-                    let expected = usize::from(exchange && name != "マンツーマン");
-                    assert_eq!(changed.len(), expected, "{name}・{}: {changed:?}", m.name);
+                    let at = format!("{name}・{}: {changed:?}", m.name);
+                    let expected = exchange && name != "マンツーマン";
+                    assert_eq!(!changed.is_empty(), expected, "{at}");
+                    // 攻め直すには、下がって並び直す分だけかかる。
+                    let again = changed.windows(2).all(|c| c[1].0 - c[0].0 > 3.0);
+                    assert!(again, "{at}");
                     // 替わるのは、すれ違った 2 人を見ていた 2 人だけ。
-                    assert!(
-                        changed.iter().all(|by| by.len() == 2),
-                        "{name}: {changed:?}"
-                    );
+                    assert!(changed.iter().all(|(_, by)| by.len() == 2), "{at}");
                 }
             }
         }
     }
 }
 
-/// パスを回している所から得点までに、見る相手が替わった瞬間ごとの、替わった人。つかんで止められたら無い。
-fn hand_overs(floor: &mut Floor, name: &str) -> Option<Vec<Vec<String>>> {
+/// パスを回している所から得点までに、見る相手が替わった時刻と、替わった人。つかんで止められたら無い。
+fn hand_overs(floor: &mut Floor, name: &str) -> Option<Vec<(f64, Vec<String>)>> {
     let watching = |floor: &mut Floor| -> BTreeMap<String, String> {
         let pair = |w: &Watching| (w.by.to_string(), w.whom.to_string());
         floor.view().watching.iter().map(pair).collect()
@@ -794,7 +847,8 @@ fn hand_overs(floor: &mut Floor, name: &str) -> Option<Vec<Vec<String>>> {
         let now = watching(floor);
         if now != was {
             let by = now.iter().filter(|(by, whom)| was[*by] != **whom);
-            changed.push(by.map(|(by, _)| by.clone()).collect());
+            let by = by.map(|(by, _)| by.clone()).collect();
+            changed.push((n as f64 * TICK, by));
         }
         was = now;
     }
@@ -899,13 +953,13 @@ fn a_hand_before_the_plant_stops_the_shooter() {
     assert!(stopped > 5 && shot > 5, "{stopped} と {shot}");
 }
 
-/// 跳んで打つ人は、投げる手と反対の足で踏み切る。その足が間に合うかで、守りが前にいる並びでは、
-/// 打てるときと、つかまれるときの両方が出る。
+/// 跳んで打つ人は、投げる手と反対の足で踏み切る。すぐ後ろに守りがつくマンツーマンでは、その足が間に合わずに、
+/// つかまれることもある。
 #[test]
 fn a_shooter_waits_for_the_take_off_foot() {
     let (.., moves) = read();
     let mut stopped = 0;
-    for name in ["6-0", "5-1", "3-2-1", "3-3"] {
+    for name in ["6-0", "5-1", "3-2-1", "3-3", "マンツーマン"] {
         let mut jumped = 0;
         for m in &moves {
             for paces in 0..=3 {
@@ -1001,6 +1055,48 @@ fn a_move_asked_for_during_another_is_not_lost() {
         let dots = floor.foresee(&move_of("すぐ打つ（右バック）")).unwrap();
         let last = dots.shots.last().map(|s| s.by.id);
         assert_eq!(last, Some(Id::Player(5)), "{ticks} 刻みの後");
+    }
+}
+
+/// 画面の 1 枚目は 0 秒で来る。
+#[test]
+fn a_frame_of_no_time_changes_nothing() {
+    let after = |first: bool| {
+        let mut floor = floor();
+        if first {
+            floor.step(0.0);
+        }
+        floor.order(&move_of("ユーゴ（左バックに預ける）")).unwrap();
+        for _ in 0..300 {
+            floor.step(TICK);
+        }
+        format!("{:?}", floor.view().attack)
+    };
+    assert_eq!(after(true), after(false));
+}
+
+/// 打つ人が持っている間に、並びを直して動きが消えても、ボールは止まらない。
+#[test]
+fn a_shooter_whose_move_is_dropped_still_lets_go() {
+    let drag = json!({"do": "drag", "side": "attack", "who": "PV", "to": [31.0, 8.0]});
+    for ticks in (0..240).step_by(2) {
+        let mut floor = floor();
+        floor.foresee(&Order::Circulate).unwrap();
+        floor.order(&move_of("すぐ打つ（左バック）")).unwrap();
+        for _ in 0..ticks {
+            floor.step(TICK);
+        }
+        floor.order(&order(drag.clone())).unwrap();
+        floor.order(&Order::Drop { side: Side::Attack }).unwrap();
+        let (mut was, mut still) = (floor.view().ball, 0.0);
+        for _ in 0..(8.0 / TICK) as u32 {
+            floor.step(TICK);
+            let ball = floor.view().ball;
+            still = if ball == was { still + TICK } else { 0.0 };
+            was = ball;
+            // つかまれた人は、投げる人が来るまで、持って待つ。
+            assert!(still < 5.0, "{ticks} 刻みの後: {ball:?}");
+        }
     }
 }
 

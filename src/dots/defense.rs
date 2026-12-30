@@ -1,6 +1,7 @@
 //! 守る 6 人: 誰を見るか・どこに立つか・受け渡し。
 
 use std::array::from_fn;
+use std::collections::VecDeque;
 
 use super::attack::{Attack, PASS};
 use super::hold::{GRIP, REACH};
@@ -14,7 +15,7 @@ use crate::court::GOAL_AREA;
 use crate::formation::{Formations, PEOPLE};
 use crate::gait::PASS_OPEN;
 
-/// パスを出す人が腰と胸を開き切ったのを見てから、動き出すまで（秒。仮の値。キーパーの 0.21 秒と跳ぶ守りの 0.23 秒にそろえた）。
+/// 相手の動きか、パスを出す人が腰と胸を開き切ったのを見てから、動き出すまで（秒。仮の値。キーパーの 0.21 秒と跳ぶ守りの 0.23 秒にそろえた）。
 const AFTER: f64 = 0.2;
 /// 行き先まで離れている分と、行き先との速さの違いを、どれだけ早く無くすか（1/秒。実測に合わせた値）。
 const CATCH_UP: f64 = 3.0;
@@ -34,6 +35,8 @@ pub struct Defense {
     pairs: Option<Pairs>,
     /// すれ違ったら受け渡すか。場面によるので、図で選ぶ。
     pub exchange: bool,
+    /// 相手がいた所と、それからの秒数。古い順で、先頭が、今動くために見ていた所。
+    past: VecDeque<(f64, [Point; PEOPLE])>,
 }
 
 /// 守りが今、していること。
@@ -71,12 +74,14 @@ impl Defense {
             squad,
             pairs: None,
             exchange: true,
+            past: VecDeque::new(),
         }
     }
 
     /// 攻守が入れ替わったので、次に見るときに組み直す。
     pub fn forget_pairs(&mut self) {
         self.pairs = None;
+        self.past.clear();
     }
 
     /// 守る人ごとの、見る相手。組と並び順は、攻めが向かう先（`at`）で決める。
@@ -111,6 +116,7 @@ impl Defense {
             self.squad.catch_up(dt);
             return;
         };
+        self.watch(rivals.squad.shown, dt);
         let mut goals = self.places(rivals);
         let foe = rivals.squad.shown[rivals.holder];
         match duty {
@@ -194,6 +200,17 @@ impl Defense {
         }
     }
 
+    /// 相手の今の所を覚え、もう見なくてよい所を忘れる。
+    fn watch(&mut self, rivals: [Point; PEOPLE], dt: f64) {
+        for (ago, _) in &mut self.past {
+            *ago += dt;
+        }
+        self.past.push_back((0.0, rivals));
+        while self.past.get(1).is_some_and(|(ago, _)| *ago >= AFTER) {
+            self.past.pop_front();
+        }
+    }
+
     /// 相手が走れば合わせて走り、離れているほど強く踏み出す。`drift` は、行き先が動く速さ。
     /// 見る相手が替わると `drift` は一瞬だけ跳ね上がるが、踏み出しに上限があるので効かない。
     fn slide(&mut self, goals: [Point; PEOPLE], drift: [Point; PEOPLE], top: f64, dt: f64) {
@@ -230,7 +247,7 @@ impl Defense {
         let seen = if squad.still_crossing() {
             &squad.at
         } else {
-            &squad.shown
+            &self.past[0].1
         };
         if self.squad.formation().marks.is_some() {
             return marks.map(|m| guard_spot(seen[m], f64::INFINITY));

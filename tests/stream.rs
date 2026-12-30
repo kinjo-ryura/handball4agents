@@ -167,8 +167,11 @@ fn a_shot_can_be_aimed_while_the_ball_is_in_hand() {
             frames.truncate(from);
             frames.extend(part.frames);
             let mut ball = part.ball;
-            for _ in 0..15 {
-                let part = stream.more(&[], PART).unwrap();
+            // 打てなければ、味方へ出して攻め直してから打つ。
+            let mut playing = true;
+            while playing {
+                let part = stream.more(&[], 1.0).unwrap();
+                playing = part.shown.last().unwrap().playing;
                 frames.extend(part.frames);
                 ball.extend(part.ball);
             }
@@ -182,25 +185,28 @@ fn a_shot_can_be_aimed_while_the_ball_is_in_hand() {
 /// 打つのを待っている動きは、その前へ戻しても無くならない。
 #[test]
 fn a_waiting_move_outlives_going_back() {
-    let mut stream = stream();
-    let mut shown = stream.more(&[move_of("すぐ打つ")], PART).unwrap().shown;
-    let aimed = |shown: &[Now]| shown.iter().position(|now| now.aiming.is_some());
-    while aimed(&shown).is_none() {
-        shown.extend(stream.more(&[], PART).unwrap().shown);
-    }
-    let start = aimed(&shown).unwrap();
-    stream.back(start as u64 - 3);
-    let part = stream.more(&[move_of(MOVES[0])], PART).unwrap();
-    assert!(part.shown[4].aiming.is_some());
-    stream.back(start as u64 + 2);
-    let aim = json!({"do": "aim", "to": "left_high"});
-    let mut shown = stream.more(&[order(aim)], PART).unwrap().shown;
-    while shown.len() < 1000 {
-        shown.extend(stream.more(&[], PART).unwrap().shown);
-    }
-    let shots = shown.chunk_by(|a, b| a.aiming.is_some() == b.aiming.is_some());
-    let shots = shots.filter(|now| now[0].aiming.is_some()).count();
-    assert_eq!(shots, 2, "待っていた動きが始まらない");
+    let aims = |then: Option<Order>| {
+        let mut stream = stream();
+        let mut shown = stream.more(&[move_of("すぐ打つ")], PART).unwrap().shown;
+        let aimed = |shown: &[Now]| shown.iter().position(|now| now.aiming.is_some());
+        while aimed(&shown).is_none() {
+            shown.extend(stream.more(&[], PART).unwrap().shown);
+        }
+        let start = aimed(&shown).unwrap();
+        stream.back(start as u64 - 3);
+        let part = stream.more(then.as_slice(), PART).unwrap();
+        assert!(part.shown[4].aiming.is_some());
+        stream.back(start as u64 + 2);
+        let aim = json!({"do": "aim", "to": "left_high"});
+        let mut shown = stream.more(&[order(aim)], PART).unwrap().shown;
+        while shown.len() < 1000 && shown.last().unwrap().playing {
+            shown.extend(stream.more(&[], PART).unwrap().shown);
+        }
+        let aims = shown.chunk_by(|a, b| a.aiming.is_some() == b.aiming.is_some());
+        aims.filter(|now| now[0].aiming.is_some()).count()
+    };
+    let waited = aims(Some(move_of(MOVES[0])));
+    assert!(waited > aims(None), "待っていた動きが始まらない");
 }
 
 /// 何も頼まずに戻しただけなら、同じ動きが続く。
@@ -278,7 +284,7 @@ fn every_button_ends_in_a_shot() {
         while part.ahead.playing {
             ball.extend(part.ball);
             shown.extend(part.shown);
-            assert!(ball.len() as f64 / RATE < 40.0, "{name}: 終わらない");
+            assert!(ball.len() as f64 / RATE < 90.0, "{name}: 終わらない");
             part = stream.more(&[], PART).unwrap();
         }
         for _ in 0..20 {

@@ -745,9 +745,12 @@ impl Dots {
                 to[1] + CATCH_AHEAD * ahead[1],
                 CATCH_HEIGHT,
             ];
+            let draw = (release - DRAW).max(since(p.by, p.release) + 0.08);
+            // 走りながら受けてすぐ出すと、構え始めが、開き切るいつもの時刻より遅くなる。
+            let open = (release - PASS_OPEN).max(draw + 0.05);
             actions.push(json!({
                 "id": format!("pass{n}"), "type": "throw", "by": p.by, "to": p.to, "aim": aim,
-                "draw": (release - DRAW).max(since(p.by, p.release) + 0.08), "open": release - PASS_OPEN, "swing": release - SWING, "release": release,
+                "draw": draw, "open": open, "swing": release - SWING, "release": release,
                 "draw_path": "straight",
                 "turn": turn,
                 "release_pose": pose,
