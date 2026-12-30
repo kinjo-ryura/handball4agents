@@ -88,6 +88,8 @@ struct Moment {
     ball: Ball,
     /// 打つ人をつかんでいる守り。
     holds: Option<Person>,
+    /// フリースローを待つ間、その笛を吹いた審判。`referees` の順。
+    called: Option<usize>,
     whistled: bool,
 }
 
@@ -649,7 +651,7 @@ impl Floor {
 
     /// つかんで止めたので、笛が鳴り、フリースローから、同じ動きで攻め直す。`v` は、攻めの 6 人の勢い。
     fn end_hold(&mut self, v: [Point; PEOPLE]) {
-        let Some(attack) = &mut self.attack else {
+        let (Some(attack), Some(referees)) = (&mut self.attack, &self.referees) else {
             return;
         };
         let Some(hold) = attack.hold.take() else {
@@ -657,7 +659,7 @@ impl Floor {
         };
         let on = attack.holder;
         attack.win_back(v.map(|v| Rush { v, wait: 0.0 }), on);
-        self.restart = Some(Restart::free_throw(attack, on));
+        self.restart = Some(Restart::free_throw(attack, on, referees));
         if let Some(cast) = hold.again {
             let started = attack.start(&cast);
             started.expect("今の並びでした動き");
@@ -812,9 +814,12 @@ impl Floor {
             (None, None) if attack.flying.is_some() => Ball::Flying(holder),
             (None, None) => Ball::Held(holder),
         };
+        let awaited = self.restart.as_ref().and_then(Restart::awaited);
+        let mut called = awaited.map(|(_, called)| called);
         let mut referees = referees.at;
         if self.attacker == Team::Black {
             referees.reverse();
+            called = called.map(|n| 1 - n);
         }
         self.seen.push_back(Moment {
             t: self.clock,
@@ -830,6 +835,7 @@ impl Floor {
                 .hold
                 .as_ref()
                 .map(|hold| person(self.attacker.other(), self.number(false, hold.by))),
+            called,
             whistled: self.restart.as_ref().is_some_and(Restart::whistled),
         });
     }
@@ -1134,6 +1140,7 @@ fn fouls(part: &[&Moment]) -> Vec<Foul> {
                 on: *on,
                 grab: grab - start,
                 at: now.t - start,
+                referee: now.called,
             });
         }
     }

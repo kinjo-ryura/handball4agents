@@ -118,6 +118,8 @@ const label = ([name, t]) => {
   return releases.length > 1 && by ? `${called(by, t)} ${what}` : what;
 };
 
+const blowing = (n, t) => data.whistles.some(([by, from, to]) => by === n && from <= t && t < to);
+
 const pause = (t) => { state.playing = false; state.t = Math.min(end, Math.max(0, t)); };
 const clock = choice($('items'), '時刻', true);
 button(clock.panel, '−0.01 秒', () => pause(state.t - 0.01));
@@ -347,7 +349,7 @@ function tick(now) {
     if (q.deep > 0.3) ctx.fillText(text, q.x, q.y);
   };
   for (const who of Object.keys(data.names)) name(f.people[who], called(who, state.t));
-  for (const j of f.referees) name(j, '審判');
+  f.referees.forEach((j, n) => name(j, blowing(n, state.t) ? '審判「ピーッ」' : '審判'));
 
   if (kept) Object.assign(kept, { cam, goal: data.goal, view: state.view, speed: state.speed, follow: state.follow });
 

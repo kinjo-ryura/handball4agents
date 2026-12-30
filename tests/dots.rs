@@ -1354,7 +1354,7 @@ fn referees_keep_their_sides_and_change_roles() {
     assert!((5.0..6.2).contains(&top), "{top:.1} m/秒");
 }
 
-/// つかまれて止まると、攻めの後ろの審判が、投げる所へ寄り、投げる頃には離れ始める。もう 1 人に近い所へは寄らない。
+/// つかまれて止まると、攻めの後ろの審判が笛を吹いて、投げる所へ寄り、投げる頃には離れ始める。もう 1 人に近い所なら、その人が吹き、寄らない。
 #[test]
 fn a_referee_comes_to_the_free_throw() {
     let (defense, _, moves) = read();
@@ -1381,11 +1381,13 @@ fn a_referee_comes_to_the_free_throw() {
             let [called, leaves] = [foul.at, throw.release + 2.0].map(|t| gap(court, t));
             let at = format!("{}: {called:.1} → {waits:.1} → {leaves:.1} m", dots.title);
             if called <= gap(1 - court, foul.at) {
+                assert_eq!(foul.referee, Some(court), "{at}");
                 // 角や、間に選手がいる所へは、寄り切る前に投げられる。
                 assert!((2.2..4.0).contains(&waits), "{at}");
                 assert!(called > waits + 0.3 && leaves > waits + 0.3, "{at}");
                 came += 1;
             } else {
+                assert_eq!(foul.referee, Some(1 - court), "{at}");
                 assert!(waits > 7.0, "{at}");
                 left += 1;
             }

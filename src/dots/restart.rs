@@ -10,6 +10,7 @@ use super::defense::Duty;
 use super::keeper::Keeper;
 use super::loose::{CLEAR, Loose, Then, beside, chase, inside, outside};
 use super::place::{CENTRE, FEET, Point, ahead, between, flip, heading, is_pivot, mix, out};
+use super::referees::Referees;
 use super::squad::{CROSS, Pace, Rush};
 use crate::court::{FREE_THROW, GOAL_AREA, HALF_GOAL, LENGTH, THROW_OFF_AREA, WIDTH};
 use crate::formation::PEOPLE;
@@ -98,6 +99,8 @@ pub struct Restart {
     /// スローインかフリースローなら、投げる所。
     spot: Option<Point>,
     free_throw: bool,
+    /// フリースローの笛を吹いた審判。`Referees` の順。
+    called: usize,
 }
 
 /// 誰も持っていないボールの道。
@@ -293,7 +296,7 @@ impl Restart {
     }
 
     /// 守りが `on` をつかんで止めた。攻めは、もう並びの所へ向かっている。
-    pub fn free_throw(attack: &Attack, on: usize) -> Self {
+    pub fn free_throw(attack: &Attack, on: usize, referees: &Referees) -> Self {
         let (six, at) = (&attack.squad.shown, &attack.squad.at);
         let spot = outside(six[on], FREE_THROW + OUTSIDE);
         let by = nearest_but(spot, six, |w| w == on || is_pivot(at[w]));
@@ -301,6 +304,7 @@ impl Restart {
             stage: Stage::Stopped,
             spot: Some(spot),
             free_throw: true,
+            called: referees.nearer(spot),
             ..Restart::falling(Fall::Roll([six[on]; 2]), six[on], Some(by))
         }
     }
@@ -321,6 +325,7 @@ impl Restart {
             again: false,
             spot: None,
             free_throw: false,
+            called: 0,
         }
     }
 
@@ -335,13 +340,14 @@ impl Restart {
         }
     }
 
-    /// フリースローを投げる人が構えるまでの、投げる所。
-    pub fn awaited(&self) -> Option<Point> {
+    /// フリースローを投げる人が構えるまでの、投げる所と、笛を吹いた審判。
+    pub fn awaited(&self) -> Option<(Point, usize)> {
         let waits = matches!(
             self.stage,
             Stage::Stopped | Stage::ToThrower(_) | Stage::Carried
         );
-        self.spot.filter(|_| self.free_throw && waits)
+        let spot = self.spot.filter(|_| self.free_throw && waits);
+        spot.map(|spot| (spot, self.called))
     }
 
     /// 落ちたボールに、守りがまだ気づいていないか。攻守が入れ替わるときは、入れ替わった後の走り方が待つ。

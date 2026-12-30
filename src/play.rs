@@ -274,6 +274,8 @@ enum RawKind {
         at: Time,
         /// フリースローを投げる人。それまでのパスは、この人へ渡すだけで、スローではない。省けば、次に投げる人。
         thrower: Option<Person>,
+        /// 笛を吹いて合図を出す審判。`referees` の何番目か（0 から）。
+        referee: Option<usize>,
     },
 }
 
@@ -378,6 +380,7 @@ pub enum Kind {
         grab: f64,
         at: f64,
         thrower: Option<Person>,
+        referee: Option<usize>,
     },
 }
 
@@ -830,7 +833,11 @@ impl RawPlay {
                 }
                 RawKind::Whistle { .. } => Kind::Whistle { at: mark("at")? },
                 RawKind::Foul {
-                    by, on, thrower, ..
+                    by,
+                    on,
+                    thrower,
+                    referee,
+                    ..
                 } => {
                     let (grab, at) = (mark("grab")?, mark("at")?);
                     if on.team == by.team || thrower.is_some_and(|t| t.team != on.team) {
@@ -842,12 +849,19 @@ impl RawPlay {
                     for who in [Some(*on), *thrower].into_iter().flatten() {
                         self.body(who)?;
                     }
+                    if referee.is_some_and(|n| n >= self.referees.len()) {
+                        return Err(format!(
+                            "{}: referee は、referees の何番目か（0 から）",
+                            a.id
+                        ));
+                    }
                     Kind::Foul {
                         by: *by,
                         on: *on,
                         grab,
                         at,
                         thrower: *thrower,
+                        referee: *referee,
                     }
                 }
             };

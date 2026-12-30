@@ -6,6 +6,7 @@
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+use crate::court::End;
 use crate::play::{
     BALL_RADIUS, Body, Contact, DrawPath, FOOT_LENGTH, GRAVITY, Kind, Play, Point3, Side, Throw,
 };
@@ -26,6 +27,8 @@ const ARM: f64 = UPPER_ARM + FOREARM;
 
 /// ふだんの肘の側（前、外、上）。
 const ELBOW_SIDE: Point3 = [-0.4, 0.5, -1.0];
+/// 手が、動作の無い間の形から動作へ移る長さと、戻る長さ（秒）。
+const FADE: f64 = 0.3;
 const ANKLE_HEIGHT: f64 = 0.07;
 const TOE_TO_ANKLE: f64 = 0.22;
 
@@ -240,6 +243,24 @@ mod blocking {
     pub const HANDS_AT_TOP: Point3 = [0.42, -0.10, 0.86];
 }
 
+/// 反則の笛と合図。秒は、笛の鳴り始めから。手と肘の側は、肩から見た（前、外、上）。
+pub(crate) mod signalling {
+    use super::Point3;
+
+    /// 笛が鳴る長さ。
+    pub const BLOWN: f64 = 0.7;
+    /// 笛を口に当てている間と、その手。
+    pub const WHISTLE: [f64; 2] = [-0.4, BLOWN];
+    pub const MOUTH: Point3 = [0.18, -0.27, 0.20];
+    /// 投げる方向を指している間と、その腕が水平から上がる角度（度）。
+    pub const WAY: [f64; 2] = [0.3, 2.3];
+    pub const UP: f64 = 15.0;
+    /// つかんだことを、胸の前で両肘を張り、両手の拳を突き合わせて示している間。
+    pub const HELD: [f64; 2] = [2.6, 3.6];
+    pub const FISTS: Point3 = [0.40, -0.21, -0.16];
+    pub const ELBOWS_OUT: Point3 = [0.2, 1.0, 0.0];
+}
+
 /// キーパー。構えの手の高さと、重心の動き始めだけがハンドボールの実測で、ほかは仮の値。
 mod keeping {
     use super::Point3;
@@ -317,12 +338,24 @@ impl<'a> Motion<'a> {
             .map(|(p, b)| (*p, Figure::new(play, Some(*p), b)))
             .collect();
         let referees = play.referees.iter();
-        let referees = referees.map(|b| Figure::new(play, None, b)).collect();
+        let mut referees: Vec<_> = referees.map(|b| Figure::new(play, None, b)).collect();
         for a in &play.actions {
             if let Kind::Foul {
-                by, on, grab, at, ..
+                by,
+                on,
+                grab,
+                at,
+                referee,
+                ..
             } = a.kind
             {
+                if let Some(n) = referee {
+                    let toward = match play.state.positions.end(by.team) {
+                        End::X0 => -1.0,
+                        End::X40 => 1.0,
+                    };
+                    referees[n].signals(at, toward);
+                }
                 let grips = figures[&by].grips(&figures[&on], grab, at);
                 let arms = figures.get_mut(&by).map(|f| &mut f.arms);
                 for (tracks, grip) in arms.into_iter().flatten().zip(grips) {
@@ -673,8 +706,8 @@ struct Figure {
     /// 肩から見た手（前、外、上。腕の長さに対する比）。受けてから投げ終わるまでなど、続く動作ごとに 1 つ。
     /// 無い間は、走るか構える形にする。
     arms: [Vec<Track>; 2],
-    /// 投げる腕の、肩から見た肘の側（前、外、上）。
-    elbow_side: Option<(Side, Track)>,
+    /// 肩から見た肘の側（前、外、上）。`arms` と同じく動作ごとに 1 つで、無い間は `ELBOW_SIDE`。
+    elbows: [Vec<Track>; 2],
     /// 放す順。
     throwing: Vec<Throwing>,
     saving: Vec<Saving>,
@@ -763,7 +796,7 @@ impl Figure {
             tilt: Track::default(),
             swings: Vec::new(),
             arms: [Vec::new(), Vec::new()],
-            elbow_side: None,
+            elbows: Default::default(),
             throwing: throws
                 .iter()
                 .map(|s| {
@@ -1686,7 +1719,7 @@ impl Figure {
             }
         }
         if !elbow.0.is_empty() {
-            self.elbow_side = Some((hand, elbow.sorted()));
+            self.elbows[throwing].push(elbow.sorted());
         }
         for arms in found {
             for (track, keys) in self.arms.iter_mut().zip(arms) {
@@ -1699,6 +1732,30 @@ impl Figure {
                 }
                 track.push(keyed.sorted());
             }
+        }
+    }
+
+    /// 審判が、`at` に笛を吹き、投げる方向（x の `toward` の側）と、つかんだことを順に示す。
+    /// 笛は、指す腕と反対の手で持ち、口に当てたまま指す。
+    fn signals(&mut self, at: f64, toward: f64) {
+        use signalling::{ELBOWS_OUT, FISTS, HELD, MOUTH, UP, WAY, WHISTLE};
+        let still = |[from, to]: [f64; 2], v| Track::from_table(&[(at + from, v), (at + to, v)]);
+        // 笛が鳴ってから指すまでに、体が回る。
+        let turned = at + WAY[0];
+        let points = self.near_hand(turned, add(self.hips(turned), [toward, 0.0, 0.0]));
+        let (up, flat) = UP.to_radians().sin_cos();
+        // 指している間に体が回っても、腕は同じ方向を指す。
+        let mut way = Track::default();
+        for n in 0..=20 {
+            let t = at + WAY[0] + (WAY[1] - WAY[0]) * f64::from(n) / 20.0;
+            let [ahead, right, up] = turn_back(self.chest(t), [toward * flat, 0.0, up]);
+            way.push(t, [ahead, right * points.sign(), up]);
+        }
+        self.arms[index(points)].push(way);
+        self.arms[index(points.other())].push(still(WHISTLE, MOUTH));
+        for side in SIDES {
+            self.arms[index(side)].push(still(HELD, FISTS));
+            self.elbows[index(side)].push(still(HELD, ELBOWS_OUT));
         }
     }
 
@@ -1735,12 +1792,7 @@ impl Figure {
     }
 
     fn hand(&self, side: Side, t: f64) -> Point3 {
-        let rest = self.rest(side, t);
-        self.arms[index(side)].iter().fold(rest, |rest, track| {
-            let (first, last) = (track.0[0].at, track.0[track.0.len() - 1].at);
-            let on = smooth((t - first + 0.3) / 0.3) * smooth((last + 0.3 - t) / 0.3);
-            lerp(rest, track.at(t), on)
-        })
+        blend(self.rest(side, t), &self.arms[index(side)], t)
     }
 
     fn joints(&self, t: f64) -> Joints {
@@ -1760,10 +1812,7 @@ impl Figure {
             )
         });
         let elbow = SIDES.map(|s| {
-            let bend = match &self.elbow_side {
-                Some((side, track)) if *side == s => track.at(t),
-                _ => ELBOW_SIDE,
-            };
+            let bend = blend(ELBOW_SIDE, &self.elbows[index(s)], t);
             let bend = turn(chest, [bend[0], bend[1] * s.sign(), bend[2]]);
             bent(
                 shoulder[index(s)],
@@ -1867,6 +1916,15 @@ fn with_steps_before(feet: &[Contact]) -> Vec<Contact> {
         );
     }
     feet
+}
+
+/// 動作の無い間の `rest` から、動作の間だけ、その動作の形へ移る。
+fn blend(rest: Point3, tracks: &[Track], t: f64) -> Point3 {
+    tracks.iter().fold(rest, |rest, track| {
+        let (first, last) = (track.0[0].at, track.0[track.0.len() - 1].at);
+        let on = smooth((t - first + FADE) / FADE) * smooth((last + FADE - t) / FADE);
+        lerp(rest, track.at(t), on)
+    })
 }
 
 /// 骨 2 本の間の関節（膝・肘）。bend の側へ曲げる。

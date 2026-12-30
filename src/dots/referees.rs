@@ -50,17 +50,21 @@ impl Referees {
         }
     }
 
+    /// `spot` に近い方の人。
+    pub fn nearer(&self, spot: Point) -> usize {
+        let [line, follows] = self.at;
+        usize::from(between(spot, follows) < between(spot, line))
+    }
+
     /// `squad` は攻める人、`players` は、キーパーも入れた全員が今いる所。
     pub fn step(&mut self, dt: f64, squad: &Squad, restart: Option<&Restart>, players: &[Point]) {
-        let [line, follows] = self.at;
+        let follows = self.at[1];
         // 反対のゴールへは、上がる選手を待たずに走る。スローオフは、投げる人たちの後ろで待つ。
         let runs = squad.still_crossing() && !restart.is_some_and(Restart::dead);
         let six = if runs { squad.goals() } else { squad.shown };
-        let spot = restart.and_then(Restart::awaited);
-        // ゴールラインの後ろの人に近い所は、その人に任せる。
-        let second = match spot.filter(|s| between(*s, follows) < between(*s, line)) {
-            Some(spot) => (ahead(spot, heading(spot, follows), NEAR), COME),
-            None => (behind(&six), RUN),
+        let second = match restart.and_then(Restart::awaited) {
+            Some((spot, 1)) => (ahead(spot, heading(spot, follows), NEAR), COME),
+            _ => (behind(&six), RUN),
         };
         let speed = |(n, p): (usize, &Point)| {
             let was = self.was.get(n).unwrap_or(p);
