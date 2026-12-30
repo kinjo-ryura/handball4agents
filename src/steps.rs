@@ -681,7 +681,8 @@ impl Dots {
             if let (Start::ThrowIn, Some(throw)) = (a.start, a.passes.first())
                 && let Some(feet) = walks.get_mut(&throw.by)
             {
-                step_on_line(feet, throw.release);
+                let release = on_floor(throw.release, feet);
+                step_on_line(feet, release);
             }
         }
         let passed: Vec<f64> = self

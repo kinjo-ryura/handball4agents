@@ -1,6 +1,7 @@
 //! 並びと決まった動きから計算した点の動きが、守りの並び・動き・歩数のどの組み合わせでも、棒人形になって裁けることと、
 //! 図の操作が書き方どおりに効くことを確かめる。
 
+use handball4agents::court::Point;
 use handball4agents::dots::{Floor, Order, Side, Watching};
 use handball4agents::formation::Formations;
 use handball4agents::gait::jump;
@@ -668,6 +669,45 @@ fn a_throw_in_is_taken_from_the_line() {
         taken[usize::from(side)] += 1;
     }
     assert!(taken.iter().all(|n| *n > 0), "{taken:?}");
+}
+
+/// スローインを放すのが、両足が宙にある瞬間に当たっても、放すのを早めた先で、足が線の上にある。
+#[test]
+fn a_throw_in_from_a_step_still_has_a_foot_on_the_line() {
+    let (.., moves) = read();
+    let mut early = 0;
+    for (mut floor, m, how) in blockable(&moves) {
+        let dots = floor.foresee(&move_of(&m.name)).unwrap();
+        let Some(shot) = dots.shots.first() else {
+            continue;
+        };
+        if After::of(shot) != After::ThrowIn {
+            continue;
+        }
+        let n = dots.passes.iter().position(|p| p.release > shot.release);
+        let n = n.unwrap();
+        for late in (0..8).map(|k| f64::from(k) * 0.02) {
+            let mut dots = dots.clone();
+            let throw = &mut dots.passes[n];
+            throw.release += late;
+            let (by, asked) = (throw.by, throw.release);
+            if asked + 0.1 > throw.catch {
+                break;
+            }
+            let play = play::parse(&dots.play().to_string()).unwrap();
+            let throws = play.actions.iter().filter_map(|a| match &a.kind {
+                Kind::Throw(t) if t.by == by && t.release > shot.release => Some(t.release),
+                _ => None,
+            });
+            let at = throws.min_by(f64::total_cmp).unwrap();
+            early += usize::from(at < asked - 0.005);
+            let feet = play.people[&by].feet.iter();
+            let mut down = feet.filter(|c| c.down <= at && at < c.up);
+            let on_line = down.any(|c| Point(c.toe[0], c.toe[1]).on_side_line());
+            assert!(on_line, "{}・{how}・{late:.2} 秒遅らせる", dots.title);
+        }
+    }
+    assert!(early > 0, "宙にある瞬間に当たらない");
 }
 
 /// 拾う・受ける手がボールに届き、走り出しや拾う間にも、体がちぎれない。
