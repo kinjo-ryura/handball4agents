@@ -39,6 +39,10 @@ fn move_by(name: &str, by: Team) -> Order {
     order(json!({"do": "move", "name": name, "by": by}))
 }
 
+fn must_shoot() -> Order {
+    order(json!({"do": "move", "name": "すぐ打つ", "by": "white", "must_shoot": true}))
+}
+
 /// 体の部分と、1 秒で動ける長さ（m）。
 fn parts(j: &Joints) -> [(&'static str, [f64; 3], f64); 7] {
     [
@@ -139,12 +143,13 @@ fn a_button_works_from_the_frame_on_screen() {
 /// 打つ人がボールを持ってから踏み切るまでなら、どのコマからでも、狙う所とキーパーの手を選び直せる。
 #[test]
 fn a_shot_can_be_aimed_while_the_ball_is_in_hand() {
-    for name in MOVES {
+    let asks = MOVES.map(|name| (name, move_by(name, Team::White)));
+    for (name, ask) in asks.into_iter().chain([("必ず打つ", must_shoot())]) {
         for n in 0.. {
             let mut stream = stream();
             let before = stream.more(&[], 3.0).unwrap();
             stream.back(60);
-            let first = stream.more(&[move_by(name, Team::White)], PART).unwrap();
+            let first = stream.more(std::slice::from_ref(&ask), PART).unwrap();
             let mut frames = before.frames[..60].to_vec();
             let mut shown = before.shown[..60].to_vec();
             frames.extend(first.frames);
@@ -234,6 +239,39 @@ fn a_waiting_move_outlives_going_back() {
     };
     let waited = aims(Some(move_of(MOVES[0])));
     assert!(waited > aims(None), "待っていた動きが始まらない");
+}
+
+/// 必ず打つように頼めば、ほかの動きのどこで押しても、並び直さずに打つ。
+#[test]
+fn a_must_shoot_move_is_quick_from_anywhere() {
+    let mut stream = stream();
+    let first = move_by(MOVES[0], Team::White);
+    let mut before = stream.more(&[first], PART).unwrap().frames;
+    while before.len() < 270 {
+        before.extend(stream.more(&[], PART).unwrap().frames);
+        let pressed = before.len() - 10;
+        // これより前へ戻すと、始めに頼んだ動きも無くなる。
+        if pressed <= 40 {
+            continue;
+        }
+        let mut stream = stream.clone();
+        stream.back(pressed as u64);
+        let (mut frames, mut shown) = (before[..pressed].to_vec(), vec![]);
+        let mut orders = vec![must_shoot()];
+        let shot = |shown: &[Now]| {
+            shown.iter().any(|now| now.aiming.is_some()) && !shown.last().unwrap().playing
+        };
+        while !shot(&shown) {
+            let long = shown.len() as f64 / RATE;
+            assert!(long < 6.0, "{pressed}: まだ打たない");
+            let part = stream.more(&orders, PART);
+            let part = part.unwrap_or_else(|e| panic!("{pressed}: {e}"));
+            frames.extend(part.frames);
+            shown.extend(part.shown);
+            orders.clear();
+        }
+        unbroken(&frames);
+    }
 }
 
 /// 何も頼まずに戻しただけなら、同じ動きが続く。

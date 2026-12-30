@@ -115,6 +115,7 @@ fn pressed(button: &str) -> Result<Order, String> {
             name,
             back: what == "round",
             by: None,
+            must_shoot: false,
         },
         _ => return Err(unknown()),
     })

@@ -26,6 +26,7 @@ const BALL: u64 = 2;
 /// 始めに出すコマ。
 const FIRST: u64 = (BACK * RATE) as u64;
 
+#[derive(Clone)]
 pub struct Stream {
     floor: Floor,
     /// 次に出すコマ。
@@ -40,6 +41,7 @@ pub struct Stream {
 }
 
 /// 前の動きが済むのを待ってから始まる動き。待つ間に戻ったら、頼み直す。
+#[derive(Clone)]
 struct Late {
     order: Order,
     asked: f64,
