@@ -656,6 +656,28 @@ fn a_deflection_is_written_in_order() {
     }
 }
 
+/// 走りながら受けて、いちばん早く次へ出す。放す時刻が、1 歩のどこに当たっても読める。
+#[test]
+fn a_runner_passes_on_as_soon_as_caught() {
+    for n in 0..70 {
+        let caught = 0.8 + 0.01 * f64::from(n);
+        let release = caught + 0.451;
+        let path = |from: f64, speed: f64| -> Vec<[f64; 2]> {
+            let at = |i: i32| [5.0 + speed * f64::from(i) * EVERY, from];
+            (0..90).map(at).collect()
+        };
+        let dots = json!({
+            "title": "すぐ次へ", "every": EVERY, "attack": "white", "goal": [40.0, 10.0], "holder": "white:3",
+            "people": {"white:3": path(15.0, 0.0), "white:4": path(10.0, 8.0), "white:5": path(5.0, 8.0)},
+            "passes": [
+                {"by": "white:3", "to": "white:4", "release": caught - 0.4, "catch": caught},
+                {"by": "white:4", "to": "white:5", "release": release, "catch": release + 0.4},
+            ],
+        });
+        made(&dots);
+    }
+}
+
 #[test]
 fn mistakes_are_refused() {
     let good = dots(0.65);
@@ -692,6 +714,15 @@ fn mistakes_are_refused() {
         *dots.pointer_mut(at).unwrap() = to;
         let e = steps::parse(&dots.to_string()).unwrap_err();
         assert!(e.contains(why), "{at}: {e}");
+    }
+    for (jump, at) in [(true, "/shots/0/leap/takeoff"), (false, "/shots/0/release")] {
+        let mut dots = shot(0.65, jump);
+        dots["holder"] = dots["shots"][0]["by"].clone();
+        dots["passes"] = json!([]);
+        steps::parse(&dots.to_string()).unwrap();
+        *dots.pointer_mut(at).unwrap() = json!(0.0);
+        let e = steps::parse(&dots.to_string()).unwrap_err();
+        assert!(e.contains("始まりより後"), "{at}: {e}");
     }
     let goal = good["shots"][0]["ends"].as_f64().unwrap();
     for path in good["people"].as_object_mut().unwrap().values_mut() {
