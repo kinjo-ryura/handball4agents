@@ -4,7 +4,7 @@ use std::array::from_fn;
 
 use super::attack::Shot;
 use super::loose::Met;
-use super::place::{Point, between, dot, facing, heading, on_court, on_goal};
+use super::place::{Point, between, facing, from_line, on_court, on_goal};
 use crate::blocking::{self, Jump};
 use crate::court::End;
 use crate::formation::PEOPLE;
@@ -30,9 +30,8 @@ pub struct Block {
 pub fn jumper(shooter: Point, foes: &[Point; PEOPLE]) -> Option<usize> {
     let mut near: [usize; PEOPLE] = from_fn(|w| w);
     near.sort_by(|a, b| between(shooter, foes[*a]).total_cmp(&between(shooter, foes[*b])));
-    let (by, line) = (near[1], heading(shooter, [0.0; 2]));
-    let to: Point = from_fn(|i| foes[by][i] - shooter[i]);
-    let (front, aside) = (dot(to, line), line[0] * to[1] - line[1] * to[0]);
+    let by = near[1];
+    let [front, aside] = from_line(shooter, foes[by]);
     (front > 0.0 && aside.abs() <= ASIDE).then_some(by)
 }
 

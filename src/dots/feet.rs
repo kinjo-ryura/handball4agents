@@ -72,12 +72,7 @@ impl Feet {
     /// これから `leg` を走って受ける人が、踏み切る足の逆の足が着くのと同時に受け、次の 1 歩で踏み切れるように、
     /// 先に出す足と、着くまでの 1 歩の時間を合わせる。
     pub fn time_to(&mut self, leg: &Leg) {
-        let (mut leg, mut at, mut steps) = (leg.clone(), leg.from, 0.0);
-        while leg.left() > 0.0 {
-            let next = leg.step(TICK);
-            steps += progress(between(at, next) / TICK, TICK);
-            at = next;
-        }
+        let steps = steps(leg);
         // 半歩も無ければ 0 歩で、合わせない。
         let whole = steps.round();
         if whole > 0.0 {
@@ -88,10 +83,38 @@ impl Feet {
         self.lead = Some(if odd { TAKE_OFF.other() } else { TAKE_OFF });
     }
 
+    /// 走る途中で `leg` が変わったら、もう出ている足のまま、残りの 1 歩の時間だけを合わせ直す。
+    pub fn time_again(&mut self, leg: &Leg) {
+        if self.lead.is_some() {
+            return self.time_to(leg);
+        }
+        let steps = steps(leg);
+        // 着く間際では、もう変えられない。
+        if steps < 0.5 {
+            return;
+        }
+        let odd = f64::from(u8::from(self.next != TAKE_OFF));
+        let whole = 2.0 * ((self.part + steps - odd) / 2.0).round() + odd;
+        self.fit = (whole - self.part).max(0.0) / steps;
+        self.to_fit = whole as u32;
+    }
+
     /// 踏み切る足が、今着いたか。立ち止まっていれば、いつでも出せる。`floor` なら、床から打てるので、立ち止まった所からは跳ばない。
     pub fn can_take_off(&self, floor: bool) -> bool {
         self.landed == Some(TAKE_OFF) || self.still && !floor
     }
+}
+
+/// `leg` の残りを走るのに要る歩数。
+fn steps(leg: &Leg) -> f64 {
+    let (mut leg, mut steps) = (leg.clone(), 0.0);
+    let mut at = leg.at();
+    while leg.left() > 0.0 {
+        let next = leg.step(TICK);
+        steps += progress(between(at, next) / TICK, TICK);
+        at = next;
+    }
+    steps
 }
 
 /// `dt` 秒で済む、1 歩のうちの割合。

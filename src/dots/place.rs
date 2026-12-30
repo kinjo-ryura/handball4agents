@@ -78,8 +78,19 @@ pub const CENTRE: Point = [0.0, LENGTH / 2.0];
 pub const FEET: f64 = 0.7;
 
 /// 正なら、`b` は `a` の左。
-fn turn(a: Point, b: Point) -> f64 {
+pub fn turn(a: Point, b: Point) -> f64 {
     a[0] * b[1] - a[1] * b[0]
+}
+
+/// `p` からゴールの中央への線で見た、`foe` までの前（ゴールの側が正）と横（線の左が正）。
+pub fn from_line(p: Point, foe: Point) -> Point {
+    let (line, to) = (heading(p, [0.0; 2]), [foe[0] - p[0], foe[1] - p[1]]);
+    [dot(to, line), turn(line, to)]
+}
+
+/// 速さ `v` を、`most` までの変化で `to` へ近づける。
+pub fn toward(v: Point, to: Point, most: f64) -> Point {
+    mix(v, to, (most / between(v, to).max(1e-9)).min(1.0))
 }
 
 /// `to` へ向かう向き。スローオフの円が間にあれば、足が入らないように脇を回る。
