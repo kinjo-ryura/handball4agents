@@ -52,6 +52,11 @@ const EVEN: f64 = 0.3;
 /// 腕を引き始める・振り出す時刻（放す何秒前か）。
 const DRAW: f64 = 0.45;
 const SWING: f64 = 0.16;
+/// 受けてから腕を引き始めるまでと、そこから胸を開き切るまでに、短くてもかかる時間（秒。仮の値）。
+const READY: f64 = 0.08;
+const OPENING: f64 = 0.05;
+/// 受けてからパスを放すまでがこれより短いと、いつもの速さの腕では間に合わない（秒）。開き切ってから振り出すまでに 0.01 秒残す。
+const QUICKEST: f64 = READY + OPENING + SWING + 0.01;
 /// 計算で出す、投げる間の胸の向きに場所を空ける範囲（放すときが 0）。
 const THROWING: (f64, f64) = (-0.65, 0.15);
 /// 床からのシュート: 投げる手と反対の足を踏み込む時刻（放す何秒前か）と、体がその足の上を通る時刻（放して何秒後か）。
@@ -445,7 +450,7 @@ impl Dots {
                 ));
             }
             if let Some(s) = a.shot {
-                self.check_shot(s, holder, since.unwrap_or(0.0))?;
+                self.check_shot(s, holder, since)?;
                 ended = s.over();
             }
         }
@@ -462,29 +467,30 @@ impl Dots {
         Ok(())
     }
 
-    /// `holder` が `since` に受けて打つ。
-    fn check_shot(&self, s: &Shot, holder: Person, since: f64) -> Result<(), String> {
+    /// `holder` が `since` に受けて打つ。始めから持っていれば無く、もう腕を引いていてもよい。
+    fn check_shot(&self, s: &Shot, holder: Person, since: Option<f64>) -> Result<(), String> {
         if s.by != holder {
             return Err(format!(
                 "{} はボールを持っていません（持つのは {holder}）",
                 s.by
             ));
         }
+        let ready = |long: f64| since.map_or(0.0, |since| since + long);
         let times = match s.leap {
             Some(l) => vec![
-                since + jump::PLANT_TO_TAKEOFF + jump::DRAW_TO_PLANT,
+                ready(jump::PLANT_TO_TAKEOFF + jump::DRAW_TO_PLANT),
                 l.takeoff,
                 s.release,
                 l.landing,
             ],
-            None => vec![since + DRAW - EVEN / 10.0, s.release],
+            None => vec![ready(DRAW - EVEN / 10.0), s.release],
         };
         if !times.is_sorted_by(|a, b| a < b)
             || times[times.len() - 1] > self.end()
             || s.ends <= s.release
         {
             return Err(format!(
-                "シュートを放すのは、受けて {DRAW} 秒より後。跳ぶなら、受けて {:.2} 秒より後に踏み切り、放して、着地する（{:.2} 秒）",
+                "シュートを放すのは、受けて {DRAW} 秒より後。跳ぶなら、受けて {:.2} 秒より後に踏み切り、放して、着地する。始めから持っていれば、始まりより後ならよい（{:.2} 秒）",
                 jump::PLANT_TO_TAKEOFF + jump::DRAW_TO_PLANT,
                 s.release
             ));
@@ -770,12 +776,15 @@ impl Dots {
                 to[1] + CATCH_AHEAD * ahead[1],
                 CATCH_HEIGHT,
             ];
-            let draw = (release - DRAW).max(since(p.by, p.release) + 0.08);
+            let caught = since(p.by, p.release);
+            // 足に合わせて放すのを早めると、間に合わないことがある。その分だけ、腕を速く動かす。
+            let hurry = ((release - caught) / QUICKEST).min(1.0);
+            let draw = (release - DRAW).max(caught + READY * hurry);
             // 走りながら受けてすぐ出すと、構え始めが、開き切るいつもの時刻より遅くなる。
-            let open = (release - PASS_OPEN).max(draw + 0.05);
+            let open = (release - PASS_OPEN).max(draw + OPENING * hurry);
             actions.push(json!({
                 "id": format!("pass{n}"), "type": "throw", "by": p.by, "to": p.to, "aim": aim,
-                "draw": draw, "open": open, "swing": release - SWING, "release": release,
+                "draw": draw, "open": open, "swing": release - SWING * hurry, "release": release,
                 "draw_path": "straight",
                 "turn": turn,
                 "release_pose": pose,
@@ -839,7 +848,7 @@ impl Dots {
                     "id": id, "type": "block", "by": by, "raise": raise, "lower": lower, "jump_height": blocking::HEIGHT,
                 }));
             }
-            shot["draw"] = json!(draw.max(since(s.by, s.release) + 0.08));
+            shot["draw"] = json!(draw.max(since(s.by, s.release) + READY));
             shot.as_object_mut()
                 .expect("上で作った")
                 .extend(how.as_object().cloned().expect("上で作った"));
@@ -1236,7 +1245,8 @@ impl Dots {
         for c in &mut done {
             c.up = c.up.min(end);
         }
-        done.retain(|c| c.down < c.up);
+        // 終わりと同じ時刻に着く足は、丸めで先に着いたことになっていても落とす。
+        done.retain(|c| c.up - c.down > 1e-6);
         done
     }
 }

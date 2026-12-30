@@ -904,15 +904,16 @@ impl Floor {
             t += EVERY;
         }
         let count = people[&holder].len();
-        // 終わりの 1 コマに満たない分に、受けた所や拾った所が入らないように。
+        // 終わりの 1 コマに満たない分に、受けた所や拾った所や笛が入らないように。
         let end = (count - 1) as f64 * EVERY;
-        let (mut passes, mut shots) = (passes(&part), shots(&part));
+        let (mut passes, mut shots, mut fouls) = (passes(&part), shots(&part), fouls(&part));
         while passes.last().is_some_and(|p| p.catch > end) {
             passes.pop();
         }
         if let Some(shot) = shots.last_mut() {
             shot.restart.take_if(|r| r.at > end);
         }
+        fouls.retain(|f| f.at <= end);
         let attacks_as = |who: &Person| match who.id {
             Id::Player(n) if n > 1 => Some(NAMES[usize::from(n) - 2]),
             _ => None,
@@ -947,7 +948,7 @@ impl Floor {
             left_handed: left_handed.copied().collect(),
             passes,
             shots,
-            fouls: fouls(&part),
+            fouls,
             before: None,
         })
     }

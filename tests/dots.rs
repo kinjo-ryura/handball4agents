@@ -153,14 +153,18 @@ fn names(all: &Formations) -> Vec<&str> {
     all.formations.iter().map(|f| f.name.as_str()).collect()
 }
 
+/// 棒人形にする。
+fn shown(dots: &Dots, at: &str) -> Play {
+    let text = serde_json::to_string(dots).unwrap();
+    let dots = steps::parse(&text).unwrap_or_else(|e| panic!("{at}: {e}"));
+    play::parse(&dots.play().to_string()).unwrap_or_else(|e| panic!("{at}: {e}"))
+}
+
 /// 棒人形にして裁き、裁いた出来事と、出た判定も返す。
 /// 走り抜ける人がゴールエリアを踏むと、得をしたかを問われる。ボールに関わっていないので、いいえと答える。
 /// つかんで止めたのは、罰則の要らない反則とする。フリースローで近い人は、自分のゴールエリアラインのすぐ外にいる（13:8）。
 fn sticks(dots: &Dots) -> (Play, Vec<TimedEvent>, Vec<Value>) {
-    let text = serde_json::to_string(dots).unwrap();
-    let dots = steps::parse(&text).unwrap_or_else(|e| panic!("{}: {e}", dots.title));
-    let play = play::parse(&dots.play().to_string());
-    let mut play = play.unwrap_or_else(|e| panic!("{}: {e}", dots.title));
+    let mut play = shown(dots, &dots.title);
     loop {
         let judged = play_scene::judge(&play).unwrap();
         let outcome = serde_json::to_value(&judged.outcome).unwrap();
@@ -975,27 +979,80 @@ fn a_marked_wing_stays_on_the_court() {
     }
 }
 
-/// 直前の動きは、跳んで打った人がまだ着地していないうちや、誰かがボールを拾った直後に見ても、棒人形にできる。
+/// 直前の動きは、跳んで打った人がまだ着地していないうちや、誰かがボールを拾った直後や、つかまれて笛が鳴った時に見ても、棒人形にできる。
 #[test]
 fn the_latest_can_be_shown_at_any_moment() {
-    let mut shown = 0;
-    // 放してすぐに守りの手に当たるシュートと、キーパーが拾うシュート。
-    for (name, steps) in [
-        ("ユーゴ（右バックに預ける）", 1),
-        ("すぐ打つ（右バック）", 2),
+    let (mut shots, mut fouls) = (0, 0);
+    // 放してすぐに守りの手に当たるシュート・キーパーが拾うシュート・つかまれる攻め。
+    for (mut floor, guards, name, steps) in [
+        (floor(), "6-0", "ユーゴ（右バックに預ける）", 1),
+        (floor(), "6-0", "すぐ打つ（右バック）", 2),
+        (close(), "3-2-1", "すぐ打つ（センター）", 1),
     ] {
-        let mut floor = floor();
-        floor.foresee(&formation_of("defense", "6-0")).unwrap();
+        floor.foresee(&formation_of("defense", guards)).unwrap();
         floor.order(&Order::Paces { steps }).unwrap();
         floor.order(&move_of(name)).unwrap();
         for _ in 0..(18.0 / TICK) as u32 {
             floor.step(TICK);
-            let Ok(dots) = floor.recent() else { continue };
+            let dots = floor.recent().unwrap();
             steps::parse(&serde_json::to_string(&dots).unwrap()).unwrap();
-            shown += dots.shots.len();
+            shots += dots.shots.len();
+            fouls += dots.fouls.len();
         }
     }
-    assert!(shown > 0);
+    assert!(shots > 0 && fouls > 0, "シュート {shots}・反則 {fouls}");
+}
+
+/// 動きを始めて、シュートを放す 1 秒前から `later` 秒経った図。
+fn near_shot(floor: &Floor, name: &str, later: f64) -> Floor {
+    let mut floor = floor.clone();
+    let dots = floor.clone().foresee_all(&[move_of(name)]).unwrap();
+    floor.order(&move_of(name)).unwrap();
+    let long = dots.shots[0].release - 1.0 + later;
+    for _ in 0..(long / TICK) as u32 {
+        floor.step(TICK);
+    }
+    floor
+}
+
+/// 直前の 12 秒の始まりが、打つ前後のどこに当たっても、棒人形にできる。
+#[test]
+fn the_latest_can_start_right_before_a_shot() {
+    let (defense, _, moves) = read();
+    let mut warm = floor();
+    warm.foresee(&Order::Circulate).unwrap();
+    for name in names(&defense) {
+        let mut warm = warm.clone();
+        warm.foresee(&formation_of("defense", name)).unwrap();
+        for m in &moves {
+            let at = format!("{name}・{}", m.name);
+            let mut floor = near_shot(&warm, &m.name, 12.0);
+            let mut soonest = f64::MAX;
+            for _ in 0..(1.1 / TICK) as u32 {
+                floor.step(TICK);
+                let dots = floor.recent().unwrap();
+                shown(&dots, &at);
+                let first = dots.shots.first().map_or(f64::MAX, |s| s.release);
+                soonest = soonest.min(first);
+            }
+            // 腕を引き始めた後から始まるところを、確かに通った。
+            assert!(soonest < 0.45, "{at}: {soonest:.2} 秒");
+        }
+    }
+}
+
+/// 打つ直前に別の動きを選んでも、棒人形にできる。
+#[test]
+fn another_move_can_be_chosen_right_before_a_shot() {
+    let mut warm = floor();
+    warm.foresee(&Order::Circulate).unwrap();
+    for name in ["すぐ打つ（センター）", "ユーゴ（右サイドに預ける）"] {
+        let mut floor = near_shot(&warm, name, 0.0);
+        for _ in 0..(1.1 / TICK) as u32 {
+            floor.step(TICK);
+            shown(&floor.clone().foresee(&Order::Circulate).unwrap(), name);
+        }
+    }
 }
 
 /// 守りを離し始めたら、次の動きを選んでも、打ってから始まる。
