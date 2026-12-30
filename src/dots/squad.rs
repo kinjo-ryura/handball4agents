@@ -321,6 +321,14 @@ pub struct Rush {
 }
 
 impl Rush {
+    /// 反対のゴールから見た勢い。
+    pub fn flipped(self) -> Self {
+        Rush {
+            v: self.v.map(|v| -v),
+            ..self
+        }
+    }
+
     /// `dir` へ向かって、残り `long` を走る。逆へ動いていたか、着いていたら、まず止まる。
     pub fn on(&mut self, at: &mut Point, dir: Point, long: f64, pace: Pace, dt: f64) {
         if self.wait > 0.0 {

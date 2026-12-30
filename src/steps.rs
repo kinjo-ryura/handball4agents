@@ -36,6 +36,8 @@ const SCOOPING: f64 = 1.0;
 const BEHIND: f64 = 150.0;
 /// 走っている人の胸が、正面から回れる限り（度。仮の値）。それより後ろは、首だけで見る。
 const RUNNING_LOOK: f64 = 90.0;
+/// 審判が正面に見る所の、攻めているゴールからの長さ（m。仮の値）。
+const WATCHED: f64 = 8.0;
 /// つま先は、胸の向く方からゴールの方へ、この割合だけ残る。
 const TOES_TO_GOAL: f64 = 0.3;
 /// 床に着いた足から、体が離れられる長さ（m）。脚の長さで決まる。
@@ -85,6 +87,9 @@ pub struct Dots {
     /// 始めにボールを持っている人。
     pub holder: Person,
     pub people: BTreeMap<Person, Vec<Point>>,
+    /// 審判の所。数は `people` と同じ。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub referees: Vec<Vec<Point>>,
     /// 人が読む名前。
     #[serde(default)]
     pub names: BTreeMap<Person, String>,
@@ -357,8 +362,9 @@ impl Dots {
             return Err(format!("every は 0.005〜0.2 秒: {}", self.every));
         }
         let long = self.people.values().map(Vec::len).max().unwrap_or(0);
-        if long < 2 || self.people.values().any(|p| p.len() != long) {
-            return Err("people の所は、全員が同じ数で、2 つ以上".to_string());
+        let mut all = self.people.values().chain(&self.referees);
+        if long < 2 || all.any(|p| p.len() != long) {
+            return Err("people と referees の所は、全員が同じ数で、2 つ以上".to_string());
         }
         if !self.people.contains_key(&self.holder) {
             return Err(format!("{} が people にありません", self.holder));
@@ -655,11 +661,11 @@ impl Dots {
             .collect();
         let bodies: BTreeMap<Person, Turning> = paths
             .keys()
-            .map(|p| (*p, Turning::new(self, *p, &paths)))
+            .map(|p| (*p, Turning::new(self, Some(*p), &paths[p], &paths)))
             .collect();
         let mut walks: BTreeMap<Person, Vec<Step>> = paths
             .iter()
-            .map(|(p, path)| (*p, self.walk(*p, path, &bodies[p])))
+            .map(|(p, path)| (*p, self.walk(Some(*p), path, &bodies[p])))
             .collect();
         for a in self.phases() {
             if let (Start::ThrowIn, Some(throw)) = (a.start, a.passes.first())
@@ -682,32 +688,21 @@ impl Dots {
                     .zip(&passed)
                     .filter(|(s, _)| s.by == *p)
                     .map(|(_, release)| *release)
-                    .chain(self.shots_by(*p).map(|s| s.release))
+                    .chain(self.shots_by(Some(*p)).map(|s| s.release))
                     .collect();
-                let feet: Vec<Value> = feet
-                    .iter()
-                    .map(|c| {
-                        let foot = match c.foot {
-                            Side::Left => "left",
-                            Side::Right => "right",
-                        };
-                        json!({"foot": foot, "toe": c.toe, "deg": c.deg, "down": c.down, "up": c.up})
-                    })
-                    .collect();
-                let mut facing = Vec::new();
-                for n in 0..=(self.end() / 0.1).ceil() as u32 {
-                    let at = f64::from(n) * 0.1;
-                    let throwing = releases
-                        .iter()
-                        .any(|r| r + THROWING.0 < at && at < r + THROWING.1);
-                    if !throwing {
-                        facing.push(json!({"at": at, "deg": bodies[p].chest(at)}));
-                    }
-                }
-                let body = json!({
-                    "name": self.names.get(p), "turned_name": self.turned_names.get(p), "height": HEIGHT, "feet": feet, "facing": facing
-                });
+                let mut body = self.body(&bodies[p], feet, &releases);
+                body["name"] = json!(self.names.get(p));
+                body["turned_name"] = json!(self.turned_names.get(p));
                 (p.to_string(), body)
+            })
+            .collect();
+        let referees: Vec<Value> = self
+            .referees
+            .iter()
+            .map(|points| {
+                let path = Path::new(points, self.every);
+                let body = Turning::new(self, None, &path, &paths);
+                self.body(&body, &self.walk(None, &path, &body), &[])
             })
             .collect();
         let (mut actions, mut saves) = (Vec::new(), Vec::new());
@@ -868,9 +863,35 @@ impl Dots {
                 "handling": {"by": self.holder, "phase": "held"},
             }},
             "people": people,
+            "referees": referees,
             "actions": actions,
         });
         (play, Feet(walks))
+    }
+
+    /// 足と、投げる間（`releases` の前後）のほかの、胸の向き。
+    fn body(&self, body: &Turning, feet: &[Step], releases: &[f64]) -> Value {
+        let feet: Vec<Value> = feet
+            .iter()
+            .map(|c| {
+                let foot = match c.foot {
+                    Side::Left => "left",
+                    Side::Right => "right",
+                };
+                json!({"foot": foot, "toe": c.toe, "deg": c.deg, "down": c.down, "up": c.up})
+            })
+            .collect();
+        let mut facing = Vec::new();
+        for n in 0..=(self.end() / 0.1).ceil() as u32 {
+            let at = f64::from(n) * 0.1;
+            let throwing = releases
+                .iter()
+                .any(|r| r + THROWING.0 < at && at < r + THROWING.1);
+            if !throwing {
+                facing.push(json!({"at": at, "deg": body.chest(at)}));
+            }
+        }
+        json!({"height": HEIGHT, "feet": feet, "facing": facing})
     }
 
     /// もう見せた所の終わり。続きでなければ、始まる前。
@@ -879,40 +900,47 @@ impl Dots {
     }
 
     /// 足をまだ決めていないシュート。
-    fn shots_ahead(&self, who: Person) -> impl Iterator<Item = &Shot> {
+    fn shots_ahead(&self, who: Option<Person>) -> impl Iterator<Item = &Shot> {
         let shown = self.shown();
         self.shots_by(who).filter(move |s| s.plant() > shown)
     }
 
-    fn shots_by(&self, who: Person) -> impl Iterator<Item = &Shot> {
-        self.shots.iter().filter(move |s| s.by == who)
+    fn shots_by(&self, who: Option<Person>) -> impl Iterator<Item = &Shot> {
+        self.shots.iter().filter(move |s| Some(s.by) == who)
     }
 
     /// `who` が止めに行く、動き出しの時刻と、手を出す所。
-    fn saves_by(&self, who: Person) -> impl Iterator<Item = (f64, [f64; 3])> {
+    fn saves_by(&self, who: Option<Person>) -> impl Iterator<Item = (f64, [f64; 3])> {
         self.shots.iter().filter_map(move |s| {
-            let save = s.save.filter(|save| save.by == who)?;
+            let save = s.save.filter(|save| Some(save.by) == who)?;
             Some((saving::start(s.release), save.reach))
         })
     }
 
     /// `who` が跳んで手を出すときの、腕を上げ始める時刻。
-    fn blocks_by(&self, who: Person) -> impl Iterator<Item = f64> {
-        let shots = self.shots.iter().filter(move |s| s.block == Some(who));
+    fn blocks_by(&self, who: Option<Person>) -> impl Iterator<Item = f64> {
+        let shots = self
+            .shots
+            .iter()
+            .filter(move |s| who.is_some() && s.block == who);
         shots.map(|s| s.plant() + blocking::AFTER)
     }
 
     /// 左右の足が着く所。シュートを打つ人は、投げる手と反対の足で踏み切れる（床からなら、踏み込める）ように、
     /// 走る 1 歩の時間を少しずつ変えて足を合わせる。
-    fn walk(&self, who: Person, path: &Path, body: &Turning) -> Vec<Step> {
+    /// `who` が無ければ、審判。
+    fn walk(&self, who: Option<Person>, path: &Path, body: &Turning) -> Vec<Step> {
         let holds = self.holds();
         let mut tempos: Vec<f64> = Vec::new();
         for shot in self.shots_ahead(who) {
             let plant = shot.plant();
-            let hold = holds.iter().find(|h| h.by == who && h.to == shot.release);
+            let hold = holds
+                .iter()
+                .find(|h| Some(h.by) == who && h.to == shot.release);
             let since = hold.map_or(0.0, |h| h.from);
             let cost = |tempo: f64| {
-                let feet = self.steps(who, path, body, &[&tempos[..], &[tempo]].concat());
+                let feet = &[&tempos[..], &[tempo]].concat();
+                let feet = self.steps(who, path, body, feet);
                 let i = feet.iter().position(|c| c.down == plant);
                 let i = i.expect("踏み切る足は、いつも着く");
                 let held = feet[..=i].iter().filter(|c| c.down > since).count();
@@ -935,10 +963,11 @@ impl Dots {
 
     /// 歩く間は交互に出し、止まっている間は、ずれが大きくなったら踏み直す。
     /// `tempos` は、その人のシュートごとの、打つまでの 1 歩の時間に掛ける数。書いた数のシュートまでを合わせる。
-    fn steps(&self, who: Person, path: &Path, body: &Turning, tempos: &[f64]) -> Vec<Step> {
+    fn steps(&self, who: Option<Person>, path: &Path, body: &Turning, tempos: &[f64]) -> Vec<Step> {
         let end = self.end() + AFTER;
         let shown = self.shown();
-        let before = self.before.as_ref().map(|b| b.feet[&who].clone());
+        let before = self.before.as_ref().zip(who);
+        let before = before.map(|(b, who)| b.feet[&who].clone());
         let mut done = before.unwrap_or_else(|| {
             [Side::Left, Side::Right]
                 .map(|foot| {
@@ -957,7 +986,7 @@ impl Dots {
         });
         // 競技が止まっている間は、何歩でも進める。
         let mut holds = self.holds();
-        holds.retain(|h| h.by == who && !h.dead);
+        holds.retain(|h| Some(h.by) == who && !h.dead);
         let pace = |t: f64| length(path.velocity(t));
         let next = done[done.len() - 1].next.unwrap_or(-BEFORE + QUICK);
         let mut next = next.max(shown + IN_AIR);
@@ -1319,8 +1348,8 @@ struct Turning {
 }
 
 impl Turning {
-    fn new(dots: &Dots, who: Person, paths: &BTreeMap<Person, Path>) -> Self {
-        let path = &paths[&who];
+    /// `path` は、`who` の道筋。`who` が無ければ、審判。
+    fn new(dots: &Dots, who: Option<Person>, path: &Path, paths: &BTreeMap<Person, Path>) -> Self {
         let ticks = ((dots.end() + BEFORE + 1.0) / TICK).ceil() as usize;
         let (mut chest, mut hips, mut toes) = (Vec::new(), Vec::new(), Vec::new());
         let diving = |t: f64| {
@@ -1340,8 +1369,13 @@ impl Turning {
                 continue;
             }
             let here = path.at(t);
-            let front = dots.front(who, t, here);
-            let look = dots.look(who, t, front, paths);
+            let (front, look) = match who {
+                Some(who) => {
+                    let front = dots.front(who, t, here);
+                    (front, dots.look(who, t, front, paths))
+                }
+                None => dots.watch(t, here, paths),
+            };
             let v = path.pace(t);
             let most = 180.0 + smooth(length(v) / 2.0) * (RUNNING_LOOK - 180.0);
             let look = look.clamp(-most, most);
@@ -1354,7 +1388,7 @@ impl Turning {
             let throwing = dots
                 .passes
                 .iter()
-                .filter(|p| p.by == who)
+                .filter(|p| Some(p.by) == who)
                 .map(|p| p.release)
                 .chain(dots.shots_by(who).map(|s| s.release))
                 .any(|release| release - 0.35 < t && t < release + 0.1);
@@ -1419,17 +1453,44 @@ impl Turning {
     }
 }
 
+/// 真後ろのものを、`side`（正が左）の肩から見る向き。`side` が 0 なら、近い方の肩から。
+fn over_shoulder(deg: f64, side: f64) -> f64 {
+    if deg.abs() > BEHIND && side != 0.0 {
+        deg.abs() * side.signum()
+    } else {
+        deg
+    }
+}
+
 impl Dots {
     /// 正面。攻めなら攻めるゴールの方、守りなら守るゴールの逆。
     /// 向きは、正面から何度かで足し引きするので、背中の側を回らない。
     fn front(&self, who: Person, t: f64, here: Point) -> f64 {
-        let turns = self.turns().into_iter().filter(|turn| t >= *turn).count();
-        let attacks = (who.team == self.attack) == turns.is_multiple_of(2);
         // キーパーは守るゴールに近すぎて、その逆が正面にならない。
-        if attacks || who.id == KEEPER {
+        if who.team == self.attacking(t) || who.id == KEEPER {
             towards(here, self.goal_of(who.team))
         } else {
             towards(here, self.goal_of(who.team.other())) + 180.0
+        }
+    }
+
+    /// 審判の正面と、そこから何度かで、見る方。攻めているゴールの前を正面にして、いつもボールを見る。
+    fn watch(&self, t: f64, here: Point, paths: &BTreeMap<Person, Path>) -> (f64, f64) {
+        let [x, y] = self.goal_of(self.attacking(t));
+        let front = towards(here, [x + WATCHED.copysign(LENGTH / 2.0 - x), y]);
+        let to = |point: Point| wrap(towards(here, point) - front);
+        // 真後ろのものは、コートの内側の肩から見る。
+        let ball = self.ball(t, paths).map_or(0.0, to);
+        (front, over_shoulder(ball, to([here[0], y])))
+    }
+
+    /// `t` に攻めているチーム。
+    fn attacking(&self, t: f64) -> Team {
+        let turns = self.turns().into_iter().filter(|turn| t >= *turn).count();
+        if turns.is_multiple_of(2) {
+            self.attack
+        } else {
+            self.attack.other()
         }
     }
 
@@ -1460,13 +1521,7 @@ impl Dots {
             next => next.map_or((0.0, 0.0), |(next, ..)| (next, next)),
         };
         // 真後ろのものは、次に出す相手の側の肩から見る。
-        let over = |deg: f64| {
-            if deg.abs() > BEHIND && soon != 0.0 {
-                deg.abs() * soon.signum()
-            } else {
-                deg
-            }
-        };
+        let over = |deg: f64| over_shoulder(deg, soon);
         // 持つ人は、出した人（拾ったなら、手が届く前にボールの見えていた方）から、次に出す相手へ回る。次が無ければ、正面へ。
         if let Some(h) = mine {
             let (was, from) = match h.passer {

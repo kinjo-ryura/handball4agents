@@ -139,6 +139,9 @@ impl ReleasePose {
     }
 }
 
+/// 時刻の式を、ほかの時刻へたどる深さの限り。
+const DEPTH: u8 = 8;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPlay {
@@ -149,6 +152,8 @@ struct RawPlay {
     #[serde(default)]
     judgments: BTreeMap<String, serde_json::Value>,
     people: BTreeMap<Person, RawBody>,
+    #[serde(default)]
+    referees: Vec<RawBody>,
     actions: Vec<RawAction>,
     ball_from: Option<RawBallFrom>,
 }
@@ -286,6 +291,8 @@ pub struct Play {
     /// `hb4` の問いへの答え。鍵は、取り出した出来事の番号で書く。
     pub judgments: BTreeMap<String, serde_json::Value>,
     pub people: BTreeMap<Person, Body>,
+    /// 裁くときには使わない。
+    pub referees: Vec<Body>,
     pub actions: Vec<Action>,
     pub ball_from: Option<(f64, Point3)>,
     /// 名前（`shot.release` など）のついた瞬間。時刻の順。
@@ -683,7 +690,6 @@ impl RawPlay {
     }
 
     fn resolve(self) -> Result<Play, String> {
-        const DEPTH: u8 = 8;
         let mut marks = Vec::new();
         let mut ids = std::collections::BTreeSet::new();
         let mut actions = Vec::new();
@@ -863,29 +869,7 @@ impl RawPlay {
 
         let mut people = BTreeMap::new();
         for (p, b) in &self.people {
-            let feet = self.contacts(b, DEPTH)?;
-            if feet.is_empty() || b.facing.is_empty() {
-                return Err(format!("{p}: feet と facing が 1 つ以上要ります"));
-            }
-            for (i, c) in feet.iter().enumerate() {
-                if c.up <= c.down {
-                    return Err(format!(
-                        "{p}: 足が離れるのは着いた後（着くのが {} 秒）",
-                        c.down
-                    ));
-                }
-                if feet[..i].iter().any(|d| d.foot == c.foot && d.up > c.down) {
-                    return Err(format!(
-                        "{p}: 同じ足が離れる前にまた着いています（{} 秒）",
-                        c.down
-                    ));
-                }
-            }
-            let mut facing = Vec::new();
-            for f in &b.facing {
-                facing.push((self.time(&f.at, DEPTH)?, f.deg));
-            }
-            facing.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut body = self.figure(b).map_err(|e| format!("{p}: {e}"))?;
             let mut throws: Vec<&mut Throw> = actions
                 .iter_mut()
                 .filter_map(|a| match &mut a.kind {
@@ -903,21 +887,15 @@ impl RawPlay {
                 }
             }
             for throw in throws {
-                add_throwing_chest(&mut facing, throw, b.hand())
+                add_throwing_chest(&mut body.facing, throw, b.hand())
                     .map_err(|e| format!("{p}: {e}"))?;
             }
-            people.insert(
-                *p,
-                Body {
-                    name: b.name.clone(),
-                    turned_name: b.turned_name.clone(),
-                    height: b.height,
-                    throwing_hand: b.hand(),
-                    feet,
-                    facing,
-                },
-            );
+            people.insert(*p, body);
         }
+        let referees = self.referees.iter();
+        let referees = referees
+            .map(|b| self.figure(b).map_err(|e| format!("審判: {e}")))
+            .collect::<Result<Vec<_>, _>>()?;
         let ball_from = match &self.ball_from {
             Some(b) => Some((self.time(&b.at, DEPTH)?, b.point)),
             None => None,
@@ -932,10 +910,42 @@ impl RawPlay {
             state: self.state,
             judgments: self.judgments,
             people,
+            referees,
             actions,
             ball_from,
             marks,
             duration,
+        })
+    }
+
+    fn figure(&self, b: &RawBody) -> Result<Body, String> {
+        let feet = self.contacts(b, DEPTH)?;
+        if feet.is_empty() || b.facing.is_empty() {
+            return Err("feet と facing が 1 つ以上要ります".to_string());
+        }
+        for (i, c) in feet.iter().enumerate() {
+            if c.up <= c.down {
+                return Err(format!("足が離れるのは着いた後（着くのが {} 秒）", c.down));
+            }
+            if feet[..i].iter().any(|d| d.foot == c.foot && d.up > c.down) {
+                return Err(format!(
+                    "同じ足が離れる前にまた着いています（{} 秒）",
+                    c.down
+                ));
+            }
+        }
+        let mut facing = Vec::new();
+        for f in &b.facing {
+            facing.push((self.time(&f.at, DEPTH)?, f.deg));
+        }
+        facing.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Ok(Body {
+            name: b.name.clone(),
+            turned_name: b.turned_name.clone(),
+            height: b.height,
+            throwing_hand: b.hand(),
+            feet,
+            facing,
         })
     }
 }

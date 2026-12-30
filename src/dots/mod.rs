@@ -11,6 +11,7 @@ mod hold;
 mod keeper;
 mod loose;
 mod place;
+mod referees;
 mod restart;
 mod squad;
 mod stream;
@@ -33,6 +34,7 @@ use defense::{Defense, Duty};
 use keeper::Keeper;
 use loose::{Chasers, Loose, Then};
 use place::{Point, flip, from_court, is_pivot, mix, on_court, to_court, to_spot};
+use referees::Referees;
 use restart::{Restart, Stage};
 use squad::{Rush, Squad};
 pub use stream::Now;
@@ -60,6 +62,8 @@ pub struct Floor {
     attack: Option<Attack>,
     /// 守っているチームと、攻めているチームのキーパー。
     keepers: [Keeper; 2],
+    /// 守りだけの図には無い。
+    referees: Option<Referees>,
     /// 止めに行くキーパーが手を出す側。
     guard: Aim,
     /// シュートが終わるか、守りがつかんで止めてから、次に攻める側の誰かが受けるか拾うまでの間だけある。
@@ -79,6 +83,8 @@ struct Moment {
     now: Now,
     /// 白と黒の、背番号の順（1 番はキーパー）。
     people: [[[f64; 2]; PEOPLE + 1]; 2],
+    /// 役が替わっても、同じ人は同じ順。
+    referees: [[f64; 2]; 2],
     ball: Ball,
     /// 打つ人をつかんでいる守り。
     holds: Option<Person>,
@@ -166,6 +172,8 @@ pub struct View<'a> {
     pub defense: Six<'a>,
     /// 守りだけの図には無い。
     pub attack: Option<Six<'a>>,
+    /// 守りだけの図には無い。
+    pub referees: Vec<[f64; 2]>,
     pub ball: Option<[f64; 2]>,
     /// 受けてから足を着いた所。
     pub prints: Vec<[f64; 2]>,
@@ -205,11 +213,14 @@ impl Floor {
         if let Some(attack) = &attack {
             formation::check_against(&defense, attack)?;
         }
+        let attack = attack.map(Attack::new);
+        let referees = attack.as_ref().map(|a| Referees::new(&a.squad.shown));
         Ok(Floor {
             end: End::X0,
             attacker: Team::White,
             defense: Defense::new(defense),
-            attack: attack.map(Attack::new),
+            attack,
+            referees,
             keepers: [keeper::in_goal([0.0, 1.0]), keeper::behind_attack()].map(Keeper::new),
             guard: Aim::NearHigh,
             restart: None,
@@ -388,6 +399,12 @@ impl Floor {
             goal: on_court(end, [0.0; 2]),
             defense: six(end, &self.defense.squad, &self.keepers[0]),
             attack: None,
+            referees: self
+                .referees
+                .iter()
+                .flat_map(|r| r.at)
+                .map(|p| on_court(end, p))
+                .collect(),
             ball: None,
             prints: vec![],
             watching: vec![],
@@ -445,6 +462,7 @@ impl Floor {
             self.defense.stand();
         }
         self.keep(dt, v);
+        self.watch(dt);
         self.seize();
         self.remember(dt);
         if self.attack.as_ref().is_some_and(Attack::stopped) {
@@ -537,6 +555,22 @@ impl Floor {
         if self.restart.is_none() {
             self.keepers[1].go(keeper::behind_attack(), dt);
         }
+    }
+
+    /// 審判は、選手が動いた後の所を見て動く。
+    fn watch(&mut self, dt: f64) {
+        let (Some(attack), Some(referees)) = (&self.attack, &mut self.referees) else {
+            return;
+        };
+        let players: Vec<Point> = attack
+            .squad
+            .shown
+            .iter()
+            .chain(&self.defense.squad.shown)
+            .copied()
+            .chain(self.keepers.map(|keeper| keeper.at))
+            .collect();
+        referees.step(dt, &attack.squad, self.restart.as_ref(), &players);
     }
 
     fn ball(&self, attack: &Attack) -> Point {
@@ -678,6 +712,7 @@ impl Floor {
         self.defense.forget_pairs();
         let [defending, attacking] = self.keepers;
         self.keepers = [attacking.flipped(), defending.flipped()];
+        self.referees = self.referees.as_ref().map(Referees::flipped);
         self.end = self.end.other();
         self.attacker = self.attacker.other();
     }
@@ -715,7 +750,9 @@ impl Floor {
 
     fn remember(&mut self, dt: f64) {
         self.clock += dt;
-        let Some(attack) = &self.attack else { return };
+        let (Some(attack), Some(referees)) = (&self.attack, &self.referees) else {
+            return;
+        };
         let end = shown_end(self.attacker);
         let [white, black] = [Team::White, Team::Black].map(|team| {
             let attacks = team == self.attacker;
@@ -763,6 +800,10 @@ impl Floor {
             (None, None) if attack.flying.is_some() => Ball::Flying(holder),
             (None, None) => Ball::Held(holder),
         };
+        let mut referees = referees.at;
+        if self.attacker == Team::Black {
+            referees.reverse();
+        }
         self.seen.push_back(Moment {
             t: self.clock,
             now: Now {
@@ -771,6 +812,7 @@ impl Floor {
                 aiming: attack.aiming().then(|| self.number(true, attack.holder)),
             },
             people: [white, black],
+            referees: referees.map(|p| on_court(end, p)),
             ball,
             holds: attack
                 .hold
@@ -826,6 +868,7 @@ impl Floor {
             })
         });
         let mut people: BTreeMap<Person, Vec<[f64; 2]>> = BTreeMap::new();
+        let mut referees = vec![vec![]; 2];
         let (mut n, mut t) = (0, first.t);
         while t <= last.t {
             while part[n + 1].t < t {
@@ -835,8 +878,10 @@ impl Floor {
             let s = (t - a.t) / (b.t - a.t);
             let at = a.people.iter().flatten().zip(b.people.iter().flatten());
             for (who, (a, b)) in ids.iter().flatten().zip(at) {
-                let p = mix(*a, *b, s).map(|v| (v * 1000.0).round() / 1000.0);
-                people.entry(*who).or_default().push(p);
+                people.entry(*who).or_default().push(on_way(*a, *b, s));
+            }
+            for (n, path) in referees.iter_mut().enumerate() {
+                path.push(on_way(a.referees[n], b.referees[n], s));
             }
             t += EVERY;
         }
@@ -866,6 +911,7 @@ impl Floor {
             goal: on_court(shown_end(first.now.attacker), [0.0; 2]),
             holder,
             people,
+            referees,
             names: names(first.now.attacker),
             turned_names: names(first.now.attacker.other()),
             passes,
@@ -881,6 +927,10 @@ impl Floor {
         let found = names.into_iter().find(|(_, to)| *to == name);
         found.expect("check_against で確かめた").0
     }
+}
+
+fn on_way(a: Point, b: Point, s: f64) -> Point {
+    mix(a, b, s).map(|v| (v * 1000.0).round() / 1000.0)
 }
 
 /// 攻めの人の、背番号の順（2 番から）。

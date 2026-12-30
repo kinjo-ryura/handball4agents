@@ -290,12 +290,14 @@ pub struct Joints {
 pub struct Frame {
     pub at: f64,
     pub people: BTreeMap<Person, Joints>,
+    pub referees: Vec<Joints>,
     pub ball: Option<Point3>,
 }
 
 pub struct Motion<'a> {
     play: &'a Play,
     figures: BTreeMap<Person, Figure>,
+    referees: Vec<Figure>,
     /// ボールが人の手に入ったか、離れた時刻と所。時刻の順。
     ball: Vec<(f64, Point3, Step)>,
 }
@@ -312,8 +314,10 @@ impl<'a> Motion<'a> {
         let mut figures: BTreeMap<Person, Figure> = play
             .people
             .iter()
-            .map(|(p, b)| (*p, Figure::new(play, *p, b)))
+            .map(|(p, b)| (*p, Figure::new(play, Some(*p), b)))
             .collect();
+        let referees = play.referees.iter();
+        let referees = referees.map(|b| Figure::new(play, None, b)).collect();
         for a in &play.actions {
             if let Kind::Foul {
                 by, on, grab, at, ..
@@ -371,6 +375,7 @@ impl<'a> Motion<'a> {
         Motion {
             play,
             figures,
+            referees,
             ball,
         }
     }
@@ -385,6 +390,7 @@ impl<'a> Motion<'a> {
         Frame {
             at: t,
             people,
+            referees: self.referees.iter().map(|f| f.joints(t)).collect(),
             ball,
         }
     }
@@ -686,12 +692,13 @@ fn index(side: Side) -> usize {
 const SIDES: [Side; 2] = [Side::Left, Side::Right];
 
 impl Figure {
-    fn new(play: &Play, who: Person, body: &Body) -> Self {
+    /// `who` が無ければ、審判。
+    fn new(play: &Play, who: Option<Person>, body: &Body) -> Self {
         let mut throws: Vec<&Throw> = play
             .actions
             .iter()
             .filter_map(|a| match &a.kind {
-                Kind::Throw(s) if s.by == who => Some(s),
+                Kind::Throw(s) if Some(s.by) == who => Some(s),
                 _ => None,
             })
             .collect();
@@ -710,13 +717,13 @@ impl Figure {
                     release,
                     leap: Some(leap),
                     ..
-                }) if *by == who => (*release, leap.height, false),
+                }) if Some(*by) == who => (*release, leap.height, false),
                 Kind::Block {
                     by,
                     raise,
                     lower,
                     jump_height,
-                } if *by == who => ((raise + lower) / 2.0, *jump_height, true),
+                } if Some(*by) == who => ((raise + lower) / 2.0, *jump_height, true),
                 _ => continue,
             };
             // 動作の真ん中をはさむ、両足が宙にある間。
@@ -740,7 +747,7 @@ impl Figure {
             }
         }
         let caught = play.actions.iter().filter_map(|a| match a.kind {
-            Kind::Catch { by, at, point } if by == who => Some((at, point)),
+            Kind::Catch { by, at, point } if Some(by) == who => Some((at, point)),
             _ => None,
         });
         // しゃがんで拾うものと、立ったまま受けるもの。
@@ -748,7 +755,7 @@ impl Figure {
             caught.partition(|(_, point)| point[2] < stooping::BELOW * body.height);
         let mut f = Figure {
             height: body.height,
-            goalkeeper: play.state.is_goalkeeper(who),
+            goalkeeper: who.is_some_and(|who| play.state.is_goalkeeper(who)),
             feet,
             facing: facing(body),
             floor: Track::default(),
@@ -795,7 +802,7 @@ impl Figure {
                         start,
                         reach,
                         reach_point: point,
-                    } if by == who => Some(Saving {
+                    } if Some(by) == who => Some(Saving {
                         start,
                         reach,
                         point,
@@ -1515,7 +1522,7 @@ impl Figure {
             .collect()
     }
 
-    fn place_arms(&mut self, play: &Play, who: Person, hand: Side) {
+    fn place_arms(&mut self, play: &Play, who: Option<Person>, hand: Side) {
         let (throwing, other) = (index(hand), index(hand.other()));
         let mut elbow = Track::default();
         // 体の前で、両手でボールを持つ。
@@ -1524,10 +1531,10 @@ impl Figure {
             .actions
             .iter()
             .filter_map(|a| match &a.kind {
-                Kind::Catch { by, at, .. } if *by == who => Some((*at, &a.kind)),
-                Kind::Throw(s) if s.by == who => Some((s.release, &a.kind)),
-                Kind::Block { by, raise, .. } if *by == who => Some((*raise, &a.kind)),
-                Kind::Save { by, start, .. } if *by == who => Some((*start, &a.kind)),
+                Kind::Catch { by, at, .. } if Some(*by) == who => Some((*at, &a.kind)),
+                Kind::Throw(s) if Some(s.by) == who => Some((s.release, &a.kind)),
+                Kind::Block { by, raise, .. } if Some(*by) == who => Some((*raise, &a.kind)),
+                Kind::Save { by, start, .. } if Some(*by) == who => Some((*start, &a.kind)),
                 _ => None,
             })
             .collect();
@@ -1535,7 +1542,7 @@ impl Figure {
         let mut found: Vec<[Vec<(f64, Point3)>; 2]> = Vec::new();
         // 始まる前から持っていた人と、終わりに持っている人は、いつ受けたか、いつ投げるかが書かれていない。
         let handling = play.state.ball.handling.as_ref();
-        if handling.is_some_and(|h| h.by == who && h.phase == Phase::Held)
+        if handling.is_some_and(|h| Some(h.by) == who && h.phase == Phase::Held)
             && let None | Some((_, Kind::Throw(_))) = own.first()
         {
             let mut held = vec![(-UNTOLD, hold)];
@@ -1558,7 +1565,7 @@ impl Figure {
                 continue;
             };
             match kind {
-                Kind::Catch { by, at, point } if *by == who => {
+                Kind::Catch { at, point, .. } => {
                     for side in SIDES {
                         arms[index(side)].push((*at, self.hand_at(side, *at, *point)));
                         arms[index(side)].push((at + 0.18, hold));
@@ -1567,7 +1574,7 @@ impl Figure {
                         }
                     }
                 }
-                Kind::Throw(s) if s.by == who => {
+                Kind::Throw(s) => {
                     let pose = &s.release_pose;
                     let beat = Beat::new(s);
                     let (upper, fore) = (
@@ -1644,9 +1651,7 @@ impl Figure {
                         }
                     }
                 }
-                Kind::Block {
-                    by, raise, lower, ..
-                } if *by == who => {
+                Kind::Block { raise, lower, .. } => {
                     let up = blocking::HANDS_AT_TOP;
                     let top = raise + blocking::ARMS_TO_TOP;
                     for side in SIDES {
@@ -1662,11 +1667,11 @@ impl Figure {
                     }
                 }
                 Kind::Save {
-                    by,
                     start,
                     reach,
                     reach_point,
-                } if *by == who => {
+                    ..
+                } => {
                     let side = self.near_hand(*reach, *reach_point);
                     let to = self.hand_at(side, *reach, *reach_point);
                     let arm = &mut arms[index(side)];

@@ -183,9 +183,10 @@ const mix = (a, b, s) => Array.isArray(a) ? a.map((v, i) => mix(v, b[i], s)) : a
 function frameAt(t) {
   const x = t * data.fps, i = Math.min(data.frames.length - 1, Math.floor(x));
   const a = data.frames[i], b = data.frames[i + 1] ?? a, s = x - i;
-  const people = Object.fromEntries(Object.entries(a.people).map(([who, j]) =>
-    [who, Object.fromEntries(Object.entries(j).map(([k, v]) => [k, mix(v, b.people[who][k], s)]))]));
-  return { people, ball: a.ball && b.ball ? mix(a.ball, b.ball, s) : a.ball };
+  const between = (j, to) => Object.fromEntries(Object.entries(j).map(([k, v]) => [k, mix(v, to[k], s)]));
+  const people = Object.fromEntries(Object.entries(a.people).map(([who, j]) => [who, between(j, b.people[who])]));
+  const referees = a.referees.map((j, n) => between(j, b.referees[n]));
+  return { people, referees, ball: a.ball && b.ball ? mix(a.ball, b.ball, s) : a.ball };
 }
 
 let project, size;
@@ -299,9 +300,9 @@ function court() {
     line([[x, 8.5, 0], [x, 8.5, 2], [x, 11.5, 2], [x, 11.5, 0]], red, 0.08);
   }
 }
-function person(who, j) {
-  // 左、右の順。
-  const side = who.startsWith('white') ? ['#1f6fd1', '#e8762c'] : ['#4a5562', '#98a3b0'];
+// 左、右の順。
+const COLORS = { white: ['#1f6fd1', '#e8762c'], black: ['#4a5562', '#98a3b0'], referee: ['#0b8f6a', '#5fc9a4'] };
+function person(side, j) {
   const parts = [{ deep: project(mix(j.hips, j.neck, 0.5)).deep, draw() {
     line([j.hip[0], j.hip[1]], '#1c2733', 0.06);
     line([j.hips, j.neck], '#1c2733', 0.07);
@@ -332,18 +333,21 @@ function tick(now) {
   court();
   ctx.font = '12px system-ui';
   ctx.textAlign = 'center';
-  for (const j of Object.values(f.people)) shadow(j.hips, 0.25);
-  const parts = Object.entries(f.people).flatMap(([who, j]) => person(who, j));
+  for (const j of [...Object.values(f.people), ...f.referees]) shadow(j.hips, 0.25);
+  const parts = Object.entries(f.people).flatMap(([who, j]) => person(COLORS[who.split(':')[0]], j));
+  parts.push(...f.referees.flatMap((j) => person(COLORS.referee, j)));
   if (f.ball) {
     shadow(f.ball, 0.09);
     parts.push({ deep: project(f.ball).deep, draw() { disc(f.ball, 0.095, '#f2c200', '#7a5c00'); } });
   }
   parts.sort((a, b) => b.deep - a.deep).forEach((p) => p.draw());
   ctx.fillStyle = '#1c2733';
-  for (const who of Object.keys(data.names)) {
-    const q = project([f.people[who].head[0], f.people[who].head[1], f.people[who].head[2] + 0.3]);
-    if (q.deep > 0.3) ctx.fillText(called(who, state.t), q.x, q.y);
-  }
+  const name = ({ head: [x, y, z] }, text) => {
+    const q = project([x, y, z + 0.3]);
+    if (q.deep > 0.3) ctx.fillText(text, q.x, q.y);
+  };
+  for (const who of Object.keys(data.names)) name(f.people[who], called(who, state.t));
+  for (const j of f.referees) name(j, '審判');
 
   if (kept) Object.assign(kept, { cam, goal: data.goal, view: state.view, speed: state.speed, follow: state.follow });
 

@@ -110,10 +110,7 @@ impl Keeper {
     pub fn flipped(self) -> Self {
         Keeper {
             at: flip(self.at),
-            rush: Rush {
-                v: self.rush.v.map(|v| -v),
-                ..self.rush
-            },
+            rush: self.rush.flipped(),
             save: self.save.map(|save| Save {
                 from: flip(save.from),
                 to: flip(save.to),

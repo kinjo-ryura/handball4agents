@@ -55,6 +55,7 @@ impl Solo {
             state: State::default(),
             judgments: BTreeMap::new(),
             people: BTreeMap::from([(who, body)]),
+            referees: vec![],
             actions: vec![Action {
                 id: "move".to_string(),
                 kind: kind(BEFORE),
