@@ -9,6 +9,7 @@ use crate::blocking;
 use crate::court::{self, End, LENGTH, LINE_WIDTH, WIDTH};
 use crate::gait::{PASS_OPEN, QUICK, SHOT_SWING, SLOW, beat, jump};
 use crate::play::{FOOT_LENGTH, FORMAT, Side};
+use crate::pose::signalling::WAY;
 use crate::saving::{self, Dive};
 use crate::scene::{BodyPart, Id, Person, Team};
 
@@ -154,6 +155,9 @@ pub struct Foul {
     /// つかんだ時刻と、笛が鳴った時刻。
     pub grab: f64,
     pub at: f64,
+    /// 笛を吹く審判。`referees` の何番目か（0 から）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referee: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -360,6 +364,13 @@ pub fn parse(text: &str) -> Result<Dots, String> {
 }
 
 impl Dots {
+    pub fn drop_referees(&mut self) {
+        self.referees.clear();
+        for foul in &mut self.fouls {
+            foul.referee = None;
+        }
+    }
+
     fn check(&self) -> Result<(), String> {
         if !(0.005..=0.2).contains(&self.every) {
             return Err(format!("every は 0.005〜0.2 秒: {}", self.every));
@@ -441,6 +452,10 @@ impl Dots {
         let passes: usize = phases.iter().map(|a| a.passes.len()).sum();
         let shots = phases.iter().filter(|a| a.shot.is_some()).count();
         let fouls = phases.iter().filter(|a| a.foul.is_some()).count();
+        let mut called = self.fouls.iter().filter_map(|f| f.referee);
+        if called.any(|n| n >= self.referees.len()) {
+            return Err("fouls の referee は、referees の何番目か（0 から）".to_string());
+        }
         if passes < self.passes.len() || shots < self.shots.len() || fouls < self.fouls.len() {
             return Err("シュートの後に続けるには、拾う人（restart）が要る".to_string());
         }
@@ -671,7 +686,7 @@ impl Dots {
             .collect();
         let bodies: BTreeMap<Person, Turning> = paths
             .keys()
-            .map(|p| (*p, Turning::new(self, Some(*p), &paths[p], &paths)))
+            .map(|p| (*p, Turning::new(self, Whose::Player(*p), &paths[p], &paths)))
             .collect();
         let mut walks: BTreeMap<Person, Vec<Step>> = paths
             .iter()
@@ -713,9 +728,10 @@ impl Dots {
         let referees: Vec<Value> = self
             .referees
             .iter()
-            .map(|points| {
+            .enumerate()
+            .map(|(n, points)| {
                 let path = Path::new(points, self.every);
-                let body = Turning::new(self, None, &path, &paths);
+                let body = Turning::new(self, Whose::Referee(n), &path, &paths);
                 self.body(&body, &self.walk(None, &path, &body), &[])
             })
             .collect();
@@ -774,7 +790,7 @@ impl Dots {
                 let toss = phases.get(n + 1).and_then(|next| next.passes.first());
                 actions.push(json!({
                     "id": format!("foul{}", n + 1), "type": "foul", "by": f.by, "on": f.on, "grab": f.grab, "at": f.at,
-                    "thrower": toss.map(|p| p.to),
+                    "thrower": toss.map(|p| p.to), "referee": f.referee,
                 }));
             }
             if let Some(r) = a.restart {
@@ -1363,7 +1379,13 @@ impl Path {
     }
 }
 
-/// 時刻ごとの、胸と腰とつま先の向き（度）。腰が胸と違うのは、走りながら投げる間だけ。
+/// 選手か、`referees` の何番目か。
+enum Whose {
+    Player(Person),
+    Referee(usize),
+}
+
+/// 時刻ごとの、胸と腰とつま先の向き（度）。腰が胸と違うのは、走りながら投げるか、審判が腕で指す間だけ。
 struct Turning {
     chest: Vec<f64>,
     hips: Vec<f64>,
@@ -1371,8 +1393,18 @@ struct Turning {
 }
 
 impl Turning {
-    /// `path` は、`who` の道筋。`who` が無ければ、審判。
-    fn new(dots: &Dots, who: Option<Person>, path: &Path, paths: &BTreeMap<Person, Path>) -> Self {
+    /// `path` は、`whose` の道筋。
+    fn new(dots: &Dots, whose: Whose, path: &Path, paths: &BTreeMap<Person, Path>) -> Self {
+        let (who, referee) = match whose {
+            Whose::Player(who) => (Some(who), None),
+            Whose::Referee(n) => (None, Some(n)),
+        };
+        // 腕で方向を指す審判は、指し終えるまでボールを追わず、笛が鳴ったときに決めた向きを保つ。
+        let calls = dots.fouls.iter();
+        let calls = calls.filter(|f| referee.is_some() && f.referee == referee);
+        let signs: Vec<(f64, f64)> = calls
+            .map(|f| (f.at, dots.beside_way(f.at, path.at(f.at), paths)))
+            .collect();
         let ticks = ((dots.end() + BEFORE + 1.0) / TICK).ceil() as usize;
         let (mut chest, mut hips, mut toes) = (Vec::new(), Vec::new(), Vec::new());
         let diving = |t: f64| {
@@ -1402,21 +1434,24 @@ impl Turning {
             let v = path.pace(t);
             let most = 180.0 + smooth(length(v) / 2.0) * (RUNNING_LOOK - 180.0);
             let look = look.clamp(-most, most);
+            let sign = signs.iter().find(|(at, _)| *at < t && t < at + WAY[1]);
+            let look = sign.map_or(look, |(_, chest)| wrap(chest - front));
             // 1、2 歩だけ動くときは、体を回さない。
             let turn = wrap(towards([0.0; 2], v) - front - look);
             let run = look + turn;
             // 後ろへは、全力で走り出すのでなければ、前を向いたまま下がる。
             let back = smooth((turn.abs() - 90.0) / 40.0) * (1.0 - smooth(path.coming(t) - 3.0));
-            // 投げる間は、走っていても、胸だけは出す相手の方を向く。
-            let throwing = dots
+            // 投げる間と、審判が腕で指す間は、走っていても、胸だけはその方を向く。
+            let aiming = dots
                 .passes
                 .iter()
                 .filter(|p| Some(p.by) == who)
                 .map(|p| p.release)
                 .chain(dots.shots_by(who).map(|s| s.release))
-                .any(|release| release - 0.35 < t && t < release + 0.1);
+                .any(|release| release - 0.35 < t && t < release + 0.1)
+                || sign.is_some();
             let on = along(&TURNED_TO_RUN, length(v)) * (1.0 - back);
-            let twisted = if throwing { 0.0 } else { on };
+            let twisted = if aiming { 0.0 } else { on };
             let stand = (1.0 - TOES_TO_GOAL) * look;
             for (track, still, on) in [
                 (&mut chest, look, twisted),
@@ -1505,6 +1540,15 @@ impl Dots {
         // 真後ろのものは、コートの内側の肩から見る。
         let ball = self.ball(t, paths).map_or(0.0, to);
         (front, over_shoulder(ball, to([here[0], y])))
+    }
+
+    /// `t` に笛を吹いた審判の胸の向き（度）。ボールの方から、攻める方向を指す腕が背中の側へ行かない所まで回る。
+    fn beside_way(&self, t: f64, here: Point, paths: &BTreeMap<Person, Path>) -> f64 {
+        let [x, y] = self.goal_of(self.attacking(t));
+        let way = if x > LENGTH / 2.0 { 0.0 } else { 180.0 };
+        let (front, look) = self.watch(t, here, paths);
+        let inside = wrap(towards(here, [here[0], y]) - way);
+        way + over_shoulder(wrap(front + look - way), inside).clamp(-90.0, 90.0)
     }
 
     /// `t` に攻めているチーム。

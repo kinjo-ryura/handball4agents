@@ -2,7 +2,7 @@
 
 use handball4agents::gait::jump;
 use handball4agents::play::{self, Contact, Kind, Play, Point3, Side, Throw};
-use handball4agents::pose::Motion;
+use handball4agents::pose::{Joints, Motion};
 use handball4agents::scene::Person;
 use handball4agents::{play_scene, steps};
 use serde_json::{Value, json};
@@ -562,6 +562,63 @@ fn a_held_player_gets_a_free_throw() {
     for hand in now.people[&by].hand {
         assert!(distance(hand, chest) < 0.4, "{hand:?} と {chest:?}");
     }
+}
+
+/// 笛を吹いた審判だけが、笛を口に当て、投げる側が攻める方を腕で指し、胸の前で両拳を合わせる。
+#[test]
+fn a_referee_signals_the_free_throw() {
+    let mut dots = held();
+    let count = dots["people"]["white:4"].as_array().unwrap().len();
+    let points = |man: &Joints, s: usize| {
+        let to: Point3 = std::array::from_fn(|i| man.hand[s][i] - man.shoulder[s][i]);
+        to[0] > 0.6 && to[2] > 0.0
+    };
+    // ゴールラインの後ろと、攻めの後ろ。残りは、指している間に、ボールが背中・指す腕の線・真横を越える所。
+    for (by, here) in [
+        (0, [40.3, 3.8]),
+        (1, [26.0, 15.4]),
+        (0, [36.0, 11.0]),
+        (1, [26.0, 12.5]),
+        (1, [29.7, 8.0]),
+    ] {
+        let there = [40.3 - here[0] + 26.0, 20.0 - here[1]];
+        let men = if by == 0 {
+            [here, there]
+        } else {
+            [there, here]
+        };
+        dots["referees"] = json!(men.map(|at| vec![at; count]));
+        dots["fouls"][0]["referee"] = json!(by);
+        let at = dots["fouls"][0]["at"].as_f64().unwrap();
+        let play = made(&dots);
+        let motion = Motion::new(&play);
+        let signs = |n: usize| {
+            let [blown, shown, shows] =
+                [0.0, 1.5, 3.0].map(|t| motion.at(at + t).referees[n].clone());
+            let mouth = blown
+                .hand
+                .iter()
+                .any(|hand| distance(*hand, blown.head) < 0.2);
+            let ahead = [0, 1].map(|s| points(&shown, s));
+            let fists = distance(shows.hand[0], shows.hand[1]) < 0.15;
+            (mouth, ahead.iter().filter(|on| **on).count(), fists)
+        };
+        assert_eq!(signs(by), (true, 1, true), "{here:?}");
+        assert_eq!(signs(1 - by), (false, 0, false), "{here:?}");
+        // 指す腕（+x）は、ボールがどう動いても、胸の真横より後ろへ行かず、胸の前も横切らない。
+        for n in 6..=22 {
+            let t = f64::from(n) / 10.0;
+            let man = &motion.at(at + t).referees[by];
+            let s = usize::from(points(man, 1));
+            let across = man.shoulder[s][0] - man.shoulder[1 - s][0];
+            let [left, right] = man.shoulder;
+            assert!(points(man, s) && across > -0.05, "{here:?} {t}: {across}");
+            assert!(left[1] - right[1] > -0.05, "{here:?} {t}");
+        }
+    }
+    dots["fouls"][0]["referee"] = json!(2);
+    let e = steps::parse(&dots.to_string()).unwrap_err();
+    assert!(e.contains("何番目"), "{e}");
 }
 
 #[test]

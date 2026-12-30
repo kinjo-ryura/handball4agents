@@ -10,7 +10,7 @@ use crate::formation::Formations;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::moves::CastMove;
 use crate::play::{Kind, Play, Target, Throw};
-use crate::pose::Motion;
+use crate::pose::{Motion, signalling::BLOWN};
 use crate::scene::Team;
 
 const PAGE: &str = include_str!("../viewer/index.html");
@@ -48,6 +48,12 @@ pub fn html(play: &Play) -> String {
             (&a.id, serde_json::json!({ "by": by, "kind": kind }))
         })
         .collect();
+    // 反則の笛を吹いた審判と、鳴り始め、鳴り終わり。
+    let whistles = play.actions.iter().filter_map(|a| match a.kind {
+        Kind::Foul { at, referee, .. } => Some((referee?, at, at + BLOWN)),
+        _ => None,
+    });
+    let whistles: Vec<_> = whistles.collect();
     // 始めの名前と、攻守が入れ替わっている間の名前。
     let names: BTreeMap<_, _> = play
         .people
@@ -69,6 +75,7 @@ pub fn html(play: &Play) -> String {
         "actions": actions,
         "marks": play.marks,
         "turns": play.turns(),
+        "whistles": whistles,
         "names": names,
         "fps": FRAMES_PER_SECOND,
         "frames": frames,
