@@ -11,7 +11,7 @@ pub struct Now {
     /// 決まった動きの途中か。シュートなら、入るか、止められるか、外れるまで。
     pub playing: bool,
     /// 打つ人がボールを持ってから、踏み切る（床からなら、放す）までは、狙う所とキーパーの手を替えられる。
-    /// その間だけ、打つ人の、背番号より 1 小さい数を入れる。
+    /// その間だけ、打つ人の、背番号より 1 小さい数を入れる。味方へ出すか、打つかまだ分からなければ、入れない。
     pub aiming: Option<usize>,
 }
 
@@ -30,8 +30,14 @@ impl Floor {
 
     /// 覚えている中で、時刻 `t` のこと。
     pub(crate) fn at(&self, t: f64) -> Now {
-        let known = self.seen.partition_point(|m| m.t <= t);
-        self.seen[known.saturating_sub(1)].now
+        let known = self.seen.partition_point(|m| m.t <= t).saturating_sub(1);
+        let now = self.seen[known].now;
+        // 打つか味方へ出すかは、踏み切る直前に決まるので、続きを見る。
+        let mut after = self.seen.range(known..);
+        let next = after.find(|m| m.now.aiming != now.aiming);
+        let shoots = next.is_some_and(|m| matches!(m.ball, Ball::Shot(_)));
+        let aiming = now.aiming.filter(|_| shoots);
+        Now { aiming, ..now }
     }
 
     /// 誰かがボールを持っていて、つかまれてもいないか。パスもシュートもつかまれたことも、終わって 1 コマ経つまで点の動きに書けない。

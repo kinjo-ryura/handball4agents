@@ -76,6 +76,17 @@ fn unbroken(frames: &[Frame]) {
     }
 }
 
+/// 狙う所を選べる印が消えた後、打たなかったコマ。打てば 2 秒以内に動きが終わり、味方へ出せば続く。
+fn passed_up(shown: &[Now]) -> Option<usize> {
+    let long = (2.0 * RATE) as usize;
+    (1..shown.len().saturating_sub(long)).find(|&n| {
+        let ends = shown[n - 1].aiming.is_some() && shown[n].aiming.is_none();
+        let mut after = shown[n..n + long].iter();
+        let next = after.find(|now| !now.playing || now.aiming.is_some());
+        ends && next.is_none_or(|now| now.playing)
+    })
+}
+
 #[test]
 fn a_button_carries_on_from_the_last_move() {
     let mut stream = stream();
@@ -145,7 +156,7 @@ fn a_shot_can_be_aimed_while_the_ball_is_in_hand() {
                 {
                     break start + n;
                 }
-                assert!(shown.len() as f64 / RATE < 20.0, "{name}: 狙えない");
+                assert!(shown.len() as f64 / RATE < 90.0, "{name}: 狙えない");
                 let part = stream.more(&[], PART).unwrap();
                 frames.extend(part.frames);
                 shown.extend(part.shown);
@@ -166,18 +177,34 @@ fn a_shot_can_be_aimed_while_the_ball_is_in_hand() {
                 .unwrap_or_else(|e| panic!("{name}: {n}: {e}"));
             frames.truncate(from);
             frames.extend(part.frames);
+            shown.truncate(from);
+            shown.extend(part.shown);
             let mut ball = part.ball;
-            // 打てなければ、味方へ出して攻め直してから打つ。
-            let mut playing = true;
-            while playing {
-                let part = stream.more(&[], 1.0).unwrap();
-                playing = part.shown.last().unwrap().playing;
-                frames.extend(part.frames);
-                ball.extend(part.ball);
-            }
+            let part = stream.more(&[], 5.0).unwrap();
+            frames.extend(part.frames);
+            shown.extend(part.shown);
+            ball.extend(part.ball);
             unbroken(&frames);
+            assert_eq!(passed_up(&shown), None, "{name}: {n}: 選んだのに打たない");
             let goal = ball.iter().any(scored);
             assert_eq!(goal, !same, "{name}: {n}: キーパーの手と結果が合わない");
+        }
+    }
+}
+
+/// どの守りが相手でも、狙う所を選べる印は、本当に打つときだけ付く。
+#[test]
+fn only_a_real_shot_can_be_aimed() {
+    for wall in ["6-0", "5-1", "4-2", "3-2-1", "3-3"] {
+        for name in MOVES {
+            let mut stream = stream();
+            let orders = [defend(wall), move_of(name)];
+            let mut shown = stream.more(&orders, PART).unwrap().shown;
+            for _ in 0..200 {
+                shown.extend(stream.more(&[], PART).unwrap().shown);
+            }
+            let n = passed_up(&shown);
+            assert_eq!(n, None, "{wall}: {name}: 印が付いたのに打たない");
         }
     }
 }
