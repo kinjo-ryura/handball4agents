@@ -417,10 +417,14 @@ impl Floor {
         let mut v = [[0.0; 2]; PEOPLE];
         if let Some(attack) = &mut self.attack {
             let was = attack.squad.shown;
+            // 守りが戻る途中か、決まった相手につくだけなら、守りの間は無い。
+            let guards = &self.defense.squad;
+            let lined = guards.formation().marks.is_none() && !guards.still_crossing();
+            let marks = lined.then(|| self.defense.marks(attack));
             let foes = &self.defense.squad.shown;
             match &mut self.restart {
                 Some(restart) => restart.step(dt, attack, &mut self.keepers[1], foes),
-                None => attack.step(dt, foes),
+                None => attack.step(dt, foes, marks.as_ref()),
             }
             let now = attack.squad.shown;
             v = std::array::from_fn(|w| [0, 1].map(|i| (now[w][i] - was[w][i]) / dt));

@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 use super::block::Block;
 use super::feet::Feet;
 use super::hold::{Hold, REACH};
-use super::loose::Loose;
+use super::loose::{CLEAR, Loose, outside};
 use super::place::{
-    GUARD, Point, ahead, between, flip, heading, is_pivot, is_wide, length, mix, nearest, out, sign,
+    GUARD, Point, ahead, between, flip, heading, is_pivot, is_wide, length, mix, nearest, out,
+    sign, to_court,
 };
 use super::squad::{DASH, Gait, Leg, RUN_IN, Rush, SPEED_UP, Squad};
 use crate::court::{GOAL_AREA, HALF_GOAL};
@@ -462,8 +463,8 @@ impl Attack {
         self.held = 0.0;
     }
 
-    /// `foes` は、守る人が今いる所。
-    pub fn step(&mut self, dt: f64, foes: &[Point; PEOPLE]) {
+    /// `foes` は、守る人が今いる所。`marks` は、守る人ごとの、見る相手。守りの間がまだ無ければ、無い。
+    pub fn step(&mut self, dt: f64, foes: &[Point; PEOPLE], marks: Option<&[usize; PEOPLE]>) {
         let crossing = self.squad.still_crossing();
         if self.flying.is_none() && (crossing || self.squad.legs[self.holder].is_none()) {
             self.held += dt;
@@ -486,7 +487,7 @@ impl Attack {
             let carrier = self.flying.is_none().then_some(self.holder);
             self.squad.cross(self.squad.at, false, carrier, dt);
         } else {
-            self.walk(dt, foes);
+            self.walk(dt, foes, marks);
         }
         self.squad.catch_up(dt);
         self.fly(dt);
@@ -707,15 +708,29 @@ impl Attack {
         }
     }
 
-    /// 歩いている人を進める。ボールを持たない人は、今の所へ戻る。
-    fn walk(&mut self, dt: f64, foes: &[Point; PEOPLE]) {
+    /// 6 人の行き先。ポストは守りの間で、ほかの人は並びの所。
+    fn places(&self, foes: &[Point; PEOPLE], marks: Option<&[usize; PEOPLE]>) -> [Point; PEOPLE] {
         let homes = self.squad.goals();
-        let stays = [Some(self.holder), self.rushing()];
-        for (w, home) in homes.into_iter().enumerate() {
+        std::array::from_fn(|w| match marks {
+            Some(marks) if is_pivot(homes[w]) => {
+                // 自分を見る人は、こちらに合わせて動くので数えない。数えると、2 人で一緒にずれ続ける。
+                let rest = (0..PEOPLE).filter(|f| marks[*f] != w).map(|f| foes[f][0]);
+                amid(self.squad.at[w], homes[w], rest)
+            }
+            _ => homes[w],
+        })
+    }
+
+    /// 歩いている人を進める。ボールを持たない人は、行き先へ歩く。
+    fn walk(&mut self, dt: f64, foes: &[Point; PEOPLE], marks: Option<&[usize; PEOPLE]>) {
+        let stays = [Some(self.holder), self.rushing(), self.squad.dragged];
+        for (w, to) in self.places(foes, marks).into_iter().enumerate() {
             if self.squad.legs[w].is_none() && !stays.contains(&Some(w)) {
                 let at = &mut self.squad.at[w];
-                let m = (WALK * dt).min(between(*at, home));
-                *at = ahead(*at, heading(*at, home), m);
+                let m = (WALK * dt).min(between(*at, to));
+                // ゴールエリアの丸い所を、まっすぐ横切らない。
+                let least = out(*at).min(out(to)).min(GOAL_AREA + CLEAR);
+                *at = outside(ahead(*at, heading(*at, to), m), least);
             }
         }
         if self.shot.is_some() {
@@ -970,6 +985,17 @@ impl Shot {
         let total = self.arrives - self.release;
         let gone = ((t - self.release) / total).clamp(0.0, 1.0);
         fly(self.from, to, total, gone)
+    }
+}
+
+/// ポストが向かう所。左右の隣の守り（`foes` は、守りの横）の、真ん中。間に居続けて、どちらも離れられないようにする。
+/// 守りがボールの側へ寄れば、間も動くので、一緒に動く。片側に誰もいなければ、並びの所（`home`）。
+fn amid(p: Point, home: Point, foes: impl Iterator<Item = f64> + Clone) -> Point {
+    let left = foes.clone().filter(|x| *x < p[0]).max_by(f64::total_cmp);
+    let right = foes.filter(|x| *x >= p[0]).min_by(f64::total_cmp);
+    match (left, right) {
+        (Some(left), Some(right)) => to_court([out(home), (left + right) / 2.0]),
+        _ => home,
     }
 }
 
