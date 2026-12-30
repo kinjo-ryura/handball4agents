@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::court::{End, GOAL_AREA, HALF_GOAL, LENGTH, WIDTH};
-use crate::formation::{self, Follow, Formations, PEOPLE};
+use crate::formation::{self, Formations, PEOPLE};
 use crate::gait::jump;
 use crate::moves::{CastMove, MOST_STEPS};
 use crate::play::Point3;
@@ -147,10 +147,6 @@ pub enum Order {
     },
     /// 引っぱるのをやめる。
     Drop { side: Side },
-    /// 今の並びの、寄る割合。
-    Follow(Follow),
-    /// 今の並びの、前へ出る上限。無ければ出ない。
-    StepOut { limit: Option<f64> },
     /// すれ違ったら受け渡すかを、逆にする。
     Exchange,
 }
@@ -190,8 +186,6 @@ pub struct Six<'a> {
     pub keeper: [f64; 2],
     /// 引っぱっている人と、並びに書いた所。
     pub dragged: Option<(&'a str, [f64; 2])>,
-    pub follow: Follow,
-    pub step_out: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -379,10 +373,6 @@ impl Floor {
             Order::Swap => self.swap()?,
             Order::Drag { side, who, to } => self.drag(*side, who, *to)?,
             Order::Drop { side } => self.squad_mut(*side)?.dragged = None,
-            Order::Follow(follow) => {
-                self.defense.squad.formation_mut().follow = Some(*follow);
-            }
-            Order::StepOut { limit } => self.defense.squad.formation_mut().step_out = *limit,
             Order::Exchange => self.defense.exchange = !self.defense.exchange,
         }
         Ok(())
@@ -699,15 +689,11 @@ impl Floor {
             squad.cycling = false;
             self.drop_move(side)?;
         }
-        let spot = match (side, &self.attack) {
-            (Side::Defense, Some(rivals)) => self.defense.unpulled(w, spot, rivals),
-            _ => spot,
-        };
         // 0 を足すのは、書類に -0.0 と書かないため。
         let tenth = |v: f64| (v * 10.0).round() / 10.0 + 0.0;
         let spot = [
             tenth(spot[0].clamp(GOAL_AREA, LENGTH / 2.0)),
-            tenth(spot[1].clamp(-half, half)),
+            tenth(spot[1]),
         ];
         // 角へ寄せすぎると、丸めた値がコートの外になる。
         if spot[1].abs() - HALF_GOAL > spot[0] {
@@ -938,8 +924,6 @@ fn six<'a>(end: End, squad: &'a Squad, keeper: &Keeper) -> Six<'a> {
             .collect(),
         keeper: on_court(end, keeper.at),
         dragged: squad.dragged.map(|w| (name(w), spots[squad.place[w]])),
-        follow: formation.follow.unwrap_or_default(),
-        step_out: formation.step_out,
     }
 }
 
@@ -1118,8 +1102,8 @@ mod tests {
     use crate::rebound::{Path, Surface};
     use crate::{moves, play, play_scene};
 
-    /// 跳んだ守りの胴に当たったボールが、誰にも触れずに、打った側が守るゴールラインの `x` へ転がった後まで。
-    fn rolled_to_the_far_line(x: f64) -> (Floor, Dots) {
+    /// 中央の人が跳んで打ち、前の守りも跳んだ所まで。
+    fn blocking() -> Floor {
         let read = |text| formation::parse(text).unwrap();
         let defense = read(include_str!("../../formations/defense.json"));
         let attack = read(include_str!("../../formations/attack.json"));
@@ -1147,6 +1131,13 @@ mod tests {
             floor.advance(TICK);
             assert!(floor.clock < limit, "打たない");
         }
+        floor
+    }
+
+    /// 跳んだ守りの胴に当たったボールが、誰にも触れずに、打った側が守るゴールラインの `x` へ転がった後まで。
+    fn rolled_to_the_far_line(x: f64) -> (Floor, Dots) {
+        let mut floor = blocking();
+        let limit = floor.clock + LONGEST;
         let shot = floor.attack.as_mut().unwrap().shot.as_mut().unwrap();
         assert!(shot.block.is_some() && shot.off.is_none());
         let p = shot.ball(shot.t);
@@ -1186,6 +1177,27 @@ mod tests {
             let key = outcome["question"]["key"].as_str().unwrap();
             assert!(key.ends_with(".gains_advantage"), "{outcome}");
             play.judgments.insert(key.into(), false.into());
+        }
+    }
+
+    /// 跳んでいる守りは、引っぱっても、シュートの当たる所から離れない。ほかの人は、指の下へ来る。
+    #[test]
+    fn a_jumping_guard_cannot_be_dragged_away() {
+        let floor = blocking();
+        let shot = floor.attack.as_ref().unwrap().shot.as_ref().unwrap();
+        let by = shot.block.unwrap().by;
+        for w in 0..PEOPLE {
+            let mut floor = floor.clone();
+            let was = floor.defense.squad.shown[w];
+            let to = [was[0], was[1] + 3.0];
+            let who = floor.defense.squad.who[w].clone();
+            let (side, to) = (Side::Defense, on_court(floor.end, to));
+            floor.order(&Order::Drag { side, who, to }).unwrap();
+            floor.step(TICK);
+            let squad = &floor.defense.squad;
+            assert_eq!(squad.dragged, Some(w));
+            let moved = between(was, squad.shown[w]);
+            assert_eq!(moved < 0.5, w == by, "{w}: {moved:.1} m");
         }
     }
 

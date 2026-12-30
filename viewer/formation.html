@@ -89,15 +89,6 @@ for (const transform of halves) {
 if (teams[1]) el(svg, 'circle', { cx: 20, cy: 10, r: 2, ...red });
 
 const COLORS = ['#1f6fd1', '#d2661c'];
-const slider = (parent, text, range, oninput) => {
-  const label = document.createElement('label');
-  const input = Object.assign(document.createElement('input'), { type: 'range', ...range });
-  const value = document.createElement('output');
-  input.oninput = () => oninput(Number(input.value));
-  label.append(`${text} `, input, value);
-  parent.append(label);
-  return { input, value };
-};
 const only = (screen, e) => { e.classList.add(`${screen}-only`); return e; };
 const line = (l, a, b) => {
   const [[x1, y1], [x2, y2]] = [a, b].map(flipped);
@@ -210,33 +201,19 @@ function ballAndLines(layer) {
   };
 }
 
-// 守りだけの、寄り方を直すつまみと、見る相手への線。
+// 守りだけの、受け渡しと、見る相手への線。
 function watchers() {
   const lines = view.watching.map(() => el(watch, 'line', { 'stroke-width': 0.08 }));
-  const ways = choice(items, '守りの寄り方', true);
-  only('dots', ways.b);
-  const pulls = [['mark', '自分の相手へ横'], ['cover', '隣の相手へ横']].map(([k, text]) => [k, slider(ways.panel, text, { min: 0, max: 1, step: 0.05 }, (side) => {
-    order({ do: 'follow', ...view.defense.follow, [k]: { ...view.defense.follow[k], side } });
-  })]);
-  const stepOut = slider(ways.panel, '前へ出る上限', { min: 6, max: 11, step: 0.5 }, (m) => {
-    order({ do: 'step_out', limit: m > 6 ? m : null });
-  });
-  const swap = button(ways.panel, 'すれ違ったら受け渡す', () => order({ do: 'exchange' }));
+  const swap = item(items, '相手の受け渡し', () => order({ do: 'exchange' }));
+  only('dots', swap.b);
   return () => {
-    const { people, follow, step_out: limit } = view.defense;
-    const at = Object.fromEntries([...people, ...view.attack.people]);
+    const at = Object.fromEntries([...view.defense.people, ...view.attack.people]);
     view.watching.forEach(({ by, whom, pivot }, n) => {
       line(lines[n], at[by], at[whom]);
       lines[n].setAttribute('stroke', pivot ? '#b0318f' : '#2f8f5b');
     });
-    for (const [k, { input, value }] of pulls) {
-      input.value = follow[k].side;
-      value.textContent = `${Math.round(follow[k].side * 100)}%`;
-    }
-    stepOut.input.value = limit ?? 6;
-    stepOut.value.textContent = limit ? `${limit} m` : '出ない';
-    swap.ariaPressed = view.exchange;
-    ways.show([...pulls.map(([, { value }]) => value.textContent), limit ? `${limit}m` : '–'].join(' '));
+    swap.show(view.exchange ? 'する' : 'しない');
+    swap.b.ariaPressed = view.exchange;
   };
 }
 

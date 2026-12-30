@@ -26,45 +26,11 @@ pub struct Formations {
 #[serde(deny_unknown_fields)]
 pub struct Formation {
     pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub follow: Option<Follow>,
-    /// 見る相手がボールを持ったとき、前へ出る上限（ゴールからの距離）。書かなければ出ない。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step_out: Option<f64>,
-    /// 守る人から、見る相手。書かなければ、近い相手と組む。
+    /// 守りだけ。守る人から、離れずにつく相手（マンツーマン）。書かなければ、近い相手と組み、ボールの側へ寄る。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marks: Option<BTreeMap<String, String>>,
     /// 人の名前から、`[ゴールからの距離, 横]`。同じ名前は、並びが変わっても同じ人。
     pub spots: BTreeMap<String, [f64; 2]>,
-}
-
-/// 守る人が考慮するものごとの、寄る割合。`spots` から、上から順に寄せる。
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct Follow {
-    /// 見る相手とゴールの中央を結ぶ線の上へ。
-    pub mark: Pull,
-    /// ボール側の隣の人が見る相手の、同じ線の上へ。ボールを持つ人を見る人だけは、自分の相手へ。
-    pub cover: Pull,
-}
-
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Pull {
-    pub side: f64,
-    pub out: f64,
-}
-
-impl Follow {
-    fn check(&self) -> Result<(), String> {
-        let all = [self.mark, self.cover];
-        for (axis, parts) in [("横", all.map(|p| p.side)), ("前", all.map(|p| p.out))] {
-            if !parts.iter().all(|v| (0.0..=1.0).contains(v)) {
-                return Err(format!("寄る割合は 0〜1: {axis} {parts:?}"));
-            }
-        }
-        Ok(())
-    }
 }
 
 /// 守りの並びが、この攻めを相手にできるか。
@@ -72,13 +38,9 @@ pub fn check_against(defense: &Formations, attack: &Formations) -> Result<(), St
     if attack.attack_as.is_some() {
         return Err("攻めるときの名前を書くのは守りだけです（守り、攻めの順に渡す）".into());
     }
-    if let Some(f) = attack
-        .formations
-        .iter()
-        .find(|f| f.follow.is_some() || f.step_out.is_some())
-    {
+    if let Some(f) = attack.formations.iter().find(|f| f.marks.is_some()) {
         return Err(format!(
-            "{}: 相手に寄る・前へ出るのは守りだけです（守り、攻めの順に渡す）",
+            "{}: 相手につくのは守りだけです（守り、攻めの順に渡す）",
             f.name
         ));
     }
@@ -139,17 +101,6 @@ impl Formations {
         };
         let rows = self.formations.iter().map(|f| {
             let mut row = format!("    {{\"name\": {}, ", quoted(&f.name));
-            if let Some(Follow { mark, cover }) = f.follow {
-                let pull = |p: Pull| format!("{{\"side\": {:?}, \"out\": {:?}}}", p.side, p.out);
-                row += &format!(
-                    "\"follow\": {{\"mark\": {}, \"cover\": {}}}, ",
-                    pull(mark),
-                    pull(cover)
-                );
-            }
-            if let Some(limit) = f.step_out {
-                row += &format!("\"step_out\": {limit:?}, ");
-            }
             if let Some(marks) = &f.marks {
                 row += &format!("\"marks\": {}, ", each(&|w| quoted(&marks[w])));
             }
@@ -176,21 +127,10 @@ impl Formation {
         if self.spots.len() != PEOPLE {
             return Err(format!("{PEOPLE} 人を書く: {} 人", self.spots.len()));
         }
-        if let Some(follow) = &self.follow {
-            follow.check()?;
-        }
-        if let Some(limit) = self.step_out
-            && !(GOAL_AREA..=HALF_LENGTH).contains(&limit)
-        {
-            return Err(format!(
-                "前へ出る上限は {GOAL_AREA}〜{HALF_LENGTH} m: {limit}"
-            ));
-        }
         if let Some(marks) = &self.marks {
             let whom: BTreeSet<_> = marks.values().collect();
-            if self.follow.is_none() || !marks.keys().eq(self.spots.keys()) || whom.len() != PEOPLE
-            {
-                return Err("見る相手は、寄る割合と一緒に、全員に 1 人ずつ違う人を書く".into());
+            if !marks.keys().eq(self.spots.keys()) || whom.len() != PEOPLE {
+                return Err("見る相手は、全員に 1 人ずつ違う人を書く".into());
             }
         }
         for (who, &[out, side]) in &self.spots {

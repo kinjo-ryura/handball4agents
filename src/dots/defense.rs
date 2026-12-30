@@ -1,18 +1,18 @@
-//! 守る 6 人: 誰を見るか・相手とボールへの寄り・前へ出る・受け渡し。
+//! 守る 6 人: 誰を見るか・どこに立つか・受け渡し。
 
 use std::array::from_fn;
 
-use super::attack::Attack;
-use super::hold::GRIP;
+use super::attack::{Attack, PASS};
+use super::hold::{GRIP, REACH};
 use super::loose::{CLEAR, outside};
 use super::place::{
-    Point, ahead, between, dot, guard_spot, heading, is_pivot, is_wide, length, lerp, out,
-    to_court, to_spot,
+    Point, ahead, between, dot, entry, guard_spot, heading, is_pivot, length, out, to_court,
 };
 use super::restart::{BACK, STROLL, give_way};
-use super::squad::{DASH, RUN, Rush, Squad};
-use crate::court::{GOAL_AREA, HALF_GOAL, WIDTH};
-use crate::formation::{Follow, Formations, PEOPLE, Pull};
+use super::squad::{RUN, Rush, Squad};
+use crate::court::GOAL_AREA;
+use crate::formation::{Formations, PEOPLE};
+use crate::gait::PASS_OPEN;
 
 /// パスを出す人が腰と胸を開き切ったのを見てから、動き出すまで（秒。仮の値。キーパーの 0.21 秒と跳ぶ守りの 0.23 秒にそろえた）。
 const AFTER: f64 = 0.2;
@@ -20,10 +20,6 @@ const AFTER: f64 = 0.2;
 const CATCH_UP: f64 = 3.0;
 /// 一番強い踏み出し（m/秒²。シュートの前に、一番近い守りが出した最大の、実測の中央値）。
 const PUSH: f64 = 5.4;
-/// ゴールからこれより遠い相手は、まだ打てない（m。仮の値）。
-const TOO_FAR: f64 = 13.0;
-/// 並びを切り替えたとき、寄る割合が 0 から 1 まで変わる時間（秒。仮の値）。
-const SETTLE: f64 = 1.5;
 /// ぶつかった 2 人の、体の中心どうしの間（m）。これより近くには入れない
 /// （打つ人と守る人が一番近づいたときの実測で、近い方から 4 分の 1）。
 const BODY: f64 = 0.4;
@@ -33,8 +29,6 @@ const SQUEEZE: usize = 8;
 #[derive(Clone)]
 pub struct Defense {
     pub squad: Squad,
-    /// 今の寄る割合。並びを切り替えても、少しずつ変える。
-    pull: Follow,
     /// 直前の行き先。
     aims: [Point; PEOPLE],
     pairs: Option<Pairs>,
@@ -69,18 +63,10 @@ struct Pairs {
     line: [usize; PEOPLE],
 }
 
-/// 寄った後の所。
-struct Pulled {
-    spot: [f64; 2],
-    /// ボールを持つ人の前へ出ているか。
-    stepped: bool,
-}
-
 impl Defense {
     pub fn new(data: Formations) -> Self {
         let squad = Squad::new(data);
         Defense {
-            pull: squad.formation().follow.unwrap_or_default(),
             aims: squad.at,
             squad,
             pairs: None,
@@ -91,10 +77,6 @@ impl Defense {
     /// 攻守が入れ替わったので、次に見るときに組み直す。
     pub fn forget_pairs(&mut self) {
         self.pairs = None;
-    }
-
-    pub fn follow(&self) -> Follow {
-        self.squad.formation().follow.unwrap_or_default()
     }
 
     /// 守る人ごとの、見る相手。組と並び順は、攻めが向かう先（`at`）で決める。
@@ -126,24 +108,10 @@ impl Defense {
             self.squad.go(next);
         }
         let Some(rivals) = rivals else {
-            self.squad.head_for(self.squad.at, 2.0 * DASH, dt);
+            self.squad.catch_up(dt);
             return;
         };
-        let wanted = self.follow();
-        for (now, to) in [
-            (&mut self.pull.mark, wanted.mark),
-            (&mut self.pull.cover, wanted.cover),
-        ] {
-            let most = dt / SETTLE;
-            now.side += (to.side - now.side).clamp(-most, most);
-            now.out += (to.out - now.out).clamp(-most, most);
-        }
-        let spots = self.squad.at.map(to_spot);
-        let mut goals = self.pulled(&spots, self.pull, rivals).map(|p| {
-            let [out, side] = p.spot;
-            let wide = (out + HALF_GOAL).min(WIDTH / 2.0);
-            to_court([out, side.clamp(-wide, wide)])
-        });
+        let mut goals = self.places(rivals);
         let foe = rivals.squad.shown[rivals.holder];
         match duty {
             Duty::Guard | Duty::KeepOut => {}
@@ -166,10 +134,24 @@ impl Defense {
                 });
             }
         }
-        // 跳ぶ人は、シュートが終わるまで、その場から動かない。
+        // 跳ぶ人は、シュートが終わるまで、その場から動かない。引っぱっている人は、指の下にいる。
+        // 引っぱっても、跳んだ体とつかんだ手は離れず、相手のスローから離れる間と、戻る間は、そちらが先。
         let jumper = rivals.shot.as_ref().and_then(|s| s.block).map(|b| b.by);
-        if let Some(by) = jumper {
-            goals[by] = self.squad.shown[by];
+        let dragged = self.squad.dragged.filter(|w| {
+            let free = match duty {
+                Duty::Guard => true,
+                Duty::Hold(by) => by != *w,
+                _ => false,
+            };
+            free && jumper != Some(*w) && !self.squad.crossing[*w]
+        });
+        if let Some(w) = dragged {
+            self.squad.shown[w] = self.squad.at[w];
+        }
+        for w in [jumper, dragged].into_iter().flatten() {
+            goals[w] = self.squad.shown[w];
+            self.aims[w] = goals[w];
+            self.squad.rush[w] = Rush::default();
         }
         let drift = from_fn(|w| from_fn(|i| (goals[w][i] - self.aims[w][i]) / dt));
         self.aims = goals;
@@ -178,16 +160,12 @@ impl Defense {
             let keep_out = matches!(duty, Duty::KeepOut);
             self.squad.cross(goals, keep_out, None, dt);
         }
-        // 並びの切り替えとドラッグには、遅れないよう速く追う。
-        if self.squad.moving() || self.squad.dragged.is_some() {
-            self.squad.head_for(goals, 2.0 * RUN, dt);
-            self.stand();
-        } else if dt > 0.0 {
+        if dt > 0.0 {
             let top = match duty {
                 Duty::StepBack(_) => STROLL.top,
                 _ => RUN,
             };
-            self.slide(goals, drift, jumper, top, dt);
+            self.slide(goals, drift, top, dt);
         }
         let ran = self.squad.shown;
         // ボールを持つ人とぶつかったら、守る人が押される。戻る途中の人は、よけたことにする。
@@ -218,23 +196,12 @@ impl Defense {
 
     /// 相手が走れば合わせて走り、離れているほど強く踏み出す。`drift` は、行き先が動く速さ。
     /// 見る相手が替わると `drift` は一瞬だけ跳ね上がるが、踏み出しに上限があるので効かない。
-    fn slide(
-        &mut self,
-        goals: [Point; PEOPLE],
-        drift: [Point; PEOPLE],
-        jumper: Option<usize>,
-        top: f64,
-        dt: f64,
-    ) {
+    fn slide(&mut self, goals: [Point; PEOPLE], drift: [Point; PEOPLE], top: f64, dt: f64) {
         for w in 0..PEOPLE {
             if self.squad.crossing[w] {
                 continue;
             }
             let (shown, rush) = (&mut self.squad.shown[w], &mut self.squad.rush[w]);
-            if jumper == Some(w) {
-                *rush = Rush::default();
-                continue;
-            }
             let push: Point = from_fn(|i| {
                 let (gap, slower) = (goals[w][i] - shown[i], drift[w][i] - rush.v[i]);
                 CATCH_UP * CATCH_UP * gap + 2.0 * CATCH_UP * slower
@@ -255,36 +222,9 @@ impl Defense {
         }
     }
 
-    /// `w` を `spot` へ引っぱったとき、並びに書く所。
-    /// 見えている所は寄った後なので、寄る前の所へ戻す。寄りきる向きと、前へ出ている間の深さは動かせない。
-    pub fn unpulled(&mut self, w: usize, spot: [f64; 2], rivals: &Attack) -> [f64; 2] {
-        let (spots, follow) = (self.squad.spots(), self.follow());
-        let now = &self.pulled(&spots, follow, rivals)[w];
-        let free = |a: f64, b: f64| (1.0 - a) * (1.0 - b);
-        let base = |i: usize, free: f64, fixed: bool| {
-            if free < 0.05 || fixed {
-                spots[w][i]
-            } else {
-                spots[w][i] + (spot[i] - now.spot[i]) / free
-            }
-        };
-        [
-            base(0, free(follow.mark.out, follow.cover.out), now.stepped),
-            base(1, free(follow.mark.side, follow.cover.side), false),
-        ]
-    }
-
-    /// `spots` から、相手とボールに合わせて寄った後の所。横は、その人が立つ深さで見た線の上へ寄せる。
-    ///
-    /// 考慮するものを足すときは、書類の `follow` と、ここに足す。
-    fn pulled(
-        &mut self,
-        spots: &[[f64; 2]; PEOPLE],
-        follow: Follow,
-        rivals: &Attack,
-    ) -> [Pulled; PEOPLE] {
+    /// 6 人の行き先。自分の相手に間に合う範囲で、一番危ない所（ボールを持つ人を止める所）へ寄る。
+    fn places(&mut self, rivals: &Attack) -> [Point; PEOPLE] {
         let marks = self.marks(rivals);
-        let step_out = self.squad.formation().step_out;
         let squad = &rivals.squad;
         // 走っている間は、着く所を見る。今いる所を見ると、行き先が動いて、戻る道が曲がる。
         let seen = if squad.still_crossing() {
@@ -292,67 +232,71 @@ impl Defense {
         } else {
             &squad.shown
         };
-        // 見る相手の横の順に並べ、ボール側の隣の人の相手を、代わりに見る。ボールを持つ人を見る人は、自分の相手のまま。
-        let mut line: [usize; PEOPLE] = from_fn(|w| w);
-        line.sort_by(|a, b| squad.at[marks[*b]][0].total_cmp(&squad.at[marks[*a]][0]));
-        let order = |w: usize| line.iter().position(|l| *l == w).expect("全員いる");
+        if self.squad.formation().marks.is_some() {
+            return marks.map(|m| guard_spot(seen[m], f64::INFINITY));
+        }
         let ball = match &rivals.throw {
             Some(throw) if throw.since >= AFTER => throw.to,
             _ => rivals.holder,
         };
-        let on = marks.iter().position(|m| *m == ball);
-        let on = order(on.expect("全員が見られている"));
-        from_fn(|w| {
-            let i = order(w);
-            let beside = match i.cmp(&on) {
-                std::cmp::Ordering::Less => i + 1,
-                std::cmp::Ordering::Equal => i,
-                std::cmp::Ordering::Greater => i - 1,
-            };
-            // ボールへ寄るのは、戻ってから。戻る途中に寄せると、パスのたびに行き先が動いて、着かない。
-            let back = !self.squad.crossing[w];
-            // 上から順に寄せる。自分の相手へ寄った所から、隣の相手へ寄る。
-            let targets = [
-                (seen[marks[w]], follow.mark),
-                (
-                    seen[marks[line[beside]]],
-                    if back { follow.cover } else { Pull::default() },
-                ),
-            ];
-            let pull = |from: f64, axis: usize, depth: f64, share: fn(Pull) -> f64| {
-                targets.iter().fold(from, |v, (rival, pull)| {
-                    lerp(v, guard_spot(*rival, depth)[axis], share(*pull))
-                })
-            };
-            let base = pull(spots[w][0], 0, f64::INFINITY, |p| p.out);
-            // 持つ人を見る人だけが前へ出て、次の人へ投げる構えを見たら戻る。
-            let deep = match step_out {
-                Some(limit) if i == on && back => {
-                    step_out_to(seen[marks[w]], base, limit, squad.shown[marks[w]])
-                }
-                _ => base,
-            };
-            Pulled {
-                spot: [deep, pull(spots[w][1], 1, deep, |p| p.side)],
-                stepped: deep > base,
+        // 構えを見て動き出してから、ボールが `p` へ届くまでに走れる長さ。
+        // 戻る途中の人は 0 にする。パスのたびに行き先が動くと、着かない。
+        let in_time = |w: usize, p: Point| {
+            let time = PASS_OPEN - AFTER + between(seen[ball], p) / PASS;
+            if self.squad.crossing[w] {
+                0.0
+            } else {
+                reach(time)
             }
+        };
+        let rows = rows(&self.squad.spots());
+        // 自分の相手を止める所。背後へパスが出ても、戻って手が届くだけ、前へ出る。
+        let stops: [Point; PEOPLE] = from_fn(|w| {
+            let rival = entry(seen[marks[w]]);
+            // 後ろの列の味方の手が届く所は、任せる。
+            let behind = GOAL_AREA + CLEAR + REACH * rows[w] as f64;
+            let back = in_time(w, guard_spot(rival, behind));
+            guard_spot(rival, behind + REACH + back)
+        });
+        let on = marks.iter().position(|m| *m == ball);
+        let danger = stops[on.expect("全員が見られている")];
+        from_fn(|w| {
+            // ボールを持つ人を見る味方の手が届く所は、任せる。
+            let far = (between(stops[w], danger) - REACH).max(0.0);
+            let near = in_time(w, seen[marks[w]]).min(far);
+            let goal = ahead(stops[w], heading(stops[w], danger), near);
+            outside(goal, GOAL_AREA + CLEAR)
         })
     }
+}
+
+/// `time` 秒で、止まった所から走って、そこに止まるまでに進める長さ（m）。
+fn reach(time: f64) -> f64 {
+    let rush = RUN / PUSH;
+    if time < 2.0 * rush {
+        PUSH * time * time / 4.0
+    } else {
+        RUN * (time - rush)
+    }
+}
+
+/// 後ろから何列目か。0 が、6m ラインの前の列。
+fn rows(spots: &[[f64; 2]; PEOPLE]) -> [usize; PEOPLE] {
+    let mut deep = spots.map(|s| s[0]);
+    deep.sort_by(f64::total_cmp);
+    let mut lines: Vec<f64> = vec![];
+    for d in deep {
+        if lines.last().is_none_or(|l| d > l + REACH) {
+            lines.push(d);
+        }
+    }
+    spots.map(|s| lines.partition_point(|l| *l <= s[0]) - 1)
 }
 
 /// 向きはそのままで、長さを `most` までにする。
 fn within(v: Point, most: f64) -> Point {
     let part = (most / length(v)).min(1.0);
     v.map(|v| v * part)
-}
-
-/// ロングシュートを打たせないために前へ出る人が立つ深さ。相手の手前 GUARD か、`limit` まで。
-/// 6m ラインのすぐ前のポストには、手前に出る所が無いので出ない。角度の無いサイドには出ない。
-fn step_out_to(rival: Point, depth: f64, limit: f64, now: Point) -> f64 {
-    if is_wide(rival) || out(now) > TOO_FAR {
-        return depth;
-    }
-    depth.max(limit.min(guard_spot(rival, f64::INFINITY)[0]))
 }
 
 impl Pairs {

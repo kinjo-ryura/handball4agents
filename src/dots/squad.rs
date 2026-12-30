@@ -209,12 +209,12 @@ impl Squad {
         (self.rest > PAUSE).then(|| (self.current + 1) % self.data.formations.len())
     }
 
-    /// 行き先が変わっても飛ばないよう、今いる所から `speed` でまっすぐ向かう。
-    pub fn head_for(&mut self, goals: [Point; PEOPLE], speed: f64, dt: f64) {
-        for (w, (shown, goal)) in self.shown.iter_mut().zip(goals).enumerate() {
-            let long = between(*shown, goal);
+    /// 道のりの上の所（`at`）が飛んでも、今いる所からまっすぐ追いつく。
+    pub fn catch_up(&mut self, dt: f64) {
+        for (w, (shown, at)) in self.shown.iter_mut().zip(self.at).enumerate() {
+            let long = between(*shown, at);
             if !self.crossing[w] && long > 0.0 {
-                *shown = mix(*shown, goal, (speed * dt / long).min(1.0));
+                *shown = mix(*shown, at, (2.0 * DASH * dt / long).min(1.0));
             }
         }
     }
