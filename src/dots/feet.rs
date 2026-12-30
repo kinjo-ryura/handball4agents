@@ -7,7 +7,7 @@ use crate::gait::beat;
 use crate::play::Side;
 
 /// これより遅ければ、立ち止まっている（m/秒）。棒人形の足（src/steps.rs）と同じ。
-const STILL: f64 = 0.4;
+pub const STILL: f64 = 0.4;
 /// 横へ動き出したとみなす、速さのうちの横の割合。
 const SIDEWAYS: f64 = 0.2;
 

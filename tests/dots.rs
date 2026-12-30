@@ -40,6 +40,22 @@ fn floor() -> Floor {
     Floor::new(vec![defense, attack], moves).unwrap()
 }
 
+/// バックが、前へ出た守りのすぐ前に立つ図。走り込む長さが無く、つかまれることがある。
+fn close() -> Floor {
+    let (defense, _, moves) = read();
+    let near = ATTACK
+        .replace("[12.9,", "[10.4,")
+        .replace("[13.4,", "[10.4,");
+    Floor::new(vec![defense, formation::parse(&near).unwrap()], moves).unwrap()
+}
+
+/// `by` の相手の、キーパーを除く 6 人の動き。
+fn foes(dots: &Dots, by: Person) -> impl Iterator<Item = &Vec<[f64; 2]>> {
+    let people = dots.people.iter();
+    let foes = people.filter(move |(p, _)| p.team != by.team && p.id != Id::Player(1));
+    foes.map(|(_, path)| path)
+}
+
 fn order(value: Value) -> Order {
     serde_json::from_value(value).unwrap()
 }
@@ -880,6 +896,65 @@ fn defenders_stay_out_of_the_holder() {
     }
 }
 
+/// サイドが打つ動きでも、守りを離すために下がって、コートの外へ出ない。
+#[test]
+fn a_marked_wing_stays_on_the_court() {
+    let (defense, attack, _) = read();
+    let mut data: Value = serde_json::from_str(MOVES).unwrap();
+    let wings = [("LW", "LB"), ("RW", "RB")];
+    data["moves"][1]["casts"] = wings
+        .map(|(wing, back)| json!({"name": wing, "who": {"出す": back, "打つ": wing}}))
+        .into();
+    let moves = moves::cast_all(&moves::parse(&data.to_string()).unwrap(), &attack).unwrap();
+    let mut warm = Floor::new(vec![defense, attack], moves).unwrap();
+    warm.foresee(&Order::Circulate).unwrap();
+    warm.foresee(&formation_of("defense", "マンツーマン"))
+        .unwrap();
+    for (wing, _) in wings {
+        let name = format!("すぐ打つ（{wing}）");
+        let dots = warm.clone().foresee(&move_of(&name)).unwrap();
+        let who = Person {
+            team: dots.attack,
+            id: Id::Player(number(&wing.to_string())),
+        };
+        let inside = |p: &[f64; 2]| (0.3..19.7).contains(&p[1]);
+        assert!(dots.people[&who].iter().all(inside), "{name}");
+    }
+}
+
+/// 守りを離し始めたら、次の動きを選んでも、打ってから始まる。
+#[test]
+fn a_move_chosen_while_shaking_waits_for_the_shot() {
+    let mut floor = floor();
+    floor.foresee(&Order::Circulate).unwrap();
+    floor
+        .foresee(&formation_of("defense", "マンツーマン"))
+        .unwrap();
+    // 歩数があると、放した後に歩いて戻る。
+    floor.foresee(&Order::Paces { steps: 0 }).unwrap();
+    floor.order(&move_of("すぐ打つ（左バック）")).unwrap();
+    let by = Person {
+        team: floor.recent().unwrap().attack,
+        id: Id::Player(3),
+    };
+    let far = |floor: &Floor| {
+        let dots = floor.recent().unwrap();
+        from_goal(*dots.people[&by].last().unwrap(), dots.goal)
+    };
+    let start = far(&floor);
+    while far(&floor) < start + 0.3 {
+        floor.step(TICK);
+    }
+    assert!(floor.recent().unwrap().shots.is_empty());
+    floor.order(&move_of("すぐ打つ（右バック）")).unwrap();
+    // 直前の動きに出るのは、入ったボールをキーパーが拾ってから。
+    for _ in 0..(5.0 / TICK) as u32 {
+        floor.step(TICK);
+    }
+    let shots = floor.recent().unwrap().shots;
+    assert!(shots.len() == 1 && shots[0].by == by, "{shots:?}");
+}
+
 /// 打つ人の踏み切る足が着く前に、守りの手が届けば、つかんで止める。足が先に着けば、打てる。
 /// 止めた後は、つかまれた人が味方へ渡し、その人がフリースローを投げる。そのとき、味方は 9 m ラインの外、
 /// 相手は 3 m 離れるか、自分のゴールエリアラインのすぐ外にいる。
@@ -887,22 +962,22 @@ fn defenders_stay_out_of_the_holder() {
 fn a_hand_before_the_plant_stops_the_shooter() {
     let (defense, _, moves) = read();
     let (mut stopped, mut shot) = (0, 0);
-    for (m, name) in moves
-        .iter()
-        .flat_map(|m| names(&defense).into_iter().map(move |name| (m, name)))
-    {
-        let mut floor = floor();
+    let names = names(&defense);
+    let warm = [floor(), close()].into_iter().flat_map(|mut floor| {
         floor.foresee(&Order::Circulate).unwrap();
-        floor.foresee(&formation_of("defense", name)).unwrap();
+        names.iter().map(move |name| {
+            let mut warm = floor.clone();
+            warm.foresee(&formation_of("defense", name)).unwrap();
+            warm
+        })
+    });
+    let every = warm.flat_map(|warm| moves.iter().map(move |m| (warm.clone(), m)));
+    for (mut floor, m) in every {
         let dots = floor.foresee(&move_of(&m.name)).unwrap();
         let at = &dots.title;
         let n = |t: f64| (t / dots.every) as usize;
-        let foes = |by: Person| {
-            let people = dots.people.iter();
-            people.filter(move |(p, _)| p.team != by.team && p.id != Id::Player(1))
-        };
         let near = |on: Person, t: f64| {
-            let gaps = foes(on).map(|(_, path)| between(path[n(t)], dots.people[&on][n(t)]));
+            let gaps = foes(&dots, on).map(|path| between(path[n(t)], dots.people[&on][n(t)]));
             gaps.fold(f64::MAX, f64::min)
         };
         let caught = |until: f64| dots.passes.iter().rfind(|p| p.catch < until).unwrap().catch;
@@ -916,6 +991,9 @@ fn a_hand_before_the_plant_stops_the_shooter() {
                 t += dots.every;
             }
             shot += 1;
+        }
+        if dots.fouls.is_empty() {
+            continue;
         }
         let (_, events, _) = sticks(&dots);
         for f in &dots.fouls {
@@ -953,12 +1031,57 @@ fn a_hand_before_the_plant_stops_the_shooter() {
     assert!(stopped > 5 && shot > 5, "{stopped} と {shot}");
 }
 
-/// 跳んで打つ人は、投げる手と反対の足で踏み切る。すぐ後ろに守りがつくマンツーマンでは、その足が間に合わずに、
-/// つかまれることもある。
+/// 守りに 1 m でつかれていても、ボールが来る前に、ゴールから離れて守りを誘い出し、切り返して抜いてから受けるので、打てる。
+#[test]
+fn a_marked_shooter_shakes_off_the_marker() {
+    let (.., moves) = read();
+    let mut shots = 0;
+    for m in moves.iter().filter(|m| m.steps.len() == 1) {
+        let mut floor = floor();
+        floor.foresee(&Order::Circulate).unwrap();
+        floor
+            .foresee(&formation_of("defense", "マンツーマン"))
+            .unwrap();
+        let dots = floor.foresee(&move_of(&m.name)).unwrap();
+        let (at, shot) = (&dots.title, &dots.shots[0]);
+        assert!(dots.fouls.iter().all(|f| f.at > shot.release), "{at}");
+        let n = |t: f64| (t / dots.every) as usize;
+        let last = dots.passes.iter().rposition(|p| p.catch < shot.release);
+        let last = last.unwrap();
+        // 図は、出す人が受けた所から始まる。
+        let given = last.checked_sub(1).map_or(0.0, |n| dots.passes[n].catch);
+        let caught = dots.passes[last].catch;
+        let shooter = &dots.people[&shot.by];
+        let foes: Vec<_> = foes(&dots, shot.by).collect();
+        let gap = |path: &[[f64; 2]], t: f64| between(path[n(t)], shooter[n(t)]);
+        let marker = foes
+            .iter()
+            .min_by(|a, b| gap(a, given).total_cmp(&gap(b, given)));
+        let marker = marker.unwrap();
+        assert!(gap(marker, given) < 1.1, "{at}");
+        // 守りも、つられて前へ出る。
+        for (path, least) in [(shooter, 0.5), (*marker, 0.3)] {
+            let far = |p: [f64; 2]| from_goal(p, dots.goal);
+            let most = path[n(given)..n(caught)].iter().map(|p| far(*p));
+            let drawn = most.fold(0.0, f64::max) - far(path[n(given)]);
+            assert!(drawn > least, "{at}: {drawn:.2} m");
+        }
+        for path in &foes {
+            assert!(gap(path, caught) > 1.5, "{at}: {:.2} m", gap(path, caught));
+        }
+        let ahead =
+            from_goal(marker[n(caught)], dots.goal) - from_goal(shooter[n(caught)], dots.goal);
+        assert!(ahead > 0.0, "{at}: 守りがまだ {ahead:.2} m 前にいる");
+        assert!(caught - given < 3.5, "{at}: {:.2} 秒", caught - given);
+        shots += 1;
+    }
+    assert_eq!(shots, 4);
+}
+
+/// 跳んで打つ人は、投げる手と反対の足で踏み切る。
 #[test]
 fn a_shooter_waits_for_the_take_off_foot() {
     let (.., moves) = read();
-    let mut stopped = 0;
     for name in ["6-0", "5-1", "3-2-1", "3-3", "マンツーマン"] {
         let mut jumped = 0;
         for m in &moves {
@@ -973,7 +1096,6 @@ fn a_shooter_waits_for_the_take_off_foot() {
                 if let Some(foul) = dots.fouls.first()
                     && shot.is_none_or(|s| foul.at < s.release)
                 {
-                    stopped += 1;
                     continue;
                 }
                 let shot = shot.unwrap();
@@ -998,7 +1120,6 @@ fn a_shooter_waits_for_the_take_off_foot() {
         }
         assert!(jumped > 3, "{name}: {jumped}");
     }
-    assert!(stopped > 3, "{stopped}");
 }
 
 /// 守りは、パスを出す人が構えた少し後、ボールが出る前に、急に速くならずに動き出す。

@@ -3,14 +3,17 @@
 use serde::{Deserialize, Serialize};
 
 use super::block::Block;
-use super::feet::Feet;
+use super::defense::AFTER;
+use super::feet::{Feet, STILL};
 use super::hold::{Hold, REACH};
 use super::loose::{CLEAR, Loose, outside};
 use super::place::{
-    GUARD, Point, ahead, between, dot, flip, from_line, heading, is_pivot, is_wide, length, mix,
-    nearest, out, sign, to_court, toward, turn,
+    BESIDE, GUARD, Point, ahead, between, dot, flip, from_line, heading, is_pivot, is_wide, length,
+    mix, nearest, out, sign, to_court, toward, turn,
 };
-use super::squad::{DASH, Gait, Leg, RUN_IN, Rush, SPEED_UP, STOP, Squad, rushed};
+use super::squad::{
+    DASH, Gait, Leg, Pace, RUN_IN, Rush, SHARP, SPEED_UP, STOP, Squad, rushed, stops_inside,
+};
 use crate::court::{GOAL_AREA, HALF_GOAL};
 use crate::formation::{Formations, PEOPLE};
 use crate::gait::{CADENCE, PASS_OPEN, beat, jump, stride};
@@ -33,8 +36,14 @@ pub const IN_REACH: f64 = 2.0;
 /// 場所を入れ替わる相手の後ろを回るとき、まっすぐの道から一番離れる所（m。仮の値）。
 const BEHIND: f64 = 2.0;
 
-/// 守りの脇を通るときの間（m。放すときの実測で、近い方から 4 分の 1）。
-const BESIDE: f64 = 0.75;
+/// 出す人が受けてからこれより後には、守りを離し始めない（秒）。離して受けるまで約 2.5 秒かかり、持てるのは 3 秒まで（7:2）。
+const LATE: f64 = 0.3;
+/// 守りを誘い出すときの走り方。
+const LURE: Pace = Pace {
+    top: RUN_IN,
+    speed_up: SHARP,
+    ease: SHARP,
+};
 /// 受けてから踏み切るまでに、短くてもかかる時間（秒。実測の短い方から 1 割ほど）。
 const GATHER: f64 = 0.42;
 /// 跳んでいる間に残る、走る速さの割合（実測の中央値）。
@@ -144,12 +153,30 @@ struct Running {
     cast: moves::CastMove,
     steps: Vec<Step>,
     next: usize,
+    /// 走り込む前に、ついている守りを離している、打つ人。
+    shaking: Option<Shake>,
     /// もう走り込んでいる、打つ人。
     rushing: Option<usize>,
     /// 打つ人が打てないときに受ける人。
     support: Option<usize>,
     /// 誰も打てずに、並び直した回数。
     again: u8,
+}
+
+/// ゴールから離れて守りを誘い出し、つられて出てきたのを見て、逆へ切り返す。
+#[derive(Clone)]
+struct Shake {
+    who: usize,
+    /// ついている守りと、1 つ前にいた所。
+    by: usize,
+    was: Point,
+    rush: Rush,
+    /// 誘い始めてからの秒数。
+    since: f64,
+    /// 守りがつられて動き出してからの秒数。まだなら 0。
+    lured: f64,
+    /// 切り返すために、止まり始めたか。
+    turns: bool,
 }
 
 /// 役に、今その所にいる人を当てたもの。
@@ -304,7 +331,8 @@ impl Attack {
 
     /// 打つ人が走り出してから、打つか、つかまれるまでか。
     pub fn running_up(&self) -> bool {
-        self.rushing().is_some() || matches!(self.carry, Some(Carry::ToShoot(_)))
+        let shaking = self.running.as_ref().is_some_and(|r| r.shaking.is_some());
+        shaking || self.rushing().is_some() || matches!(self.carry, Some(Carry::ToShoot(_)))
     }
 
     /// 走り込みながら、パスが出るのを待っている打つ人。
@@ -393,6 +421,7 @@ impl Attack {
             cast: cast.clone(),
             steps,
             next: 0,
+            shaking: None,
             rushing: None,
             support: None,
             again: 0,
@@ -459,9 +488,7 @@ impl Attack {
         if run.decided.is_some() {
             return None;
         }
-        let far = |w: usize| between(self.squad.shown[self.holder], foes[w]);
-        let near = (0..PEOPLE).min_by(|a, b| far(*a).total_cmp(&far(*b)))?;
-        (far(near) < REACH).then_some(near)
+        within(self.squad.shown[self.holder], foes, REACH)
     }
 
     /// つかまれて、笛が鳴ったか。
@@ -579,7 +606,33 @@ impl Attack {
     }
 
     /// 打つ人は、出す人が持ったのを見て走り出し、ボールと同じ頃に、受ける所へ着く。
+    /// 守りに近くにつかれていれば、走り込む前に離す。
     fn rush_in(&mut self, from: usize, to: usize, foes: &[Point; PEOPLE]) {
+        // まだ走っている人は、その勢いのまま走り込む。
+        let stands = self.squad.legs[to].is_none();
+        let marker = self.marker(to, foes).filter(|_| stands);
+        let Some(running) = &mut self.running else {
+            return;
+        };
+        if running.shaking.is_some() {
+            return;
+        }
+        if let Some(by) = marker {
+            if self.held > LATE {
+                self.pass_around(None);
+                return;
+            }
+            running.shaking = Some(Shake {
+                who: to,
+                by,
+                was: foes[by],
+                rush: Rush::default(),
+                since: 0.0,
+                lured: 0.0,
+                turns: false,
+            });
+            return;
+        }
         let leg = self.squad.run_in(to, 0.0, foes);
         let steps = match &self.carry {
             Some(Carry::ToPass(walk)) => walk.left(),
@@ -597,8 +650,51 @@ impl Attack {
         self.feet[w].time_to(&leg);
         self.squad.legs[w] = Some(leg);
         if let Some(running) = &mut self.running {
+            running.shaking = None;
             running.rushing = Some(w);
         }
+    }
+
+    /// 手を伸ばせば届く近さで、`w` のゴールの側についている守り。
+    fn marker(&self, w: usize, foes: &[Point; PEOPLE]) -> Option<usize> {
+        let at = self.squad.at[w];
+        within(at, foes, IN_REACH).filter(|f| from_line(at, foes[*f])[0] > 0.0)
+    }
+
+    /// 守りを離している人を進める。
+    fn shake(&mut self, dt: f64, foes: &[Point; PEOPLE]) -> Option<usize> {
+        let shake = self.running.as_mut()?.shaking.as_mut()?;
+        let (w, foe) = (shake.who, foes[shake.by]);
+        let at = &mut self.squad.at[w];
+        let away = heading([0.0; 2], *at);
+        let comes = [0, 1].map(|i| (foe[i] - shake.was[i]) / dt);
+        shake.was = foe;
+        // 守りは AFTER だけ遅れて見るので、それより早い動きは、つられたものではない。
+        shake.since += dt;
+        if shake.lured > 0.0 || shake.since > AFTER && dot(comes, away) > STILL {
+            shake.lured += dt;
+        }
+        // ついて来なければ、もう離れている。コートの線の手前でも止まる。
+        shake.turns |= shake.lured >= AFTER
+            || between(*at, foe) > IN_REACH
+            || !stops_inside(*at, shake.rush.v, *at);
+        if shake.turns {
+            shake.rush.brake(at, dt);
+        } else {
+            shake.rush.on(at, away, f64::INFINITY, LURE, dt);
+        }
+        if shake.turns && length(shake.rush.v) == 0.0 {
+            let leg = if shake.lured > 0.0 {
+                // 守りは、切り返しを見るまで、今の勢いで出てくる。
+                let foe = (shake.by, ahead(foe, comes, AFTER));
+                let from = self.squad.shown[self.holder];
+                self.squad.cut_in(w, foe, from, foes)
+            } else {
+                self.squad.run_in(w, 0.0, foes)
+            };
+            self.rush(w, leg);
+        }
+        Some(w)
     }
 
     /// 仕掛ける前は、来た向きのまま隣のバックへ流し、端まで行ったら返す。これで守りがボールの側へ寄る。
@@ -763,7 +859,8 @@ impl Attack {
     fn follow(&mut self, foes: &[Point; PEOPLE]) -> Option<usize> {
         let [on, back] = self.beside(None);
         let who = on.or(back)?;
-        if on.is_some() && self.lead(who) < AHEAD {
+        // 近くにつかれた人が離してから走り込むのを、打つ人は待てない。
+        if on.is_some() && self.lead(who) < AHEAD && self.marker(who, foes).is_none() {
             let leg = self.squad.run_in(who, 0.0, foes);
             self.rush(who, leg);
         }
@@ -824,7 +921,13 @@ impl Attack {
 
     /// 歩いている人を進める。ボールを持たない人は、行き先へ歩く。
     fn walk(&mut self, dt: f64, foes: &[Point; PEOPLE], marks: Option<&[usize; PEOPLE]>) {
-        let stays = [Some(self.holder), self.rushing(), self.squad.dragged];
+        let shaking = self.shake(dt, foes);
+        let stays = [
+            Some(self.holder),
+            self.rushing(),
+            shaking,
+            self.squad.dragged,
+        ];
         for (w, to) in self.places(foes, marks).into_iter().enumerate() {
             if self.squad.legs[w].is_none() && !stays.contains(&Some(w)) {
                 let at = &mut self.squad.at[w];
@@ -982,7 +1085,7 @@ impl RunUp {
             let used_up = self.marks.len() + 2 > usize::from(self.steps);
             // 走り出したばかりなら、まだ速くなる。
             let ran = length(self.v) / SPEED_UP;
-            let gone = |wait: f64| rushed(ran + wait) - rushed(ran);
+            let gone = |wait: f64| rushed(SPEED_UP, ran + wait) - rushed(SPEED_UP, ran);
             let later = |wait: f64| ahead(p, heading([0.0; 2], self.v), gone(wait));
             // あと何歩か待つと、打てなくなるか。
             let last = |steps: f64| {
@@ -1154,6 +1257,13 @@ fn clear(p: Point, v: Point, foes: &[Point; PEOPLE]) -> Point {
     let side = sign(turn(to, v)).or_else(|| sign(turn(to, [-p[0], 0.0])));
     let (sin, cos) = (need * side.unwrap_or(1.0)).sin_cos();
     [to[0] * cos - to[1] * sin, to[0] * sin + to[1] * cos]
+}
+
+/// `p` から `most` より近くにいる、一番近い守り。
+fn within(p: Point, foes: &[Point; PEOPLE], most: f64) -> Option<usize> {
+    let far = |f: &usize| between(p, foes[*f]);
+    let near = (0..PEOPLE).min_by(|a, b| far(a).total_cmp(&far(b)));
+    near.filter(|f| far(f) < most)
 }
 
 #[cfg(test)]
