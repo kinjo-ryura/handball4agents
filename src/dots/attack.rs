@@ -165,6 +165,14 @@ struct Running {
     support: Option<usize>,
     /// 誰も打てずに、並び直した回数。
     again: u8,
+    must_shoot: bool,
+}
+
+impl Running {
+    /// 打つ人が打てなければ出す相手が、続いて走り込んでいるか。
+    fn follows(&self) -> bool {
+        self.support.is_some() && self.support == self.rushing
+    }
 }
 
 /// ゴールから離れて守りを誘い出し、つられて出てきたのを見て、逆へ切り返す。
@@ -360,6 +368,24 @@ impl Attack {
         self.squad.go(formation);
     }
 
+    /// 打つ人がボールを持ってから、踏み切るか、味方へ出す構えに入るまでか。
+    pub fn choosing(&self) -> bool {
+        self.aiming() && self.throw.is_none()
+    }
+
+    /// これから打つ人が、もう走り込んでいるか。もう味方へ出すと決めた人は、数えない。
+    pub fn can_insist(&self) -> bool {
+        let running = self.running.as_ref();
+        self.running_up() && running.is_some_and(|r| !self.aiming() || r.follows())
+    }
+
+    /// 今の動きで打つ人に、味方へ出さずに打たせる。
+    pub fn insist(&mut self) {
+        if let Some(running) = &mut self.running {
+            running.must_shoot = true;
+        }
+    }
+
     /// 決まった動きをやめる。
     pub fn drop_move(&mut self) {
         self.running = None;
@@ -431,6 +457,7 @@ impl Attack {
             rushing: None,
             support: None,
             again: 0,
+            must_shoot: false,
         });
         Ok(())
     }
@@ -505,7 +532,7 @@ impl Attack {
     /// 打つ人が、`by` につかまれた。`v` は、つかんだ人の勢い。
     pub fn seize(&mut self, by: usize, v: Point) {
         if let Some(Carry::ToShoot(run)) = self.carry.take() {
-            let again = self.running.take().map(|running| running.cast);
+            let again = self.running.take().map(|r| (r.cast, r.must_shoot));
             self.hold = Some(Hold::new(by, [run.v, v], again));
             self.throw = None;
         }
@@ -590,14 +617,24 @@ impl Attack {
         (0..PEOPLE).all(|w| self.squad.left(w) <= PASS_OPEN)
     }
 
-    /// 並びの所より、どれだけ前にいるか（m）。
-    fn lead(&self, w: usize) -> f64 {
-        out(self.squad.goals()[w]) - out(self.squad.at[w])
+    /// 並びの所の近くにいて、受ければ走り込めるか。
+    fn is_back(&self, w: usize) -> bool {
+        out(self.squad.goals()[w]) - out(self.squad.at[w]) < AHEAD
     }
 
-    /// 打ちに行った人が、また走り込める所まで下がったか。
-    fn regrouped(&self) -> bool {
-        (0..PEOPLE).all(|w| w == self.holder || self.lead(w) < AHEAD)
+    /// 打ちに行った人が、また走り込める所まで下がったか。必ず打つなら、受ける人だけを待つ。
+    fn regrouped(&self, running: &Running) -> bool {
+        if running.must_shoot {
+            return self.can_run(&running.cast);
+        }
+        (0..PEOPLE).all(|w| w == self.holder || self.is_back(w))
+    }
+
+    /// `cast` で受ける人が、もう走り込める所にいるか。
+    pub fn can_run(&self, cast: &moves::CastMove) -> bool {
+        let at = |step: &moves::Step| self.squad.standing(&step.pass[1]);
+        let mut steps = cast.steps.iter();
+        steps.all(|step| at(step).is_ok_and(|w| self.is_back(w)))
     }
 
     /// 今から構えれば、放すまでに、決めた歩数を進み終えるか。
@@ -769,7 +806,7 @@ impl Attack {
         if self.flying.is_some() || yet && !self.lines_up() {
             return;
         }
-        if yet && !self.regrouped() {
+        if yet && !self.regrouped(running) {
             self.pass_around(None);
             return;
         }
@@ -835,8 +872,8 @@ impl Attack {
         let (Some(running), Some(Carry::ToShoot(run))) = (&self.running, &mut self.carry) else {
             return;
         };
-        let (runs_in, again) = (running.rushing == Some(who), running.again);
-        run.can_give = again < MOST_AGAIN;
+        let (runs_in, again) = (running.follows(), running.again);
+        run.can_give = again < MOST_AGAIN && !running.must_shoot;
         let gives = run.gives();
         if gives {
             self.wind_up(who);
@@ -866,7 +903,7 @@ impl Attack {
         let [on, back] = self.beside(None);
         let who = on.or(back)?;
         // 近くにつかれた人が離してから走り込むのを、打つ人は待てない。
-        if on.is_some() && self.lead(who) < AHEAD && self.marker(who, foes).is_none() {
+        if on.is_some() && self.is_back(who) && self.marker(who, foes).is_none() {
             let leg = self.squad.run_in(who, 0.0, foes);
             self.rush(who, leg);
         }

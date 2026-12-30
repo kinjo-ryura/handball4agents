@@ -117,6 +117,7 @@ pub struct Dots {
 }
 
 /// 出した動きの、全員の足。
+#[derive(Clone)]
 pub struct Feet(BTreeMap<Person, Vec<Step>>);
 
 /// 続きの始まり。`at` より前は、もう見せた。

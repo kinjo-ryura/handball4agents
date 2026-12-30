@@ -21,13 +21,13 @@ pub struct Hold {
     t: f64,
     /// つかんだときの、2 人の勢い。
     v: Point,
-    /// していた動き。フリースローの後に、もう一度する。
-    pub again: Option<moves::CastMove>,
+    /// していた動きと、必ず打つか。フリースローの後に、もう一度する。
+    pub again: Option<(moves::CastMove, bool)>,
 }
 
 impl Hold {
     /// 同じ重さの 2 人がつながるので、勢いは 2 人の平均になる。
-    pub fn new(by: usize, [on, foe]: [Point; 2], again: Option<moves::CastMove>) -> Self {
+    pub fn new(by: usize, [on, foe]: [Point; 2], again: Option<(moves::CastMove, bool)>) -> Self {
         Hold {
             by,
             t: 0.0,

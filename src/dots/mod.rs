@@ -136,12 +136,15 @@ pub enum Order {
     Guard { to: Aim },
     /// 決まった動きをする。`name` に人の当て方（`casts` の名前）を書かなければ、一番早く始められるものにする。`back` なら、守っていた側も、反対のゴールへ同じ動きで返す。
     /// `by` を書けば、そのチームが攻めているときだけする。
+    /// `must_shoot` なら、打つ人は、打てないと見ても味方へ出さない。もう走り込んでいる人がいれば、その人が打つ。
     Move {
         name: String,
         #[serde(default)]
         back: bool,
         #[serde(default)]
         by: Option<Team>,
+        #[serde(default)]
+        must_shoot: bool,
     },
     /// 攻めの人へパスを出す。
     Pass { to: String },
@@ -347,7 +350,14 @@ impl Floor {
                 | Order::Swap
         );
         // シュートが終わると、始めた動きは消えるので、走り込んでいる間も待つ。
-        let runs_up = |a: &Attack| matches!(order, Order::Move { .. }) && a.running_up();
+        // 必ず打つなら、もうボールを持った人が決めるまでだけ待つ。途中で決め直させると、もう見せた足と合わなくなる。
+        let must = matches!(order, Order::Move { by, must_shoot: true, .. }
+            if by.is_none_or(|by| by == self.attacker));
+        let runs_up = |a: &Attack| match order {
+            Order::Move { .. } if must => a.choosing(),
+            Order::Move { .. } => a.running_up(),
+            _ => false,
+        };
         let settled = |a: &Attack| a.shot.is_none() && a.hold.is_none() && !runs_up(a);
         while attacks && !self.attack.as_ref().is_none_or(settled) {
             self.advance(TICK);
@@ -386,12 +396,23 @@ impl Floor {
                 return Err("キーパーは、枠の外へは手を出しません".into());
             }
             Order::Guard { to } => self.guard = *to,
-            Order::Move { name, back, .. } => {
+            Order::Move {
+                name,
+                back,
+                must_shoot,
+                ..
+            } => {
                 let attack = self.attack.as_mut().ok_or(ALONE)?;
                 let fits = self.moves.iter().enumerate().filter(|(_, m)| m.is(name));
-                let found = fits.min_by_key(|(_, m)| attack.wait_for(m));
+                let far = |m: &CastMove| *must_shoot && !attack.can_run(m);
+                let found = fits.min_by_key(|(_, m)| (far(m), attack.wait_for(m)));
                 let (n, found) = found.ok_or_else(|| format!("動き {name} がありません"))?;
-                attack.start(found)?;
+                if !(*must_shoot && attack.can_insist()) {
+                    attack.start(found)?;
+                }
+                if *must_shoot {
+                    attack.insist();
+                }
                 self.answer = back.then_some(n);
             }
             Order::Pass { to } => {
@@ -660,9 +681,12 @@ impl Floor {
         let on = attack.holder;
         attack.win_back(v.map(|v| Rush { v, wait: 0.0 }), on);
         self.restart = Some(Restart::free_throw(attack, on, referees));
-        if let Some(cast) = hold.again {
+        if let Some((cast, must_shoot)) = hold.again {
             let started = attack.start(&cast);
             started.expect("今の並びでした動き");
+            if must_shoot {
+                attack.insist();
+            }
         }
     }
 
@@ -1210,6 +1234,7 @@ mod tests {
                 name,
                 back: false,
                 by,
+                must_shoot: false,
             })
             .unwrap();
         let limit = floor.clock + LONGEST;
