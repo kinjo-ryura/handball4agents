@@ -125,13 +125,20 @@ fn around_goal(p: Point, to: Point, dir: Point, least: f64) -> Point {
 }
 
 /// `dir` へ進む向き。`to` に着く前に円（中心と半径）に入るなら、縁をかすめる向きに変える。`side` が正なら、円の左を通る。
-fn graze(p: Point, to: Point, dir: Point, (centre, radius): (Point, f64), side: f64) -> Point {
+pub fn graze(p: Point, to: Point, dir: Point, circle: (Point, f64), side: f64) -> Point {
+    let (centre, radius) = circle;
     let (toward, far) = (heading(p, centre), between(p, centre));
     let on = far * dot(dir, toward);
     let clear = far * turn(toward, dir).abs() >= radius;
     if on <= 0.0 || between(p, to) < on || clear {
         return dir;
     }
+    edge_on(p, circle, side)
+}
+
+/// 円の縁をかすめる向き。`side` が正なら、円の左を通る。円の中にいれば、中心へ近づかない向き。
+pub fn edge_on(p: Point, (centre, radius): (Point, f64), side: f64) -> Point {
+    let (toward, far) = (heading(p, centre), between(p, centre));
     let (sin, cos) = (side * (radius / far).min(1.0).asin()).sin_cos();
     [
         toward[0] * cos - toward[1] * sin,

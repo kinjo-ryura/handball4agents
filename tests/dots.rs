@@ -692,8 +692,11 @@ fn bodies_hold_together_there_and_back() {
         let mut was = motion.at(0.0);
         for n in 1..=(play.duration * 100.0) as u32 {
             let now = motion.at(f64::from(n) / 100.0);
-            for (who, j) in &now.people {
-                let old = &was.people[who];
+            let whistles = now.referees.iter().zip(&was.referees);
+            let whistles = whistles.map(|(j, old)| ("審判".to_string(), j, old));
+            let people = now.people.iter();
+            let people = people.map(|(who, j)| (who.to_string(), j, &was.people[who]));
+            for (who, j, old) in people.chain(whistles) {
                 let head = far(old.head, j.head) * 100.0;
                 let foot = [0, 1].map(|i| far(old.ankle[i], j.ankle[i]) * 100.0);
                 assert!(
@@ -1217,6 +1220,130 @@ fn a_shooter_whose_move_is_dropped_still_lets_go() {
             was = ball;
             // つかまれた人は、投げる人が来るまで、持って待つ。
             assert!(still < 5.0, "{ticks} 刻みの後: {ball:?}");
+        }
+    }
+}
+
+/// 審判の、そのとき攻めているゴールから見た深さと横。横は、攻守が入れ替わっても符号が替わらない向き。
+fn seen_from([x, y]: [f64; 2], goal: [f64; 2]) -> [f64; 2] {
+    [
+        (x - goal[0]).abs() * if (0.0..=40.0).contains(&x) { 1.0 } else { -1.0 },
+        y - 10.0,
+    ]
+}
+
+/// 審判は選手を間に挟んで対角線に立ち、攻守が入れ替わると、左右を替えずに役だけを替える。
+#[test]
+fn referees_keep_their_sides_and_change_roles() {
+    let mut floor = floor();
+    let roles = |floor: &mut Floor| {
+        let view = floor.view();
+        let goal = view.goal;
+        let [a, b] = [0, 1].map(|n| seen_from(view.referees[n], goal));
+        let six = view.attack.unwrap().people;
+        let mut deep: Vec<f64> = six.iter().map(|(_, p)| seen_from(*p, goal)[0]).collect();
+        deep.sort_by(|a, b| b.total_cmp(a));
+        // ゴールラインの後ろの人、攻めの後ろの人。
+        assert!((-0.5..0.0).contains(&a[0]), "{a:?}");
+        assert!(
+            (b[0] - deep[..3].iter().sum::<f64>() / 3.0 - 3.2).abs() < 0.5,
+            "{b:?}"
+        );
+        assert!(a[1] * b[1] < -30.0, "{a:?} と {b:?}");
+        [a[1], b[1]].map(f64::signum)
+    };
+    floor.foresee(&Order::Circulate).unwrap();
+    let was = roles(&mut floor);
+    let goal = floor.view().goal;
+    let dots = floor.foresee(&move_of("すぐ打つ（センター）")).unwrap();
+    assert_ne!(floor.view().goal, goal);
+    for _ in 0..(10.0 / TICK) as u32 {
+        floor.step(TICK);
+    }
+    // 役が替わったので、同じ側にいるのは、もう 1 つの役の人。
+    let now = roles(&mut floor);
+    assert_eq!(now, [was[1], was[0]]);
+    // 同じ人は同じ順のままで、サイドを横切らない。
+    assert_eq!(dots.referees.len(), 2);
+    for path in &dots.referees {
+        let side = (path[0][1] - 10.0).signum();
+        assert!(path.iter().all(|[_, y]| (y - 10.0) * side > 2.0));
+    }
+    let steps = |path: &Vec<[f64; 2]>| {
+        let steps = path.windows(2).map(|w| between(w[0], w[1]) / dots.every);
+        steps.fold(0.0, f64::max)
+    };
+    let top = dots.referees.iter().map(steps).fold(0.0, f64::max);
+    assert!((5.0..6.2).contains(&top), "{top:.1} m/秒");
+}
+
+/// つかまれて止まると、攻めの後ろの審判が、投げる所へ寄り、投げる頃には離れ始める。もう 1 人に近い所へは寄らない。
+#[test]
+fn a_referee_comes_to_the_free_throw() {
+    let (defense, _, moves) = read();
+    let (mut came, mut left) = (0, 0);
+    for name in names(&defense) {
+        let mut warm = close();
+        warm.foresee(&Order::Circulate).unwrap();
+        warm.foresee(&formation_of("defense", name)).unwrap();
+        for m in &moves {
+            let dots = warm.clone().foresee(&move_of(&m.name)).unwrap();
+            let Some(foul) = dots.fouls.first() else {
+                continue;
+            };
+            let mut after = dots.passes.iter().filter(|p| p.release > foul.at);
+            let throw = after.nth(1).unwrap();
+            let n = |t: f64| (t / dots.every) as usize;
+            let spot = dots.people[&throw.by][n(throw.release)];
+            let gap = |r: usize, t: f64| between(dots.referees[r][n(t)], spot);
+            let deep = |r: usize| seen_from(dots.referees[r][n(foul.at)], dots.goal)[0];
+            let court = usize::from(deep(0) < deep(1));
+            let while_waiting = &dots.referees[court][n(foul.at)..=n(throw.release)];
+            let waits = while_waiting.iter().map(|p| between(*p, spot));
+            let waits = waits.fold(f64::MAX, f64::min);
+            let [called, leaves] = [foul.at, throw.release + 2.0].map(|t| gap(court, t));
+            let at = format!("{}: {called:.1} → {waits:.1} → {leaves:.1} m", dots.title);
+            if called <= gap(1 - court, foul.at) {
+                // 角や、間に選手がいる所へは、寄り切る前に投げられる。
+                assert!((2.2..4.0).contains(&waits), "{at}");
+                assert!(called > waits + 0.3 && leaves > waits + 0.3, "{at}");
+                came += 1;
+            } else {
+                assert!(waits > 7.0, "{at}");
+                left += 1;
+            }
+        }
+    }
+    assert!(came > 5 && left > 1, "{came} と {left}");
+}
+
+/// 審判は、選手の体の中へ入らず、コートの外へも出ていかない。
+#[test]
+fn referees_stay_out_of_the_way() {
+    let (defense, _, moves) = read();
+    for (name, m) in names(&defense)
+        .iter()
+        .flat_map(|n| moves.iter().map(move |m| (n, m)))
+    {
+        let mut floor = floor();
+        floor.foresee(&formation_of("defense", name)).unwrap();
+        let dots = floor.foresee(&round_of(&m.name)).unwrap();
+        for path in &dots.referees {
+            for (n, at) in path.iter().enumerate() {
+                assert!(
+                    (-0.6..40.6).contains(&at[0]) && (0.5..19.5).contains(&at[1]),
+                    "{at:?}"
+                );
+                for (who, p) in &dots.people {
+                    let gap = between(p[n], *at);
+                    let t = n as f64 * dots.every;
+                    assert!(
+                        gap > 0.7,
+                        "{name}・{}・{who}・{t:.1} 秒: {gap:.2} m",
+                        m.name
+                    );
+                }
+            }
         }
     }
 }

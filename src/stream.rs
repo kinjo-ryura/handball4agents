@@ -158,6 +158,8 @@ impl Stream {
             self.floor.tick();
         }
         let (start, mut dots) = self.floor.since(shown - BACK)?;
+        // `Part::numbers` には入れないので、足も計算しない。
+        dots.referees.clear();
         if let Some((was, feet)) = &self.feet {
             dots.before = Some(feet.before(shown - was, start - was));
         }

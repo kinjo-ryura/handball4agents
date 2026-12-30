@@ -11,7 +11,7 @@ __PARTS_CSS__
   #now { display: block; min-height: 1.4em; margin-top: 6px; }
   .act { text-align: center; white-space: pre; }
   .who { cursor: grab; }
-  .keeper { pointer-events: none; }
+  .apart { pointer-events: none; }
   .ball { fill: #f2c21a; stroke: #1c2733; stroke-width: .05; pointer-events: none; }
   #sticks iframe { position: absolute; width: 100%; height: 100%; border: 0; }
   @media (max-width: 700px) { #items { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
@@ -116,18 +116,29 @@ const SIDES = ['defense', 'attack'].slice(0, teams.length);
 // 棒人形で見せている、決まった動きの名前。パス回しと並びの切り替えなら無い。
 let showing;
 // 描き直すときに呼ぶもの。
-const painters = SIDES.map((side, n) => team(teams[n], side, n, el(svg, 'g', {})));
+const painters = [...SIDES.map((side, n) => team(teams[n], side, n, el(svg, 'g', {}))), ...view.referees.map(referee)];
 function draw(now) {
   view = now;
   for (const paint of painters) paint();
 }
 
+function mark(layer, kind, text) {
+  const g = el(layer, 'g', { class: kind });
+  el(g, 'circle', { r: 0.42 });
+  el(g, 'text', {}).textContent = text;
+  return g;
+}
+
+function referee(_, n) {
+  const g = mark(svg, 'who apart', '審');
+  g.firstChild.setAttribute('fill', '#0b8f6a');
+  return () => place(g, view.referees[n]);
+}
+
 // チームごとに、別々に切り替えられる。
 function team(data, side, n, layer) {
   const dots = Object.fromEntries(view[side].people.map(([w]) => {
-    const g = el(layer, 'g', { class: 'who' });
-    el(g, 'circle', { r: 0.42 });
-    el(g, 'text', {}).textContent = w;
+    const g = mark(layer, 'who', w);
     // 動かさずに離したら、押しただけ（攻めなら、ボールを持たせる）。
     let pressed;
     g.onpointerdown = (e) => { pressed = { x: e.clientX, y: e.clientY }; g.setPointerCapture(e.pointerId); };
@@ -150,9 +161,7 @@ function team(data, side, n, layer) {
     return [w, g];
   }));
 
-  const keeper = el(layer, 'g', { class: 'who keeper' });
-  el(keeper, 'circle', { r: 0.42 });
-  el(keeper, 'text', {}).textContent = 'GK';
+  const keeper = mark(layer, 'who apart', 'GK');
 
   const lineup = choice(items, side === 'attack' ? '攻めの並び' : '守りの並び');
   const names = data.formations.map(({ name }) => button(lineup.panel, name, () => act({ do: 'formation', side, name })));

@@ -335,6 +335,15 @@ impl Restart {
         }
     }
 
+    /// フリースローを投げる人が構えるまでの、投げる所。
+    pub fn awaited(&self) -> Option<Point> {
+        let waits = matches!(
+            self.stage,
+            Stage::Stopped | Stage::ToThrower(_) | Stage::Carried
+        );
+        self.spot.filter(|_| self.free_throw && waits)
+    }
+
     /// 落ちたボールに、守りがまだ気づいていないか。攻守が入れ替わるときは、入れ替わった後の走り方が待つ。
     pub fn unnoticed(&self) -> bool {
         self.again && matches!(self.stage, Stage::Loose) && self.since < NOTICE
@@ -351,7 +360,7 @@ impl Restart {
     }
 
     /// 得点の後、スローオフがまだで、競技が止まっているか。跳ね返ったボールが転がっている間は、まだ入っていない。
-    fn dead(&self) -> bool {
+    pub fn dead(&self) -> bool {
         self.throw_off && self.landed() && !matches!(self.stage, Stage::Thrown(_) | Stage::Taken)
     }
 
@@ -540,13 +549,9 @@ impl Restart {
                 }
                 if self.runner == Some(w) && !self.again {
                     // ゴールエリアは、打った側から見たほうにある。
-                    let turned = |rush: Rush| Rush {
-                        v: rush.v.map(|v| -v),
-                        ..rush
-                    };
-                    let (mut from, mut back) = (flip(*at), turned(*rush));
+                    let (mut from, mut back) = (flip(*at), rush.flipped());
                     chase(&mut from, &mut back, flip(goal), pace, self.since, dt);
-                    (*at, *rush) = (flip(from), turned(back));
+                    (*at, *rush) = (flip(from), back.flipped());
                     continue;
                 }
             }

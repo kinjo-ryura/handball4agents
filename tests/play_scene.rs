@@ -63,6 +63,22 @@ fn the_written_shot_is_a_goal() {
     assert_eq!(judged.events.last().unwrap().at, 2.85);
 }
 
+/// 審判は、選手より後まで立っていても、取り出す場面を変えない。
+#[test]
+fn referees_are_not_judged() {
+    let referee = r#""referees": [{"height": 1.8, "facing": [{"at": 0.0, "deg": 0.0}],
+        "feet": [{"foot": "left", "toe": [30.0, 5.0], "down": 0.0, "up": 9.0}]}], "actions": ["#;
+    let with = shot(&[(r#""actions": ["#, referee)]);
+    assert_eq!(with.referees.len(), 1);
+    let [with, without] = [with, shot(&[])].map(|play| play_scene::judge(&play).unwrap());
+    let events = |judged: &Judged| {
+        let events = judged.events.iter();
+        let events = events.map(|e| format!("{} {} {:?}", e.key, e.at, e.event));
+        events.collect::<Vec<_>>()
+    };
+    assert_eq!(events(&with), events(&without));
+}
+
 /// 4 歩になったプレーと、「相手がすぐにボールを得たか」への答え。
 fn four_steps() -> Play {
     keeps_ball(shot(&ONE_MORE_STEP))
