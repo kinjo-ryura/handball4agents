@@ -257,6 +257,73 @@ fn the_ball_can_be_dropped_while_it_is_in_hand() {
     }
 }
 
+/// 床から打つ人がポストへ出すのを選んでも、放すまでは、選び直せる印が残る。
+#[test]
+fn a_drop_from_the_floor_can_be_taken_back() {
+    let attack = formation::parse(include_str!("../formations/attack.json")).unwrap();
+    let defense = formation::parse(include_str!("../formations/defense.json")).unwrap();
+    let all = include_str!("../formations/moves.json").replace("\"carry\": 3", "\"carry\": 1");
+    let moves = moves::cast_all(&moves::parse(&all).unwrap(), &attack).unwrap();
+    let floor = Floor::new(vec![defense, attack], moves).unwrap();
+    let mut floors = 0;
+    for wall in ["6-0", "5-1"] {
+        for by in ["左バック", "センター", "右バック"] {
+            let mut stream = Stream::new(floor.clone()).unwrap();
+            let name = format!("すぐ打つ（{by}）");
+            let ask = json!({"do": "move", "name": name, "by": "white", "must_shoot": true});
+            let shown = stream.more(&[defend(wall), order(ask)], 8.0).unwrap().shown;
+            let start = shown.iter().position(|now| now.aiming.is_some()).unwrap();
+            let same = |now: &&Now| now.aiming == shown[start].aiming;
+            let long = shown[start..].iter().take_while(same).count();
+            stream.back(start as u64);
+            let feed = order(json!({"do": "feed", "to": "PV"}));
+            let part = stream.more(&[feed], 1.5).unwrap();
+            assert_eq!(
+                part.shown.iter().take_while(same).count(),
+                long,
+                "{wall}・{name}"
+            );
+            floors += 1;
+        }
+    }
+    assert!(floors > 0);
+}
+
+/// 宙からポストへ出した後、すぐに攻めの並びを替えても、出した人は、着地して止まるまで同じに動く。
+#[test]
+fn a_new_formation_waits_for_the_landing() {
+    let mut stream = stream();
+    let ask = json!({"do": "move", "name": "スクリーン", "by": "white", "must_shoot": true});
+    let orders = [order(ask), order(json!({"do": "feed", "to": "PV"}))];
+    let part = stream.more(&orders, 8.0).unwrap();
+    let start = part
+        .shown
+        .iter()
+        .position(|now| now.aiming.is_some())
+        .unwrap();
+    let by = part.shown[start].aiming.unwrap();
+    let held = part.shown[start..]
+        .iter()
+        .take_while(|now| now.aiming == Some(by));
+    // 踏み切ってから放すまでは 0.41 秒、着地までは 0.65 秒。
+    let takeoff = start + held.count();
+    let from = takeoff + (0.45 * RATE) as usize;
+    stream.back(from as u64);
+    let swap = order(json!({"do": "formation", "side": "attack", "name": "2-4"}));
+    let after = stream.more(&[swap], 1.0).unwrap().frames;
+    let hips = |frame: &Frame| frame.people.values().nth(by).unwrap().hips;
+    let long = (0.5 * RATE) as usize;
+    for (n, (a, b)) in after
+        .iter()
+        .zip(&part.frames[from..])
+        .enumerate()
+        .take(long)
+    {
+        let gap = apart(hips(a), hips(b));
+        assert!(gap < 0.05, "放して {n} コマ後に {gap:.2} m ずれる");
+    }
+}
+
 /// ポストへ出した後も、少しずつ頼むのと、まとめて頼むのとで、同じ時刻のコマが出る。すぐ近くのポストは、出した人が着地する前に受ける。
 /// 選手の腰は足の合わせ方でも動くので、審判で比べる。ポストに狙う所を選べる印が付けば、つかまれずに打つ。
 #[test]

@@ -217,9 +217,11 @@ impl CastMove {
                         "{who} が道をふさげるのは、受けた人が打つパスでだけです"
                     ));
                 }
-                if pass.contains(who) || runs.contains_key(who) {
+                // 動きの始めから、守りの背後で待つ。
+                let joins = |s: &Step| s.pass.contains(who) || s.runs.contains_key(who);
+                if self.steps.iter().any(joins) {
                     return Err(format!(
-                        "{who} は、道をふさぐ間、パスにも走りにも加われません"
+                        "{who} は、道をふさぐ動きの間、パスにも走りにも加われません"
                     ));
                 }
             }

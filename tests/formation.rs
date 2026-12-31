@@ -164,6 +164,14 @@ fn moves_that_cannot_be_played_are_refused() {
     assert!(refused("\"ふさぐ\": \"PV\"", "\"ふさぐ\": \"XX\"").contains("XX が並び"));
     let unshot = format!("{screen}, \"carry\": 3, \"shoot\": true");
     assert!(refused(&unshot, screen).contains("打つパスでだけ"));
+    let twice = r#"{"format": 1, "title": "", "moves": [{"name": "2 本", "formation": "3-3", "casts": [
+        {"name": "", "who": {"ふさぐ": "PV", "出す": "CB", "打つ": "RB"}}
+    ], "steps": [
+        {"pass": ["ふさぐ", "出す"]},
+        {"pass": ["出す", "打つ"], "screen": "ふさぐ", "carry": 3, "shoot": true}
+    ]}]}"#;
+    let e = cast_all(twice).unwrap_err();
+    assert!(e.contains("加われません"), "{e}");
     let early = "\"runs\": {\"隣\": \"もらう\", \"もらう\": \"隣\"}";
     let e = refused(early, &format!("{early}, \"shoot\": true"));
     assert!(e.contains("最後のパスにだけ"), "{e}");
