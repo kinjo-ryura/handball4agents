@@ -6,6 +6,7 @@
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+use crate::catch_net;
 use crate::court::End;
 use crate::play::{
     BALL_RADIUS, Body, Contact, DrawPath, FOOT_LENGTH, GRAVITY, Kind, Play, Point3, Side, Sign,
@@ -433,7 +434,7 @@ struct Ball(Vec<(f64, Point3, Step)>);
 enum Step {
     Free(Point3),
     Held(Person),
-    /// 体かネットに当たって、勢いを失って落ちる。
+    /// 体に当たるか外へ出て、勢いを失って落ちる。
     Dropped(Point3),
 }
 
@@ -544,7 +545,38 @@ impl Ball {
             }
         }
         ball.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Ball(ball)
+        let mut ball = Ball(ball);
+        for a in &play.actions {
+            if let Kind::BallInGoal { at, .. } = &a.kind {
+                ball.catch(*at);
+            }
+        }
+        ball
+    }
+
+    /// `goal` にゴールへ入ったボールを、キャッチネットに当てて落とす。転がって入るか、網まで届かないなら、入った所で止まるまま。
+    fn catch(&mut self, goal: f64) {
+        let steps = &mut self.0;
+        let Some(i) = steps.iter().position(|s| s.0 == goal) else {
+            return;
+        };
+        let Some((start, from, Step::Free(_))) = i.checked_sub(1).map(|i| &steps[i]) else {
+            return;
+        };
+        let entry = steps[i].1;
+        if on_floor(*from, entry) {
+            return;
+        }
+        let speed = arriving(*from, entry, goal - start);
+        let (until, [x, y, _]) = steps.get(i + 1).map_or((f64::MAX, entry), |s| (s.0, s.1));
+        let rest = [x, y, BALL_RADIUS];
+        let Some(path) = catch_net::path(entry, speed, rest) else {
+            return;
+        };
+        steps[i].2 = Step::Free(entry);
+        let mut path = path.map(|(after, p)| (goal + after, p, Step::Free(p)));
+        path[3].2 = Step::Dropped(rest);
+        steps.splice(i + 1..i + 1, path.into_iter().filter(|s| s.0 < until));
     }
 
     /// 飛んでいる間は放物線、持っている間は `held`。
@@ -556,9 +588,8 @@ impl Ball {
             (Step::Free(from), Some((end, to, next))) => {
                 let total = end - steps[i].0;
                 let s = (t - steps[i].0) / total;
-                let low = from[2].max(to[2]) <= BALL_RADIUS + 1e-3;
                 // 弾んだ後、次に弾まずに床の高さで終わるなら、転がっている。
-                if low && !matches!(next, Step::Free(_)) {
+                if on_floor(*from, *to) && !matches!(next, Step::Free(_)) {
                     return Some(lerp(*from, *to, s));
                 }
                 Some(fly(*from, *to, total, s))
@@ -581,6 +612,18 @@ pub(crate) fn fly(from: Point3, to: Point3, total: f64, s: f64) -> Point3 {
     let mut p = lerp(from, to, s);
     p[2] += GRAVITY / 2.0 * total * total * s * (1.0 - s);
     p
+}
+
+/// どちらも床の高さか。
+fn on_floor(a: Point3, b: Point3) -> bool {
+    a[2].max(b[2]) <= BALL_RADIUS + 1e-3
+}
+
+/// `fly` で着いたときの速さ。
+fn arriving(from: Point3, to: Point3, total: f64) -> Point3 {
+    let mut v = scale(sub(to, from), 1.0 / total);
+    v[2] -= GRAVITY / 2.0 * total;
+    v
 }
 
 struct Key {
@@ -2247,7 +2290,7 @@ fn smooth(x: f64) -> f64 {
     x * x * (3.0 - 2.0 * x)
 }
 
-fn add(a: Point3, b: Point3) -> Point3 {
+pub(crate) fn add(a: Point3, b: Point3) -> Point3 {
     std::array::from_fn(|i| a[i] + b[i])
 }
 
@@ -2255,7 +2298,7 @@ fn sub(a: Point3, b: Point3) -> Point3 {
     std::array::from_fn(|i| a[i] - b[i])
 }
 
-fn scale(a: Point3, k: f64) -> Point3 {
+pub(crate) fn scale(a: Point3, k: f64) -> Point3 {
     a.map(|x| x * k)
 }
 
