@@ -3,7 +3,7 @@
 use handball4agents::blocking;
 use handball4agents::play::{self, Kind, Play, Point3, Side};
 use handball4agents::pose::Motion;
-use handball4agents::saving::{self, Dive};
+use handball4agents::saving::{self, Dive, Form};
 use std::path::Path;
 
 fn plays() -> Vec<(String, String)> {
@@ -576,9 +576,9 @@ fn the_goalkeeper_moves_on_what_was_seen() {
     }
 }
 
-/// 放すまで腰はほとんど動かず、足 → 手の順に出て、手が届くときに腕が伸びている。
+/// 放すまで腰はほとんど動かず、手が足より先に出て、手が届くときに腕が伸び、足が着くまでに腰がその方へ移る。
 #[test]
-fn the_goalkeeper_steps_before_reaching() {
+fn the_goalkeeper_reaches_before_stepping() {
     let (_, play) = jump_shot();
     let motion = Motion::new(&play);
     let at = |t: f64| motion.at(2.51 + t).people[&"black:1".parse().unwrap()].clone();
@@ -593,7 +593,7 @@ fn the_goalkeeper_steps_before_reaching() {
         "放すときに {:.3} m",
         moved(0.0)
     );
-    assert!(moved(0.30) > 0.2, "伸び切るときに {:.3} m", moved(0.30));
+    assert!(moved(0.40) > 0.2, "足が着くときに {:.3} m", moved(0.40));
     assert!((ready.hand[1][2] - ready.hips[2]).abs() < 0.12);
 
     let first = |go: &dyn Fn(f64) -> f64| {
@@ -610,7 +610,7 @@ fn the_goalkeeper_steps_before_reaching() {
             ready.hand[1],
         )
     });
-    assert!(foot < hand, "足が {foot:.2} 秒、手が {hand:.2} 秒");
+    assert!(hand < foot, "足が {foot:.2} 秒、手が {hand:.2} 秒");
     let j = at(0.30);
     let elbow = bend(j.shoulder[1], j.elbow[1], j.hand[1]);
     assert!(elbow < 35.0, "伸び切った肘が {elbow:.0} 度");
@@ -895,9 +895,27 @@ fn written_saves_move_like_the_ones_on_the_floor() {
         let start = mark("save.start");
         assert!((start - saving::start(mark("shot.release"))).abs() < 1e-9);
         assert!((mark("save.reach") - start - saving::REACH).abs() < 1e-9);
-        for after in [saving::LIFT, saving::STEP, saving::FOLLOW] {
-            assert!(text.contains(&format!("save.start+{after}")), "{after}");
+        let save = play.actions.iter().find_map(|a| match a.kind {
+            Kind::Save {
+                by, reach_point, ..
+            } => Some((by, reach_point)),
+            _ => None,
+        });
+        let (by, reach) = save.unwrap();
+        let form = Form::of(reach);
+        for after in form.feet.iter().flat_map(|f| [f.up, f.down]) {
+            assert!(text.contains(&format!("save.start+{after}\"")), "{after}");
         }
+        let motion = Motion::new(&play);
+        let hips = |after: f64| motion.at(start + after).people[&by].hips;
+        let gone = |after: f64| {
+            distance(
+                [hips(after)[0], hips(after)[1], 0.0],
+                [hips(0.0)[0], hips(0.0)[1], 0.0],
+            )
+        };
+        let long = gone(form.feet[0].down);
+        assert!((long - form.shift[1]).abs() < 0.03, "腰が {long:.2} m");
     }
 }
 

@@ -13,7 +13,7 @@ use crate::play::{
     Signal, Throw,
 };
 use crate::running;
-use crate::saving;
+use crate::saving::{self, Form};
 use crate::scene::{Person, Phase, Team};
 
 // 身長に対する比。
@@ -390,7 +390,7 @@ mod going {
     pub const LONGEST: f64 = 0.7;
 }
 
-/// キーパー。構えの手の高さと、重心の動き始めだけがハンドボールの実測で、ほかは仮の値。
+/// キーパー。
 mod keeping {
     use super::Stance;
 
@@ -652,6 +652,7 @@ fn arriving(from: Point3, to: Point3, total: f64) -> Point3 {
     v
 }
 
+#[derive(Clone, Copy)]
 struct Key {
     at: f64,
     value: Point3,
@@ -661,7 +662,7 @@ struct Key {
 }
 
 /// 目印の間を、行き過ぎないようになめらかにつなぐ。
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Track(Vec<Key>);
 
 impl Track {
@@ -777,6 +778,24 @@ struct Saving {
     start: f64,
     reach: f64,
     point: Point3,
+    /// 止めに踏み出した足が着く時刻。踏み出さなければ無い。
+    step: Option<f64>,
+}
+
+impl Saving {
+    fn form(&self) -> &'static Form {
+        Form::of(self.point)
+    }
+
+    /// 止めた形を解き始める時刻。
+    fn hold(&self) -> f64 {
+        self.reach + self.form().hold - saving::REACH
+    }
+
+    /// 手と胴が、構えに戻り切る時刻。
+    fn back(&self) -> f64 {
+        self.hold() + self.form().rise + 0.1
+    }
 }
 
 struct Throwing {
@@ -1235,11 +1254,22 @@ impl Figure {
                         start,
                         reach,
                         reach_point: point,
-                    } if Some(by) == who => Some(Saving {
-                        start,
-                        reach,
-                        point,
-                    }),
+                    } if Some(by) == who => {
+                        let mut save = Saving {
+                            start,
+                            reach,
+                            point,
+                            step: None,
+                        };
+                        // 動き出す前から宙にあった足は、踏み出した足ではない。
+                        let lunge = |c: &&Contact| {
+                            let mut before = body.feet.iter();
+                            let left = before.rfind(|b| b.foot == c.foot && b.down < c.down);
+                            c.down < save.hold() && left.is_some_and(|b| start <= b.up)
+                        };
+                        save.step = body.feet.iter().find(lunge).map(|c| c.down);
+                        Some(save)
+                    }
                     _ => None,
                 })
                 .collect(),
@@ -1447,7 +1477,7 @@ impl Figure {
                 level.push(mid, [(waiting::HIPS + self.rise(mid)) * h, 1.0, 0.0]);
             }
         }
-        let mut floor = std::mem::take(&mut self.floor);
+        let mut floor = self.floor.clone();
         for s in &self.saving {
             self.shift_to_save(s, &mut floor, &mut level);
         }
@@ -1471,7 +1501,7 @@ impl Figure {
         // 足を前に着く瞬間は、脚が届く高さまで腰を落とす。
         for c in &self.feet {
             let mut saving = self.saving.iter();
-            let saving = saving.any(|s| s.start < c.down && c.down < s.reach + 0.5);
+            let saving = saving.any(|s| s.start < c.down && c.down < s.back());
             let stepped = c.down > times[0] && !saving && !sunk(c.down) && !stooped(c.down);
             let running = flights.iter().any(|(_, b)| (b - c.down).abs() < 1e-6);
             if stepped && !running && !lands(c.down) {
@@ -1584,34 +1614,29 @@ impl Figure {
         }
     }
 
-    /// 押した足から、踏み出した足の方へ腰を移す。放す前はほとんど動かない。
+    /// 両足の真ん中から、踏み出した足が着く所の手前へ腰を移す。放す前はほとんど動かない。
     fn shift_to_save(&self, s: &Saving, floor: &mut Track, level: &mut Track) {
         let h = self.height;
-        let on_floor = |side: Side, t: f64| {
-            let c = self.feet.iter().rfind(|c| c.foot == side && c.down <= t);
+        let [Some(left), Some(right)] = SIDES.map(|side| {
+            let mut stood = self.feet.iter();
+            let c = stood.rfind(|c| c.foot == side && c.down <= s.start);
             c.map(|c| self.middle(c))
-        };
-        let (Some(left), Some(right)) = (
-            on_floor(Side::Left, s.start),
-            on_floor(Side::Right, s.start),
-        ) else {
+        }) else {
             return;
         };
         let from = lerp(left, right, 0.5);
-        let across = turn_back(self.chest(s.reach), sub(s.point, from))[1];
-        let (side, push) = if across < 0.0 {
-            (Side::Left, right)
-        } else {
-            (Side::Right, left)
-        };
-        let Some(step) = on_floor(side, s.reach) else {
-            return;
-        };
-        let to = lerp(push, step, saving::ONTO_STEP);
+        let form = s.form();
+        let step = self.feet.iter().find(|c| s.step == Some(c.down));
+        let rest = step.map_or(from, |c| {
+            let (chest, side) = (self.chest(s.reach), c.foot.sign());
+            let foot = side * turn_back(chest, sub(self.middle(c), from))[1];
+            add(from, turn(chest, [0.0, side * form.shifted(foot), 0.0]))
+        });
+        let to = lerp(from, rest, form.moved(saving::REACH));
         let way = unit(sub(to, from));
-        let end = s.reach + 0.15;
-        // 足の所から出した腰へは、少しかけて戻る。
-        let back = end + 0.25;
+        let end = s.hold();
+        // 立ったら、足の所から出した腰へ戻る。
+        let back = end + form.rise;
         for track in [&mut *floor, &mut *level] {
             track.0.retain(|k| k.at < s.start || back < k.at);
         }
@@ -1621,14 +1646,20 @@ impl Figure {
                 floor.push_moving(s.start + after, p, scale(way, *speed));
             }
         }
-        floor.push_moving(s.reach, to, [0.0; 3]);
-        floor.push(end, to);
-        // 低い球ほど腰を落とす。
-        let high = ((s.point[2] / h - 0.3) / 0.7).clamp(0.0, 1.0);
-        let low = [(0.36 + 0.09 * high) * h, 0.0, 0.0];
-        level.push(s.start, [waiting::HIPS * h, 1.0, 0.0]);
+        let landed = s.step.unwrap_or(s.reach);
+        if landed > s.reach {
+            floor.push(s.reach, to);
+        }
+        floor.push_moving(landed, rest, [0.0; 3]);
+        floor.push(end, rest);
+        let [low, sunk] = form.hips.map(|hips| [hips * h, 0.0, 0.0]);
+        floor.push(back, self.floor.at(back));
+        let stands = [waiting::HIPS * h, 1.0, 0.0];
+        level.push(s.start, stands);
+        level.push(back, stands);
         level.push(s.reach, low);
-        level.push(end, low);
+        level.push((landed + 0.2).min(end), sunk);
+        level.push(end, sunk);
     }
 
     fn velocity(&self, t: f64) -> Point3 {
@@ -1640,7 +1671,7 @@ impl Figure {
         let run = ((length(self.velocity(t)) - 0.5) / 1.5).clamp(0.0, 1.0);
         self.saving.iter().fold(run, |run, s| {
             let begun = smooth((t - s.start) / 0.2 + 1.0);
-            run * (1.0 - begun * smooth((s.reach + 1.0 - t) / 0.4))
+            run * (1.0 - begun * smooth((s.back() + 0.5 - t) / 0.4))
         })
     }
 
@@ -1819,11 +1850,13 @@ impl Figure {
         }
         for s in &self.saving {
             let side = self.near_hand(s.reach, s.point);
-            let bent = self.reach(side, s.reach, [0.14, 0.0, 0.0], s.point);
+            let [forward, aside] = s.form().lean;
+            let lean = [forward, side.sign() * aside, 0.0];
+            let bent = self.reach(side, s.reach, lean, s.point);
             tilt.push(s.start + keeping::TRUNK_FROM * (s.reach - s.start), ready);
             tilt.push(s.reach, bent);
-            tilt.push(s.reach + 0.15, bent);
-            tilt.push(s.reach + 0.5, ready);
+            tilt.push(s.hold(), bent);
+            tilt.push(s.back(), ready);
         }
         // 倒す前と起きた後が、投げている途中なら、投げる動きのほうに任せる。
         let throwing = |t: f64| throws.iter().any(|s| s.draw < t && t < settle(s) + 0.1);
@@ -1886,6 +1919,15 @@ impl Figure {
         }
     }
 
+    /// 滑り込んで伸ばした脚の、かかとを床に残してつま先が上がる角度（ラジアン）。立てば下ろす。ほかの足は 0。
+    fn on_heel(&self, c: &Contact, t: f64) -> f64 {
+        let save = self.saving.iter().find(|s| s.step == Some(c.down));
+        save.map_or(0.0, |s| {
+            let risen = smooth((t - s.hold()) / s.form().rise);
+            (1.0 - risen) * s.form().toe_up.to_radians()
+        })
+    }
+
     /// 床に着いている足。脚が届かなければ、つま先を残してかかとを上げる。
     /// `seat` は、時刻 `t` の腰。
     fn planted(&self, c: &Contact, t: f64, seat: &Seat) -> (Point3, f64) {
@@ -1893,6 +1935,10 @@ impl Figure {
         let reach = 0.995 * (THIGH + SHANK) * self.height;
         let way = heading(toe_deg(&self.facing, c));
         let ankle = |pitch: f64| ankle_on(c, way, pitch);
+        let on_heel = self.on_heel(c, t);
+        if on_heel > 0.0 {
+            return (ankle(-on_heel), -on_heel);
+        }
         if t < c.down + ROLL {
             let toe_up = self.toe_up(c);
             if toe_up > 0.0 {
@@ -1940,9 +1986,9 @@ impl Figure {
     /// 前へ歩くか走って、かかとから着く足。
     fn heel_first(&self, throws: &[&Throw]) -> Vec<(Side, f64, f64)> {
         let moving = |c: &&Contact| {
-            let near = |from: f64, to: f64| from - 0.5 < c.down && c.down < to + 0.5;
-            let throws = throws.iter().any(|s| near(s.draw, settle(s)));
-            let saves = self.saving.iter().any(|s| near(s.start, s.reach));
+            let near = |from: f64, to: f64| from - 0.5 < c.down && c.down < to;
+            let throws = throws.iter().any(|s| near(s.draw, settle(s) + 0.5));
+            let saves = self.saving.iter().any(|s| near(s.start, s.back()));
             !throws && !saves
         };
         let feet = self.feet.iter().filter(moving);
@@ -2019,15 +2065,19 @@ impl Figure {
                         }
                     }
                     _ if from_floor.is_some_and(|s| s.plant == b)
-                        || self.saving.iter().any(|s| s.start < b && a < s.reach + 0.5) =>
+                        || self.saving.iter().any(|s| s.start < b && a < s.back()) =>
                     {
                         // 横へ踏み出す足と、横向きのまま前へ出す足は、床の近くをまっすぐ運ぶ。
+                        let lunge = self.saving.iter().find(|s| s.step == Some(b));
                         for n in 1..8 {
                             let s = f64::from(n) / 8.0;
                             let t = a + s * (b - a);
                             // 打つ前の足は、早めに前へ出して待つ。
                             let far = if from_floor.is_some() {
                                 s.powf(0.75)
+                            } else if let Some(save) = lunge {
+                                // 手が伸び切るときに、脚も伸び切る。
+                                ((t - a) / (save.reach.min(b) - a)).min(1.0)
                             } else {
                                 s
                             };
@@ -2051,6 +2101,8 @@ impl Figure {
                     let s = f64::from(n) / 10.0;
                     let own = match &stride {
                         Some(stride) => left + smooth(5.0 * s) * (stride.pitch(s) - left),
+                        // かかとで着いていた足は、つま先で押さずに離れる。
+                        None if left < 0.0 => left * (1.0 - smooth(5.0 * s)),
                         None => 0.9 * (1.0 - s) * (1.0 - s * s),
                     };
                     let own = own + smooth(5.0 * s - 4.0) * (lands - own);
@@ -2319,21 +2371,28 @@ impl Figure {
                         arm.push((lower + 0.35, self.rest(side, lower + 0.35)));
                     }
                 }
-                Kind::Save {
-                    start,
-                    reach,
-                    reach_point,
-                    ..
-                } => {
-                    let side = self.near_hand(*reach, *reach_point);
-                    let to = self.hand_at(side, *reach, *reach_point);
-                    let arm = &mut arms[index(side)];
-                    // 足が先に出て、手は後から出る。
-                    let from = start + keeping::HAND_FROM * (reach - start);
-                    arm.push((from, self.rest(side, from)));
-                    arm.push((*reach, to));
-                    arm.push((reach + 0.15, to));
-                    arm.push((reach + 0.5, self.rest(side, reach + 0.5)));
+                Kind::Save { start, .. } => {
+                    let Some(s) = self.saving.iter().find(|s| s.start == *start) else {
+                        continue;
+                    };
+                    let near = self.near_hand(s.reach, s.point);
+                    let hips = self.hips(s.reach);
+                    let (ahead, aside, up) = s.form().far_hand;
+                    let off = turn(self.chest(s.reach), [ahead, near.sign() * aside, 0.0]);
+                    let mut far = add(hips, off);
+                    far[2] = up.map_or(s.point[2], |up| hips[2] + up);
+                    // 手は、放す頃に出始める。
+                    let from = s.start + keeping::HAND_FROM * (s.reach - s.start);
+                    let back = s.back();
+                    for (side, point) in [(near, s.point), (near.other(), far)] {
+                        let to = self.hand_at(side, s.reach, point);
+                        arms[index(side)].extend([
+                            (from, self.rest(side, from)),
+                            (s.reach, to),
+                            (s.hold(), to),
+                            (back, self.rest(side, back)),
+                        ]);
+                    }
                 }
                 _ => {}
             }
@@ -2564,10 +2623,14 @@ fn above_floor(ankle: Point3, mut pitch: f64) -> f64 {
     pitch
 }
 
-/// 最初の接地より前は書かれていないので、同じ歩幅で走ってきたことにする。
+/// 最初の接地より前は書かれていないので、同じ歩幅で走ってきたことにする。両足が同時に着いていれば、立っていた。
 fn with_steps_before(feet: &[Contact]) -> Vec<Contact> {
     let mut feet = feet.to_vec();
-    if feet.len() < 3 || feet[0].foot != feet[2].foot || feet[0].foot == feet[1].foot {
+    if feet.len() < 3
+        || feet[0].foot != feet[2].foot
+        || feet[0].foot == feet[1].foot
+        || feet[0].down == feet[1].down
+    {
         return feet;
     }
     let stride = feet[2].down - feet[0].down;
@@ -2650,7 +2713,7 @@ fn heading(deg: f64) -> Point3 {
 }
 
 /// 体から見た（前、右、上）を、コートの向きに直す。
-fn turn(deg: f64, v: Point3) -> Point3 {
+pub(crate) fn turn(deg: f64, v: Point3) -> Point3 {
     let d = heading(deg);
     [d[0] * v[0] + d[1] * v[1], d[1] * v[0] - d[0] * v[1], v[2]]
 }

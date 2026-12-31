@@ -9,7 +9,7 @@ use crate::blocking;
 use crate::court::{self, End, LENGTH, LINE_WIDTH, WIDTH};
 use crate::gait::{PASS_OPEN, QUICK, SHOT_SWING, SLOW, along, beat, in_air, jump, tread};
 use crate::play::{FOOT_LENGTH, FORMAT, Side, Sign, Signal};
-use crate::saving::{self, Dive};
+use crate::saving::{self, Dive, Form};
 use crate::scene::{BodyPart, Id, Person, Team};
 
 type Point = [f64; 2];
@@ -1154,38 +1154,26 @@ impl Dots {
                 save = saves.next();
                 let (from, deg) = (path.at(start), body.chest(start));
                 let dive = Dive { from, deg, reach };
-                let side = dive.side();
-                let foot = usize::from(side == Side::Right);
-                let push = done[standing[1 - foot]];
-                done[standing[foot]].up = start + saving::LIFT;
-                done[standing[1 - foot]].up = start + saving::STEP;
-                let middle = dive.step(push.middle());
-                let far = between(from, middle);
-                let near = (LUNGE / far).min(1.0);
-                let middle: Point = std::array::from_fn(|k| from[k] + near * (middle[k] - from[k]));
-                let deg = done[standing[foot]].deg;
-                let toe = heading(deg);
-                done.push(Step {
-                    foot: side,
-                    toe: std::array::from_fn(|k| middle[k] + FOOT_LENGTH / 2.0 * toe[k]),
-                    deg,
-                    down: start + saving::STEP,
-                    up: f64::MAX,
-                    next: None,
-                    fixed: start,
-                });
-                let follow = start + saving::FOLLOW;
-                let (toe, deg) = body.place(path, side.other(), follow, beat(pace(follow)));
-                done.push(Step {
-                    foot: side.other(),
-                    toe,
-                    deg,
-                    down: follow,
-                    up: f64::MAX,
-                    next: Some(follow + QUICK),
-                    fixed: start,
-                });
-                next = follow + QUICK;
+                for (i, (side, up, down)) in dive.feet().into_iter().enumerate() {
+                    let was = done.iter_mut().rfind(|c| c.foot == side);
+                    let was = was.expect("両足とも、始めから着いている");
+                    was.up = start + up;
+                    let (deg, down) = (was.deg, start + down);
+                    let (toe, deg) = match i {
+                        0 => dive.lunge(deg),
+                        _ => body.place(path, side, down, beat(pace(down))),
+                    };
+                    next = down + QUICK;
+                    done.push(Step {
+                        foot: side,
+                        toe,
+                        deg,
+                        down,
+                        up: f64::MAX,
+                        next: (i == 1).then_some(next),
+                        fixed: start,
+                    });
+                }
                 continue;
             }
             if let Some(raise) = block
@@ -1261,7 +1249,15 @@ impl Dots {
                 continue;
             }
             let was = &mut done[standing[foot]];
-            was.leave(next - in_air(pace(next - 0.2)), REACH, path, shown);
+            // 止めに行った人は、両足が着き直すまで、残した足で支える。
+            let saves = self.saves_by(who).filter(|(start, _)| *start < next);
+            let rises = saves.map(|(start, reach)| start + Form::of(reach).feet[1].down);
+            was.leave(
+                next - in_air(pace(next - 0.2)),
+                REACH,
+                path,
+                rises.fold(shown, f64::max),
+            );
             let (side, fixed) = (was.foot, was.up);
             let (toe, deg) = spots[foot];
             let mut step = Step {
@@ -1472,8 +1468,8 @@ impl Turning {
         let ticks = ((dots.end() + BEFORE + 1.0) / TICK).ceil() as usize;
         let (mut chest, mut hips, mut toes) = (Vec::new(), Vec::new(), Vec::new());
         let diving = |t: f64| {
-            let saves = dots.saves_by(who).map(|(start, _)| start);
-            let saves = saves.map(|start| (start, saving::REACH + saving::HOLD));
+            let saves = dots.saves_by(who);
+            let saves = saves.map(|(start, reach)| (start, Form::of(reach).free));
             let blocks = dots.blocks_by(who);
             let mut all = saves.chain(blocks.map(|raise| (raise, blocking::landing() + ABSORB)));
             all.any(|(start, long)| start < t && t < start + long)

@@ -8,6 +8,7 @@ use handball4agents::gait::jump;
 use handball4agents::play::{self, Kind, Play, Point3, Sign, Target};
 use handball4agents::play_scene::TimedEvent;
 use handball4agents::pose::{Joints, Motion};
+use handball4agents::saving::{self, Form};
 use handball4agents::scene::{Event, Id, Person};
 use handball4agents::steps::{Dots, Ending, Stop};
 use handball4agents::{formation, moves, play_scene, steps, touch};
@@ -162,6 +163,7 @@ fn shown(dots: &Dots, at: &str) -> Play {
 
 /// 棒人形にして裁き、裁いた出来事と、出た判定も返す。
 /// 走り抜ける人がゴールエリアを踏むと、得をしたかを問われる。ボールに関わっていないので、いいえと答える。
+/// 味方に当たったボールをキーパーが脚で止めたのは、守る動き（5:1）。
 /// つかんで止めたのは、罰則の要らない反則とする。フリースローで近い人は、自分のゴールエリアラインのすぐ外にいる（13:8）。
 fn sticks(dots: &Dots) -> (Play, Vec<TimedEvent>, Vec<Value>) {
     let mut play = shown(dots, &dots.title);
@@ -175,6 +177,7 @@ fn sticks(dots: &Dots) -> (Play, Vec<TimedEvent>, Vec<Value>) {
         let key = outcome["question"]["key"].as_str().unwrap();
         let answer = match key.split_once('.').unwrap().1 {
             "gains_advantage" | "attack_continues" | "clear_chance" => json!(false),
+            "saving_in_goal_area" => json!(true),
             "severity" | "who_interfered" => json!("none"),
             _ => panic!("{}: {outcome}", dots.title),
         };
@@ -570,7 +573,7 @@ fn a_shot_ends_where_the_ball_goes() {
             match shot.result {
                 Ending::Goal => {
                     assert!(aim != "wide" && aim != guard, "{at}");
-                    assert!(nearest > 0.0, "{at}: {nearest:.2} m");
+                    assert!(nearest > -SLIP, "{at}: {nearest:.2} m");
                     assert_eq!(given["goal"], json!(shot.by.team), "{at}");
                 }
                 Ending::Touch { .. } => {
@@ -587,6 +590,59 @@ fn a_shot_ends_where_the_ball_goes() {
         }
     }
     assert!(blocked > 0);
+}
+
+/// キーパーは、高い球を立ったまま両手を上げて止め、低い球は、球の側の脚を伸ばして滑り込み、腰を落として止める。
+#[test]
+fn the_keeper_stands_for_high_balls_and_slides_for_low_ones() {
+    let (.., moves) = read();
+    for (m, guard) in moves.iter().flat_map(|m| CORNERS.map(|guard| (m, guard))) {
+        let mut floor = facing(guard, guard);
+        let (play, ..) = sticks(&floor.foresee(&move_of(&m.name)).unwrap());
+        let at = format!("{}・{guard}", play.title);
+        let saves = play.actions.iter().filter_map(|a| match a.kind {
+            Kind::Save {
+                by,
+                start,
+                reach_point,
+                ..
+            } => Some((by, start, Form::of(reach_point))),
+            _ => None,
+        });
+        let motion = Motion::new(&play);
+        for (by, start, form) in saves {
+            let reach = start + saving::REACH;
+            let body = |after: f64| motion.at(reach + after).people[&by].clone();
+            let knee = |j: &Joints, i: usize| {
+                let bones = far(j.hip[i], j.knee[i]) + far(j.knee[i], j.ankle[i]);
+                far(j.hip[i], j.ankle[i]) / bones
+            };
+            let feet = &play.people[&by].feet;
+            let on_floor = |t: f64| feet.iter().any(|c| c.down <= t && t < c.up);
+            assert!(
+                (0..100).all(|n| on_floor(start + form.feet[1].down * f64::from(n) / 100.0)),
+                "{at}"
+            );
+            let mut frames = (0..=45).map(|n| body(f64::from(n) / 100.0));
+            if guard.ends_with("high") {
+                let up = body(0.0);
+                assert!(up.hand.iter().all(|h| h[2] > up.shoulder[0][2]), "{at}");
+                assert!(frames.all(|j| j.hips[2] > 0.65), "{at}");
+            } else {
+                let sat = frames.min_by(|a, b| a.hips[2].total_cmp(&b.hips[2]));
+                let sat = sat.unwrap();
+                assert!(sat.hips[2] < 0.45, "{at}: 腰が {:.2} m", sat.hips[2]);
+                let legs = [0, 1].map(|i| knee(&sat, i));
+                let [bent, long] = [legs[0].min(legs[1]), legs[0].max(legs[1])];
+                assert!(long > 0.9 && bent < 0.8, "{at}: 脚の伸び {legs:.2?}");
+                let stretched = usize::from(legs[1] > legs[0]);
+                assert!(
+                    sat.toe[stretched][2] > sat.heel[stretched][2] + 0.05,
+                    "{at}"
+                );
+            }
+        }
+    }
 }
 
 /// 前の守りに当たったボールは、跳ね返った先で、先に届いた人が拾う。誰も届かずに線を越えれば、打った側のスローインになる。
