@@ -345,6 +345,18 @@ fn bodies_hold_together() {
                 );
             }
         }
+        for w in frames.windows(3) {
+            for (who, j) in &w[2].people {
+                let [first, middle] = [&w[0], &w[1]].map(|f| f.people[who].hips);
+                let ahead = std::array::from_fn(|k| 2.0 * middle[k] - first[k]);
+                let jerk = distance(ahead, j.hips) * 100.0;
+                assert!(
+                    jerk < 3.0,
+                    "{who} の腰の速さが {:.2} 秒に {jerk:.1} m/秒 変わる",
+                    w[1].at
+                );
+            }
+        }
     }
 }
 
@@ -653,6 +665,132 @@ fn a_deflection_is_written_in_order() {
         *dots.pointer_mut(at).unwrap() = to;
         let e = steps::parse(&dots.to_string()).unwrap_err();
         assert!(e.contains(why), "{at}: {e}");
+    }
+}
+
+/// 動き出して `speed`（m/秒）で 3 秒進み、止まる人の体。0.01 秒ごと。`turn` は、体の向きから見た進む向き（度）。
+fn mover(speed: f64, turn: f64, referee: bool) -> Vec<Joints> {
+    let way = turn.to_radians();
+    let mut at = [15.0, 10.0];
+    let path: Vec<[f64; 2]> = (0..125)
+        .map(|i| {
+            let t = f64::from(i) * EVERY;
+            let v = speed * (2.0 * (t - 0.5)).min(2.0 * (4.5 - t)).clamp(0.0, 1.0);
+            at = [at[0] + v * way.cos() * EVERY, at[1] + v * way.sin() * EVERY];
+            at
+        })
+        .collect();
+    let still = vec![[39.0, 10.0]; path.len()];
+    let mut dots = json!({
+        "title": "走る", "every": EVERY, "attack": "white", "goal": [40.0, 10.0], "holder": "white:3",
+        "people": {"white:3": still}, "passes": [],
+    });
+    if referee {
+        dots["referees"] = json!([path, still]);
+    } else {
+        dots["people"]["white:4"] = json!(path);
+    }
+    let play = made(&dots);
+    let motion = Motion::new(&play);
+    let who = "white:4".parse::<Person>().ok();
+    let body = |t: f64| {
+        let mut frame = motion.at(t);
+        if referee {
+            frame.referees.swap_remove(0)
+        } else {
+            frame.people.remove(&who.unwrap()).unwrap()
+        }
+    };
+    (0..480).map(|n| body(f64::from(n) / 100.0)).collect()
+}
+
+/// 一定の速さで進んでいる間。
+fn steady(bodies: &[Joints]) -> &[Joints] {
+    &bodies[150..350]
+}
+
+fn knee_bend(j: &Joints, side: usize) -> f64 {
+    let [thigh, shank] = [(j.hip, j.knee), (j.knee, j.ankle)]
+        .map(|(a, b)| -> Point3 { std::array::from_fn(|k| b[side][k] - a[side][k]) });
+    let dot: f64 = (0..3).map(|k| thigh[k] * shank[k]).sum();
+    let long = distance(thigh, [0.0; 3]) * distance(shank, [0.0; 3]);
+    (dot / long).clamp(-1.0, 1.0).acos().to_degrees()
+}
+
+/// 走りと歩きを分けるのは、両足が宙にある間があるかどうか。走る人は、宙で膝を深く畳む。
+#[test]
+fn runners_leave_the_floor_and_walkers_do_not() {
+    for referee in [false, true] {
+        let read = |speed: f64| {
+            let bodies = mover(speed, 0.0, referee);
+            let some = steady(&bodies);
+            let low = |j: &Joints, s: usize| j.toe[s][2].min(j.heel[s][2]) < 0.02;
+            let flying = some.iter().filter(|j| !low(j, 0) && !low(j, 1)).count();
+            let bends = some.iter().map(|j| knee_bend(j, 0));
+            (flying as f64 / some.len() as f64, bends.fold(0.0, f64::max))
+        };
+        let (flying, bend) = read(1.3);
+        assert!(flying < 0.02, "歩く人が宙にいる割合 {flying:.2}");
+        assert!((45.0..75.0).contains(&bend), "歩く人の膝 {bend:.0} 度");
+        let (flying, bend) = read(5.0);
+        assert!(
+            (0.15..0.5).contains(&flying),
+            "走る人が宙にいる割合 {flying:.2}"
+        );
+        assert!((95.0..130.0).contains(&bend), "走る人の膝 {bend:.0} 度");
+    }
+}
+
+/// 走る選手は前へ倒れ、審判は胴を立てたまま走る。
+#[test]
+fn a_referee_runs_upright() {
+    let lean = |referee: bool| {
+        let bodies = mover(5.0, 0.0, referee);
+        let some = steady(&bodies);
+        let leans = some
+            .iter()
+            .map(|j| (j.neck[0] - j.hips[0]).atan2(j.neck[2] - j.hips[2]));
+        (leans.sum::<f64>() / some.len() as f64).to_degrees()
+    };
+    let (player, referee) = (lean(false), lean(true));
+    assert!((8.0..16.0).contains(&player), "選手 {player:.1} 度");
+    assert!(referee.abs() < 4.0, "審判 {referee:.1} 度");
+}
+
+/// 走り出しから止まるまで、腰の速さが急に変わらない。どの向きへ動いても、足は床に潜らない。
+#[test]
+fn starting_and_stopping_do_not_jerk() {
+    for referee in [false, true] {
+        for speed in [1.0, 2.2, 3.5, 5.5] {
+            // 速い人は進む向きを向くので、横と後ろは遅い人だけ見る。
+            let turns: &[f64] = if speed < 3.0 {
+                &[0.0, 90.0, 180.0]
+            } else {
+                &[0.0]
+            };
+            for turn in turns {
+                let bodies = mover(speed, *turn, referee);
+                let speeds: Vec<Point3> = bodies
+                    .windows(2)
+                    .map(|w| std::array::from_fn(|k| 100.0 * (w[1].hips[k] - w[0].hips[k])))
+                    .collect();
+                for (n, w) in speeds.windows(2).enumerate() {
+                    let jerk = distance(w[0], w[1]);
+                    assert!(
+                        jerk < 1.5,
+                        "{speed} m/秒・{turn} 度の {n} コマ目で、腰が {jerk:.1} m/秒 変わる"
+                    );
+                }
+                for (n, j) in bodies.iter().enumerate() {
+                    let lowest = j.toe.iter().chain(&j.heel).map(|p| p[2]);
+                    let lowest = lowest.fold(f64::MAX, f64::min);
+                    assert!(
+                        lowest > -0.01,
+                        "{speed} m/秒・{turn} 度の {n} コマ目で、足が {lowest:.2} m"
+                    );
+                }
+            }
+        }
     }
 }
 
