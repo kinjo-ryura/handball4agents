@@ -18,6 +18,7 @@ pub mod play_scene;
 pub mod pose;
 pub mod rebound;
 pub mod ruling;
+mod running;
 pub mod saving;
 pub mod scene;
 pub mod steps;
