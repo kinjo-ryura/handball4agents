@@ -376,6 +376,16 @@ impl Attack {
         shaking || self.rushing().is_some() || shoots || self.feeding()
     }
 
+    /// 今動きを頼んでも、打つか味方へ出すまで、始まらないか。
+    pub fn committed(&self) -> bool {
+        self.running_up() || self.leap().is_some()
+    }
+
+    /// 打ったシュートが、まだ終わっていないか。
+    pub fn shooting(&self) -> bool {
+        self.shot.is_some()
+    }
+
     /// 打つ人が、今決めれば出す相手。
     pub fn feeds(&self) -> Option<usize> {
         self.feed.filter(|to| self.aiming() && *to != self.holder)
