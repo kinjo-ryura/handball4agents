@@ -385,12 +385,11 @@ impl Floor {
         // 必ず打つなら、もうボールを持った人が決めるまでだけ待つ。途中で決め直させると、もう見せた足と合わなくなる。
         let must = matches!(order, Order::Move { by, must_shoot: true, .. }
             if by.is_none_or(|by| by == self.attacker));
-        let runs_up = |a: &Attack| match order {
-            Order::Move { .. } if must => a.choosing(),
-            Order::Move { .. } => a.running_up(),
-            _ => false,
+        let waits = |a: &Attack| match order {
+            Order::Move { .. } if !must => a.committed(),
+            _ => a.leap().is_some() || (must && a.choosing()),
         };
-        let settled = |a: &Attack| a.leap().is_none() && a.hold.is_none() && !runs_up(a);
+        let settled = |a: &Attack| a.hold.is_none() && !waits(a);
         while attacks && !self.attack.as_ref().is_none_or(settled) {
             self.advance(TICK);
         }
@@ -905,6 +904,8 @@ impl Floor {
                 attacker: self.attacker,
                 playing: attack.playing(),
                 aiming: attack.aiming().then(|| self.number(true, attack.holder)),
+                committed: attack.hold.is_none() && attack.committed(),
+                shooting: attack.shooting(),
             },
             people: [white, black],
             referees: referees.map(|p| on_court(end, p)),

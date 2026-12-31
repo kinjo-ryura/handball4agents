@@ -130,6 +130,12 @@ impl Part {
         };
         self.calls.iter().flat_map(call).collect()
     }
+
+    /// コマごとに、今頼んだ動きが、すぐ始まるなら 0、打つ動きだけが間に合うなら 1（`Now::committed`）、どれも間に合わないなら 2（`Now::shooting`）。
+    pub fn committed_numbers(&self) -> Vec<f32> {
+        let late = |now: &Now| f32::from(u8::from(now.committed) + u8::from(now.shooting));
+        self.shown.iter().map(late).collect()
+    }
 }
 
 /// ページへ渡す 15 の関節。

@@ -43,8 +43,8 @@ fn move_by(name: &str, by: Team) -> Order {
     order(json!({"do": "move", "name": name, "by": by}))
 }
 
-fn must_shoot() -> Order {
-    order(json!({"do": "move", "name": "すぐ打つ", "by": "white", "must_shoot": true}))
+fn must_shoot(name: &str) -> Order {
+    order(json!({"do": "move", "name": name, "by": "white", "must_shoot": true}))
 }
 
 /// 体の部分と、1 秒で動ける長さ（m）。
@@ -154,7 +154,10 @@ fn a_button_works_from_the_frame_on_screen() {
 #[test]
 fn a_shot_can_be_aimed_while_the_ball_is_in_hand() {
     let asks = MOVES.map(|name| (name, move_by(name, Team::White)));
-    for (name, ask) in asks.into_iter().chain([("必ず打つ", must_shoot())]) {
+    for (name, ask) in asks
+        .into_iter()
+        .chain([("必ず打つ", must_shoot("すぐ打つ"))])
+    {
         let mut stream = stream();
         let before = stream.more(&[], 3.0).unwrap();
         stream.back(60);
@@ -217,8 +220,8 @@ fn the_ball_can_be_dropped_while_it_is_in_hand() {
     let mut stream = stream();
     let before = stream.more(&[], 3.0).unwrap();
     stream.back(60);
-    let ask = json!({"do": "move", "name": "スクリーン", "by": "white", "must_shoot": true});
-    let first = stream.more(&[order(ask)], 6.0).unwrap();
+    let ask = must_shoot("スクリーン");
+    let first = stream.more(&[ask], 6.0).unwrap();
     let frames = [&before.frames[..60], &first.frames].concat();
     let mut shown = before.shown[..60].to_vec();
     shown.extend(first.shown);
@@ -270,8 +273,8 @@ fn a_drop_from_the_floor_can_be_taken_back() {
         for by in ["左バック", "センター", "右バック"] {
             let mut stream = Stream::new(floor.clone()).unwrap();
             let name = format!("すぐ打つ（{by}）");
-            let ask = json!({"do": "move", "name": name, "by": "white", "must_shoot": true});
-            let shown = stream.more(&[defend(wall), order(ask)], 8.0).unwrap().shown;
+            let ask = must_shoot(&name);
+            let shown = stream.more(&[defend(wall), ask], 8.0).unwrap().shown;
             let start = shown.iter().position(|now| now.aiming.is_some()).unwrap();
             let same = |now: &&Now| now.aiming == shown[start].aiming;
             let long = shown[start..].iter().take_while(same).count();
@@ -293,8 +296,8 @@ fn a_drop_from_the_floor_can_be_taken_back() {
 #[test]
 fn a_new_formation_waits_for_the_landing() {
     let mut stream = stream();
-    let ask = json!({"do": "move", "name": "スクリーン", "by": "white", "must_shoot": true});
-    let orders = [order(ask), order(json!({"do": "feed", "to": "PV"}))];
+    let ask = must_shoot("スクリーン");
+    let orders = [ask, order(json!({"do": "feed", "to": "PV"}))];
     let part = stream.more(&orders, 8.0).unwrap();
     let start = part
         .shown
@@ -330,12 +333,8 @@ fn a_new_formation_waits_for_the_landing() {
 fn a_drop_is_the_same_in_small_parts() {
     for wall in ["6-0", "5-1", "4-2", "3-2-1", "3-3"] {
         for name in MOVES {
-            let ask = json!({"do": "move", "name": name, "by": "white"});
-            let orders = [
-                defend(wall),
-                order(ask),
-                order(json!({"do": "feed", "to": "PV"})),
-            ];
+            let ask = move_by(name, Team::White);
+            let orders = [defend(wall), ask, order(json!({"do": "feed", "to": "PV"}))];
             let mut stream = stream();
             stream.more(&orders, 1.0).unwrap();
             let once = stream.clone().more(&[], 14.0).unwrap();
@@ -424,7 +423,7 @@ fn a_must_shoot_move_is_quick_from_anywhere() {
         let mut stream = stream.clone();
         stream.back(pressed as u64);
         let (mut frames, mut shown) = (before[..pressed].to_vec(), vec![]);
-        let mut orders = vec![must_shoot()];
+        let mut orders = vec![must_shoot("すぐ打つ")];
         let shot = |shown: &[Now]| {
             shown.iter().any(|now| now.aiming.is_some()) && !shown.last().unwrap().playing
         };
@@ -624,4 +623,47 @@ fn a_referee_calls_a_foul() {
         gaps[0] > 0.4 && gaps[1] < 0.2 && gaps[2] < 0.2,
         "{gaps:.2?}"
     );
+}
+
+/// `Now::committed` の間は、どの動きを頼んでも、今のシュートが同じに終わる。その前なら、頼んだ動きになる。
+#[test]
+fn a_move_asked_while_committed_does_not_start() {
+    let ask = |name: &str| match name {
+        "すぐ打つ" | "スクリーン" => must_shoot(name),
+        _ => move_by(name, Team::White),
+    };
+    let mut shots = 0;
+    for name in MOVES {
+        let mut stream = stream();
+        let part = stream.more(&[ask(name)], 12.0).unwrap();
+        for (now, late) in part.shown.iter().zip(part.committed_numbers()) {
+            assert_eq!([now.committed, now.shooting], [late >= 1.0, late == 2.0]);
+        }
+        let shown = &part.shown;
+        let start = shown.iter().position(|now| now.committed).unwrap();
+        let ends = shown[start..].iter().position(|now| !now.committed);
+        let end = start + ends.unwrap();
+        // 味方へ出すかもしれない間は、出した後で、頼んだ動きが始まることがある。
+        let aims = (start..end).filter(|k| shown[*k].aiming.is_some());
+        shots += usize::from(shown[start..end].iter().any(|now| now.shooting));
+        for k in (0..start).step_by(20).chain(aims.step_by(4)) {
+            let mut before = stream.clone();
+            before.back(k as u64);
+            let count = if k < start {
+                3 * RATE as usize
+            } else {
+                end - k
+            };
+            for pair in MOVES.chunks(2) {
+                let made = |name: &&str| {
+                    let mut stream = before.clone();
+                    let part = stream.more(&[ask(name)], count as f64 / RATE).unwrap();
+                    part.ball[..2 * count].to_vec()
+                };
+                let same = made(&pair[0]) == made(&pair[1]);
+                assert_eq!(same, k >= start, "{name}・{k}・{pair:?}");
+            }
+        }
+    }
+    assert!(shots > 1, "{shots}");
 }
