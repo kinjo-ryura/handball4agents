@@ -7,7 +7,7 @@ use handball4agents::formation::Formations;
 use handball4agents::gait::jump;
 use handball4agents::play::{self, Kind, Play, Point3, Target};
 use handball4agents::play_scene::TimedEvent;
-use handball4agents::pose::Motion;
+use handball4agents::pose::{Joints, Motion};
 use handball4agents::scene::{Event, Id, Person};
 use handball4agents::steps::{Dots, Ending, Stop};
 use handball4agents::{formation, moves, play_scene, steps, touch};
@@ -753,17 +753,84 @@ fn bodies_hold_together_there_and_back() {
             for (who, j, old) in people.chain(whistles) {
                 let head = far(old.head, j.head) * 100.0;
                 let foot = [0, 1].map(|i| far(old.ankle[i], j.ankle[i]) * 100.0);
+                let hand = [0, 1].map(|i| far(old.hand[i], j.hand[i]) * 100.0);
+                let throws = play.actions.iter().any(|a| {
+                    matches!(&a.kind, Kind::Throw(s)
+                        if s.draw < now.at && now.at < s.release + 0.1 && s.by.to_string() == who)
+                });
                 assert!(
                     // 預けて走り出す人は、0.4 秒で 7 m/秒になる（squad.rs の DASH）。
                     // 投げ終えて下がり始める人は、足を寄せるときに頭が 0.05 秒で 0.4 m 動くことがある。
                     // 走り込んで受けてすぐ出す人は、後ろに残した足が床を離れる 1 コマだけ、足が 22 m/秒になる。
-                    head < 12.0 && foot[0].max(foot[1]) < 23.0,
-                    "{}・{aim} を {guard}・{who}・{:.2} 秒: 頭 {head:.0}・足 {foot:.0?} m/秒",
+                    // 投げる手は、投げる間だけ速い。
+                    head < 12.0
+                        && foot[0].max(foot[1]) < 23.0
+                        && (throws || hand[0].max(hand[1]) < 25.0),
+                    "{}・{aim} を {guard}・{who}・{:.2} 秒: 頭 {head:.0}・足 {foot:.0?}・手 {hand:.0?} m/秒",
                     m.name,
                     now.at
                 );
             }
             was = now;
+        }
+    }
+}
+
+/// 待つ人と審判は手を下ろし、受ける前には上げている。守る人は、ボールが近いと手を広げる。
+#[test]
+fn hands_come_up_only_when_needed_soon() {
+    let mut floor = floor();
+    // ボールの近くまで出る守り。
+    floor.foresee(&formation_of("defense", "3-2-1")).unwrap();
+    let (play, ..) = sticks(&floor.foresee(&Order::Circulate).unwrap());
+    let motion = Motion::new(&play);
+    let attack = play.state.possession().unwrap();
+    // 受ける 1.3 秒前から、投げて 1 秒後まで。最後に受けた人は、持ったまま。
+    let busy = |who: Person, t: f64| {
+        play.actions.iter().any(|a| match &a.kind {
+            Kind::Catch { by, at, .. } => *by == who && at - 1.3 < t && t < at + 2.0,
+            Kind::Throw(s) => s.by == who && s.draw - 2.0 < t && t < s.release + 1.0,
+            _ => false,
+        })
+    };
+    // 肩から手までの下がり（腕を伸ばした長さに対する比）。
+    let low = |j: &Joints| [0, 1].map(|i| (j.shoulder[i][2] - j.hand[i][2]) / (0.402 * 1.85));
+    let (mut waited, mut spread) = (0, [vec![], vec![]]);
+    for n in 0..(play.duration * 10.0) as u32 {
+        let t = f64::from(n) / 10.0;
+        let (now, next) = (motion.at(t), motion.at(t + 0.1));
+        let still = |a: &Joints, b: &Joints| far(a.hips, b.hips) < 0.05;
+        for (j, next) in now.referees.iter().zip(&next.referees) {
+            assert!(
+                !still(j, next) || low(j).iter().all(|l| *l > 0.7),
+                "審判 {t}"
+            );
+        }
+        let ball = now.ball.unwrap();
+        for (who, j) in &now.people {
+            if who.id == Id::Player(1) || !still(j, &next.people[who]) {
+                continue;
+            }
+            if who.team != attack {
+                let away = (j.hips[0] - ball[0]).hypot(j.hips[1] - ball[1]);
+                if !(4.0..7.0).contains(&away) {
+                    spread[usize::from(away < 4.0)].push(far(j.hand[0], j.hand[1]));
+                }
+            } else if !busy(*who, t) {
+                assert!(low(j).iter().all(|l| *l > 0.7), "{who} {t}: {:?}", low(j));
+                waited += 1;
+            }
+        }
+    }
+    assert!(waited > 100, "{waited}");
+    let [away, near] = spread.map(|all| all.iter().sum::<f64>() / all.len() as f64);
+    assert!(near > away + 0.1, "近い {near:.2} m・遠い {away:.2} m");
+    for a in &play.actions {
+        if let Kind::Catch { by, at, .. } = &a.kind
+            && *at > 1.0
+        {
+            let low = low(&motion.at(at - 0.3).people[by]);
+            assert!(low.iter().all(|l| *l < 0.2), "{by} {at}: {low:?}");
         }
     }
 }

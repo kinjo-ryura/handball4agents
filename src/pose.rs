@@ -11,7 +11,7 @@ use crate::play::{
     BALL_RADIUS, Body, Contact, DrawPath, FOOT_LENGTH, GRAVITY, Kind, Play, Point3, Side, Throw,
 };
 use crate::saving;
-use crate::scene::{Person, Phase};
+use crate::scene::{Person, Phase, Team};
 
 // 身長に対する比。
 const THIGH: f64 = 0.245;
@@ -261,14 +261,61 @@ pub(crate) mod signalling {
     pub const ELBOWS_OUT: Point3 = [0.2, 1.0, 0.0];
 }
 
+/// ボールが近いときの、守る人の構え。
+struct Stance {
+    /// 構え切るボールまでの長さと、構え始める長さ（m）。
+    within: [f64; 2],
+    /// 走る間は、構えを解く。
+    only_still: bool,
+    /// 腰の高さ（身長に対する比）と、胴の前傾（ラジアン）。
+    hips: f64,
+    lean: f64,
+    /// 立つか歩いているときと、走っているときの手。
+    hands: [Point3; 2],
+}
+
+/// 動作の無い間の姿。手は、使う時が近いほど上げておく。手の値は、肩から見た（前、外、上。腕の長さに対する比）。
+/// 前傾はラジアン。
+mod waiting {
+    use super::{Point3, Stance};
+
+    /// 床に立つ腰の高さ（身長に対する比）。
+    pub const HIPS: f64 = 0.495;
+    /// 立つか歩いているときと、走っているときの、手の真ん中と前傾。
+    pub const HANGING: Point3 = [0.22, 0.16, -0.86];
+    pub const LEAN: f64 = 0.06;
+    pub const RUNNING: Point3 = [0.44, 0.10, -0.51];
+    pub const RUNNING_LEAN: f64 = 0.14;
+    /// 歩きから走りに変わる間の速さ（m/秒）。
+    pub const RUN: [f64; 2] = [2.0, 3.5];
+    /// 受けるまでの秒と、そのときの手。
+    pub const CATCHING: [(f64, Point3); 3] = [
+        (0.9, [0.46, 0.06, -0.60]),
+        (0.5, [0.44, 0.07, -0.50]),
+        (0.3, [0.65, -0.04, 0.10]),
+    ];
+    pub const GUARDING: Stance = Stance {
+        within: [4.5, 6.0],
+        only_still: false,
+        hips: HIPS,
+        lean: 0.18,
+        hands: [[0.17, 0.29, -0.80], [0.24, 0.41, -0.56]],
+    };
+    /// 構えるか緩めるのにかける長さ（秒）。
+    pub const SHIFT: f64 = 0.8;
+}
+
 /// キーパー。構えの手の高さと、重心の動き始めだけがハンドボールの実測で、ほかは仮の値。
 mod keeping {
-    use super::Point3;
+    use super::Stance;
 
-    /// 構えの腰の高さ（身長に対する比）・胴の前傾（ラジアン）・手。
-    pub const HIPS: f64 = 0.44;
-    pub const LEAN: f64 = 0.38;
-    pub const HANDS: Point3 = [0.35, 0.42, -0.62];
+    pub const READY: Stance = Stance {
+        within: [15.0, 20.0],
+        only_still: true,
+        hips: 0.44,
+        lean: 0.38,
+        hands: [[0.35, 0.42, -0.62]; 2],
+    };
     /// 動き出しからの秒と、腰が横へ動いた距離（m）・速さ（m/秒）。
     pub const SHIFT: &[(f64, f64, f64)] =
         &[(0.0, 0.0, 0.0), (0.09, 0.01, 0.09), (0.19, 0.02, 0.31)];
@@ -319,9 +366,11 @@ pub struct Motion<'a> {
     play: &'a Play,
     figures: BTreeMap<Person, Figure>,
     referees: Vec<Figure>,
-    /// ボールが人の手に入ったか、離れた時刻と所。時刻の順。
-    ball: Vec<(f64, Point3, Step)>,
+    ball: Ball,
 }
+
+/// ボールが人の手に入ったか、離れた時刻と所。時刻の順。
+struct Ball(Vec<(f64, Point3, Step)>);
 
 enum Step {
     Free(Point3),
@@ -332,13 +381,13 @@ enum Step {
 
 impl<'a> Motion<'a> {
     pub fn new(play: &'a Play) -> Self {
-        let mut figures: BTreeMap<Person, Figure> = play
-            .people
-            .iter()
-            .map(|(p, b)| (*p, Figure::new(play, Some(*p), b)))
-            .collect();
+        let whereabouts = Whereabouts::new(play);
+        let figure = |who, body| Figure::new(play, &whereabouts, who, body);
+        let people = play.people.iter();
+        let mut figures: BTreeMap<Person, Figure> =
+            people.map(|(p, b)| (*p, figure(Some(*p), b))).collect();
         let referees = play.referees.iter();
-        let mut referees: Vec<_> = referees.map(|b| Figure::new(play, None, b)).collect();
+        let mut referees: Vec<_> = referees.map(|b| figure(None, b)).collect();
         for a in &play.actions {
             if let Kind::Foul {
                 by,
@@ -363,12 +412,54 @@ impl<'a> Motion<'a> {
                 }
             }
         }
+        let ball = Ball::new(play, |s| {
+            figures[&s.by].joints(s.release).hand[index(play.people[&s.by].throwing_hand)]
+        });
+        Motion {
+            play,
+            figures,
+            referees,
+            ball,
+        }
+    }
+
+    pub fn at(&self, t: f64) -> Frame {
+        let people: BTreeMap<Person, Joints> = self
+            .figures
+            .iter()
+            .map(|(p, f)| (*p, f.joints(t)))
+            .collect();
+        let held = |by| people[&by].hand[self.throws_with(by)];
+        let ball = self.ball.at(t, held);
+        Frame {
+            at: t,
+            people,
+            referees: self.referees.iter().map(|f| f.joints(t)).collect(),
+            ball,
+        }
+    }
+
+    /// ボールだけの所。
+    pub fn ball_at(&self, t: f64) -> Option<Point3> {
+        self.ball.at(t, |by| {
+            self.figures[&by].joints(t).hand[self.throws_with(by)]
+        })
+    }
+
+    fn throws_with(&self, who: Person) -> usize {
+        index(self.play.people[&who].throwing_hand)
+    }
+}
+
+impl Ball {
+    /// `from` は、投げた時のボールの所。
+    fn new(play: &Play, from: impl Fn(&Throw) -> Point3) -> Self {
         let mut ball: Vec<(f64, Point3, Step)> = Vec::new();
         if let Some((at, p)) = play.ball_from {
             ball.push((at, p, Step::Free(p)));
         } else if let Some(h) = &play.state.ball.handling
             && h.phase == Phase::Held
-            && figures.contains_key(&h.by)
+            && play.people.contains_key(&h.by)
         {
             // 始まる前から持っている人。
             ball.push((f64::MIN, [0.0; 3], Step::Held(h.by)));
@@ -377,8 +468,7 @@ impl<'a> Motion<'a> {
             match &a.kind {
                 Kind::Catch { by, at, point } => ball.push((*at, *point, Step::Held(*by))),
                 Kind::Throw(s) => {
-                    let hand = index(play.people[&s.by].throwing_hand);
-                    let from = figures[&s.by].joints(s.release).hand[hand];
+                    let from = from(s);
                     ball.push((s.release, from, Step::Free(from)))
                 }
                 Kind::Touch {
@@ -405,53 +495,15 @@ impl<'a> Motion<'a> {
             }
         }
         ball.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Motion {
-            play,
-            figures,
-            referees,
-            ball,
-        }
+        Ball(ball)
     }
 
-    pub fn at(&self, t: f64) -> Frame {
-        let people: BTreeMap<Person, Joints> = self
-            .figures
-            .iter()
-            .map(|(p, f)| (*p, f.joints(t)))
-            .collect();
-        let ball = self.ball(t, &people);
-        Frame {
-            at: t,
-            people,
-            referees: self.referees.iter().map(|f| f.joints(t)).collect(),
-            ball,
-        }
-    }
-
-    /// ボールだけの所。
-    pub fn ball_at(&self, t: f64) -> Option<Point3> {
-        let holder = self
-            .ball
-            .iter()
-            .rev()
-            .find(|s| s.0 <= t)
-            .and_then(|s| match s.2 {
-                Step::Held(by) => Some(by),
-                _ => None,
-            });
-        let people = holder.map(|by| (by, self.figures[&by].joints(t)));
-        self.ball(t, &people.into_iter().collect())
-    }
-
-    /// 飛んでいる間は放物線、持っている間は投げる手。
-    fn ball(&self, t: f64, people: &BTreeMap<Person, Joints>) -> Option<Point3> {
-        let steps = &self.ball;
+    /// 飛んでいる間は放物線、持っている間は `held`。
+    fn at(&self, t: f64, held: impl Fn(Person) -> Point3) -> Option<Point3> {
+        let steps = &self.0;
         let i = steps.iter().rposition(|s| s.0 <= t)?;
         match (&steps[i].2, steps.get(i + 1)) {
-            (Step::Held(by), _) => {
-                let hand = self.play.people[by].throwing_hand;
-                Some(people[by].hand[index(hand)])
-            }
+            (Step::Held(by), _) => Some(held(*by)),
             (Step::Free(from), Some((end, to, next))) => {
                 let total = end - steps[i].0;
                 let s = (t - steps[i].0) / total;
@@ -688,19 +740,109 @@ pub fn heel(body: &Body, c: &Contact) -> [f64; 2] {
     [c.toe[0] - d[0] * FOOT_LENGTH, c.toe[1] - d[1] * FOOT_LENGTH]
 }
 
+/// 人とボールのおおよその所。体の形を決める前に、ボールまでの長さを知るために使う。
+struct Whereabouts {
+    people: BTreeMap<Person, Track>,
+    ball: Ball,
+    /// 攻めるチームが決まった時刻と、そのチーム。時刻の順。
+    attacks: Vec<(f64, Team)>,
+}
+
+impl Whereabouts {
+    fn new(play: &Play) -> Self {
+        let course = |body: &Body| {
+            let mut course = Track::default();
+            for c in &body.feet {
+                course.push(c.down + 0.1, [c.toe[0], c.toe[1], 0.0]);
+                course.push(c.up - 0.1, [c.toe[0], c.toe[1], 0.0]);
+            }
+            course.sorted()
+        };
+        let people = play.people.iter().map(|(p, b)| (*p, course(b)));
+        let people: BTreeMap<Person, Track> = people.collect();
+        let ball = Ball::new(play, |s| people[&s.by].at(s.release));
+        Whereabouts {
+            people,
+            ball,
+            attacks: Self::attacks(play),
+        }
+    }
+
+    /// ボールを受けるか投げたチームが攻める。シュートの後は、次に触る前に入れ替わることがある。
+    fn attacks(play: &Play) -> Vec<(f64, Team)> {
+        let turns = play.turns().into_iter().map(|at| (at, None));
+        let mut told: Vec<(f64, Option<Team>)> = turns.collect();
+        told.extend(play.actions.iter().filter_map(|a| match &a.kind {
+            Kind::Catch { by, at, .. } => Some((*at, Some(by.team))),
+            Kind::Throw(s) => Some((s.release, Some(s.by.team))),
+            _ => None,
+        }));
+        told.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let handling = play.state.ball.handling.as_ref().map(|h| h.by.team);
+        let first = handling.or(told.iter().find_map(|k| k.1));
+        let Some(mut team) = play.state.possession().or(first) else {
+            return Vec::new();
+        };
+        let mut attacks = vec![(f64::MIN, team)];
+        for (at, by) in told {
+            team = by.unwrap_or_else(|| team.other());
+            attacks.push((at, team));
+        }
+        attacks
+    }
+
+    /// 時刻 `t` に、ボールがどれだけ近いか。`near` より近ければ 1、`far` より遠ければ 0。ボールが無ければ 1。
+    fn close(&self, who: Person, t: f64, [near, far]: [f64; 2]) -> f64 {
+        let ball = self.ball.at(t, |by| self.people[&by].at(t));
+        ball.map_or(1.0, |ball| {
+            let gap = sub(ball, self.people[&who].at(t));
+            smooth((far - gap[0].hypot(gap[1])) / (far - near))
+        })
+    }
+
+    /// `who` がボールに備えている度合い（0〜1）。攻めている間は 0。どちらが攻めているか分からなければ、備える。
+    fn alert(&self, duration: f64, who: Person, within: [f64; 2]) -> Track {
+        const EVERY: f64 = 0.1;
+        let half = (waiting::SHIFT / 2.0 / EVERY).round() as i32;
+        let last = (duration / EVERY).ceil() as i32;
+        let sharp = |n: i32| {
+            let t = f64::from(n) * EVERY;
+            // ボールが来ることは先に見えるが、攻守が入れ替わることは、入れ替わるまで分からない。
+            let seen = t - waiting::SHIFT / 2.0;
+            let attack = self.attacks.iter().rfind(|k| k.0 <= seen);
+            if attack.is_none_or(|k| k.1 != who.team) {
+                self.close(who, t, within)
+            } else {
+                0.0
+            }
+        };
+        let sharp: Vec<f64> = (0..=last).map(sharp).collect();
+        let mut track = Track::default();
+        for n in 0..=last {
+            let around = (n - half..=n + half).map(|k| sharp[k.clamp(0, last) as usize]);
+            let even = around.sum::<f64>() / f64::from(2 * half + 1);
+            track.push(f64::from(n) * EVERY, [even, 0.0, 0.0]);
+        }
+        track
+    }
+}
+
 /// 持ち始めか持ち終わりが書かれていないときに、持っていることにする長さ（秒）。
 const UNTOLD: f64 = 1e4;
 
 struct Figure {
     height: f64,
-    goalkeeper: bool,
+    ready: Stance,
+    /// ボールに備えている度合い（0〜1）。
+    alert: Track,
     feet: Vec<Contact>,
     facing: Track,
     /// 腰の真ん中。
     floor: Track,
+    /// 腰の高さ（m）と、構えて落とす分をどれだけ足すか（0〜1）。
     level: Track,
-    /// 胴の傾き（前、右。ラジアン）。
-    tilt: Track,
+    /// 胴の傾き（前、右。ラジアン）と、`leaning` をどれだけ足すか（0〜1）。
+    leans: Track,
     /// 足が宙にある間の、腰から見た足首（前、右、上。m）。
     swings: Vec<(Side, f64, f64, Track)>,
     /// 肩から見た手（前、外、上。腕の長さに対する比）。受けてから投げ終わるまでなど、続く動作ごとに 1 つ。
@@ -726,7 +868,7 @@ const SIDES: [Side; 2] = [Side::Left, Side::Right];
 
 impl Figure {
     /// `who` が無ければ、審判。
-    fn new(play: &Play, who: Option<Person>, body: &Body) -> Self {
+    fn new(play: &Play, known: &Whereabouts, who: Option<Person>, body: &Body) -> Self {
         let mut throws: Vec<&Throw> = play
             .actions
             .iter()
@@ -786,14 +928,23 @@ impl Figure {
         // しゃがんで拾うものと、立ったまま受けるもの。
         let (stoops, upright): (_, Vec<_>) =
             caught.partition(|(_, point)| point[2] < stooping::BELOW * body.height);
+        let ready = if who.is_some_and(|who| play.state.is_goalkeeper(who)) {
+            keeping::READY
+        } else {
+            waiting::GUARDING
+        };
         let mut f = Figure {
             height: body.height,
-            goalkeeper: who.is_some_and(|who| play.state.is_goalkeeper(who)),
+            alert: match who {
+                Some(who) => known.alert(play.duration, who, ready.within),
+                None => Track::from_table(&[(0.0, [0.0; 3])]),
+            },
+            ready,
             feet,
             facing: facing(body),
             floor: Track::default(),
             level: Track::default(),
-            tilt: Track::default(),
+            leans: Track::default(),
             swings: Vec::new(),
             arms: [Vec::new(), Vec::new()],
             elbows: Default::default(),
@@ -984,7 +1135,7 @@ impl Figure {
         }
         self.floor = floor.sorted();
         for t in standing {
-            level.push(t, [self.upright(t) * h, 0.0, 0.0]);
+            level.push(t, [waiting::HIPS * h, 1.0, 0.0]);
         }
         let mut floor = std::mem::take(&mut self.floor);
         for s in &self.saving {
@@ -1003,7 +1154,7 @@ impl Figure {
         }
         self.floor = floor.sorted();
         for (at, _) in &self.stoops {
-            let (running, _) = self.running(*at);
+            let running = self.running(*at);
             let hips = stooping::HIPS + running * (stooping::RUNNING_HIPS - stooping::HIPS);
             level.push(*at, [hips * h, 0.0, 0.0]);
         }
@@ -1020,7 +1171,7 @@ impl Figure {
                 };
                 let leg = 0.99 * (THIGH + SHANK) * h;
                 let z = (leg * leg - far * far).max(0.0).sqrt() + ANKLE_HEIGHT;
-                let most = (self.upright(c.down) + 0.01) * h;
+                let most = (waiting::HIPS + 0.01) * h - self.sink(c.down);
                 level.push(c.down, [z.clamp(0.42 * h, most), 0.0, 0.0]);
             }
         }
@@ -1126,28 +1277,55 @@ impl Figure {
         // 低い球ほど腰を落とす。
         let high = ((s.point[2] / h - 0.3) / 0.7).clamp(0.0, 1.0);
         let low = [(0.36 + 0.09 * high) * h, 0.0, 0.0];
-        level.push(s.start, [keeping::HIPS * h, 0.0, 0.0]);
+        level.push(s.start, [waiting::HIPS * h, 1.0, 0.0]);
         level.push(s.reach, low);
         level.push(end, low);
     }
 
-    /// 走っている度合い。セーブの横への踏み出しは、走りに数えない。
-    fn running(&self, t: f64) -> (f64, Point3) {
-        let v = scale(sub(self.floor.at(t + 0.02), self.floor.at(t - 0.02)), 25.0);
-        let mut saving = self.saving.iter();
-        let saving = saving.any(|s| s.start < t && t < s.reach + 1.0);
-        let run = if saving { 0.0 } else { (length(v) - 0.5) / 1.5 };
-        (run.clamp(0.0, 1.0), v)
+    fn velocity(&self, t: f64) -> Point3 {
+        scale(sub(self.floor.at(t + 0.02), self.floor.at(t - 0.02)), 25.0)
     }
 
-    /// 床に立つ腰の高さ（身長に対する比）。キーパーは、走っていなければ構えて低い。
-    fn upright(&self, t: f64) -> f64 {
-        const TALL: f64 = 0.495;
-        if self.goalkeeper {
-            TALL + (1.0 - self.running(t).0) * (keeping::HIPS - TALL)
+    /// 動いている度合い（0〜1）。セーブの横への踏み出しは数えない。
+    fn running(&self, t: f64) -> f64 {
+        let run = ((length(self.velocity(t)) - 0.5) / 1.5).clamp(0.0, 1.0);
+        self.saving.iter().fold(run, |run, s| {
+            let begun = smooth((t - s.start) / 0.2 + 1.0);
+            run * (1.0 - begun * smooth((s.reach + 1.0 - t) / 0.4))
+        })
+    }
+
+    /// 立つか歩いていれば 0、走っていれば 1。
+    fn fast(&self, t: f64) -> f64 {
+        let [walk, run] = waiting::RUN;
+        smooth((length(self.velocity(t)) - walk) / (run - walk))
+    }
+
+    /// 構えている度合い（0〜1）。
+    fn alert(&self, t: f64) -> f64 {
+        let alert = self.alert.at(t)[0];
+        if self.ready.only_still {
+            alert * (1.0 - self.running(t))
         } else {
-            TALL
+            alert
         }
+    }
+
+    /// 構えて腰を落とす分（m）。
+    fn sink(&self, t: f64) -> f64 {
+        self.alert(t) * (waiting::HIPS - self.ready.hips) * self.height
+    }
+
+    /// 動作の無い間の、胴の前傾（ラジアン）。
+    fn leaning(&self, t: f64) -> f64 {
+        let easy = waiting::LEAN + self.fast(t) * (waiting::RUNNING_LEAN - waiting::LEAN);
+        easy + self.alert(t) * (self.ready.lean - easy)
+    }
+
+    /// 胴の傾き（前、右。ラジアン）。
+    fn tilt(&self, t: f64) -> Point3 {
+        let [forward, right, share] = self.leans.at(t);
+        [forward + share * self.leaning(t), right, 0.0]
     }
 
     /// つま先を床に残して、かかとを pitch だけ上げたときの足首。
@@ -1161,7 +1339,8 @@ impl Figure {
 
     fn hips(&self, t: f64) -> Point3 {
         let p = self.floor.at(t);
-        [p[0], p[1], self.level.at(t)[0]]
+        let [up, share, _] = self.level.at(t);
+        [p[0], p[1], up - share * self.sink(t)]
     }
 
     fn chest(&self, t: f64) -> f64 {
@@ -1170,7 +1349,7 @@ impl Figure {
 
     /// 骨盤の向き。走っている間は胸より進む向きに寄り、シュートで跳ぶ間は連動の表に従う。
     fn pelvis(&self, t: f64) -> f64 {
-        let (running, v) = self.running(t);
+        let (running, v) = (self.running(t), self.velocity(t));
         let chest = self.chest(t);
         let turn = (v[1].atan2(v[0]).to_degrees() - chest + 540.0).rem_euclid(360.0) - 180.0;
         // 後ろや横へ動く人は、体を回さない。
@@ -1217,7 +1396,7 @@ impl Figure {
         upright: &[(f64, Point3)],
     ) {
         let mut tilt = Track::default();
-        let ready = [if self.goalkeeper { keeping::LEAN } else { 0.14 }, 0.0, 0.0];
+        let ready = [0.0, 0.0, 1.0];
         // 投げている途中から始まるなら、0 秒はもう構えていない。
         if throws.first().is_none_or(|s| s.draw > 0.0) {
             tilt.push(0.0, ready);
@@ -1276,8 +1455,9 @@ impl Figure {
             }
         };
         for (at, point) in upright {
-            let bent = self.reach(self.near_hand(*at, *point), *at, ready, *point);
-            if bent != ready {
+            let from = [self.leaning(*at), 0.0, 0.0];
+            let bent = self.reach(self.near_hand(*at, *point), *at, from, *point);
+            if bent != from {
                 bend(*at, bent);
             }
         }
@@ -1294,7 +1474,7 @@ impl Figure {
                 k.value[0] -= short.max(0.0);
             }
         }
-        self.tilt = tilt.sorted();
+        self.leans = tilt.sorted();
     }
 
     fn near_hand(&self, t: f64, target: Point3) -> Side {
@@ -1506,7 +1686,7 @@ impl Figure {
 
     /// 世界の点を、その時刻の肩から見た位置（腕の長さに対する比）に直す。
     fn hand_at(&self, side: Side, t: f64, target: Point3) -> Point3 {
-        let from = self.shoulder(side, t, self.tilt.at(t));
+        let from = self.shoulder(side, t, self.tilt(t));
         let local = turn_back(self.chest(t), sub(target, from));
         let local = [local[0], local[1] * side.sign(), local[2]];
         scale(local, 1.0 / (ARM * self.height))
@@ -1516,7 +1696,7 @@ impl Figure {
     fn arm(&self, side: Side, t: f64, arm: &Arm) -> (Point3, Point3) {
         // 右を外に読み替える。
         let [forward, right, up] =
-            trunk_axes(self.tilt.at(t)).map(|v| [v[0], v[1] * side.sign(), v[2]]);
+            trunk_axes(self.tilt(t)).map(|v| [v[0], v[1] * side.sign(), v[2]]);
         let out = scale(right, side.sign());
         let mix = |x: f64, a: Point3, y: f64, b: Point3| add(scale(a, x), scale(b, y));
         let (rise, flat) = arm.up.to_radians().sin_cos();
@@ -1591,6 +1771,9 @@ impl Figure {
                     0 => !found.is_empty(),
                     _ => matches!(own[i - 1].1, Kind::Catch { .. }),
                 };
+            // 前の動作が終わった時刻。
+            let ends = found.last().into_iter().flatten().flatten().map(|k| k.0);
+            let busy = ends.fold(f64::MIN, f64::max);
             if !holding {
                 found.push([Vec::new(), Vec::new()]);
             }
@@ -1599,6 +1782,13 @@ impl Figure {
             };
             match kind {
                 Kind::Catch { at, point, .. } => {
+                    // 床のボールは、しゃがみながら手を下ろす。
+                    let high = point[2] >= stooping::BELOW * self.height;
+                    let raised = waiting::CATCHING.map(|(before, hand)| (at - before, hand));
+                    let raised = raised.into_iter().filter(|k| high && k.0 > busy);
+                    for arm in arms.iter_mut() {
+                        arm.extend(raised.clone());
+                    }
                     for side in SIDES {
                         arms[index(side)].push((*at, self.hand_at(side, *at, *point)));
                         arms[index(side)].push((at + 0.18, hold));
@@ -1766,7 +1956,7 @@ impl Figure {
             let mut track = Track::default();
             for n in 0..=parts as u32 {
                 let t = grab + (at - grab) * f64::from(n) / parts;
-                let middle = lerp(held.neck(t, held.tilt.at(t)), held.hips(t), 0.4);
+                let middle = lerp(held.neck(t, held.tilt(t)), held.hips(t), 0.4);
                 let [x, y, _] = sub(middle, self.hips(t));
                 let way = unit([x, y, 0.0]);
                 let right = [way[1], -way[0], 0.0];
@@ -1778,17 +1968,17 @@ impl Figure {
         })
     }
 
-    /// 動作の無い間の手。走っていれば脚と逆に振り、止まっていれば構える。
+    /// 動作の無い間の手。ふだんは下ろし、走れば上げて、脚と逆に振る。守る人は、ボールが近いと広げて構える。
     fn rest(&self, side: Side, t: f64) -> Point3 {
-        let ready = if self.goalkeeper {
-            keeping::HANDS
-        } else {
-            [0.45, 0.35, -0.15]
-        };
-        let (running, _) = self.running(t);
+        let (moving, fast) = (self.running(t), self.fast(t));
+        let easy = lerp(waiting::HANGING, waiting::RUNNING, fast);
+        let ready = lerp(self.ready.hands[0], self.ready.hands[1], fast);
+        let [ahead, out, up] = lerp(easy, ready, self.alert(t));
+        if moving == 0.0 {
+            return [ahead, out, up];
+        }
         let ankle = turn_back(self.pelvis(t), sub(self.foot(side, t).0, self.hips(t)));
-        let swing = [0.12 - 0.7 * ankle[0], 0.10, -0.62];
-        lerp(ready, swing, running)
+        [ahead - 0.7 * moving * ankle[0], out, up]
     }
 
     fn hand(&self, side: Side, t: f64) -> Point3 {
@@ -1797,7 +1987,7 @@ impl Figure {
 
     fn joints(&self, t: f64) -> Joints {
         let h = self.height;
-        let tilt = self.tilt.at(t);
+        let tilt = self.tilt(t);
         let (chest, pelvis) = (self.chest(t), self.pelvis(t));
         let neck = self.neck(t, tilt);
         let head = add(neck, scale(trunk(chest, scale(tilt, 0.5)), HEAD * h));
