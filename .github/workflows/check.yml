@@ -12,8 +12,16 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# 一番長い tests/dots.rs だけ、別の 1 台で同時に回す。テストのファイルは、頭文字が d かどうかで、必ずどちらかに入る。
 jobs:
-  check:
+  dots:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo test --locked -q --test 'd*'
+  rest:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -22,4 +30,12 @@ jobs:
       # Rust の版・部品・wasm のターゲットは、runner の rustup が rust-toolchain.toml から入れる。
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked -q
+      - run: cargo test --locked -q --lib --bins --test '[!d]*'
+      - run: cargo test --locked -q --doc
+  # main に入れてよいかは、この名前の結果で決まる（ruleset）。飛ばされると通った扱いになるので、いつも走らせる。
+  check:
+    if: always()
+    needs: [dots, rest]
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.dots.result }} ${{ needs.rest.result }}" = "success success"
