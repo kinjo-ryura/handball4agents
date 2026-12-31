@@ -14,7 +14,7 @@ pub const LOWER: f64 = 0.66;
 /// 重心が上がる高さ（m。仮の値）。
 pub const HEIGHT: f64 = 0.20;
 /// 体の真ん中から足までの、横の長さ（m）。
-const STANCE: f64 = 0.16;
+pub const STANCE: f64 = 0.16;
 
 /// 腕を上げ始めてから、着地するまで（秒）。
 pub fn landing() -> f64 {

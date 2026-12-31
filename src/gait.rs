@@ -63,6 +63,11 @@ pub fn in_air(speed: f64) -> f64 {
     along(&AIR, speed)
 }
 
+/// 動いている度合い（0〜1）。キーパーは、この分だけ構えを解く。
+pub fn moving(speed: f64) -> f64 {
+    ((speed - 0.5) / 1.5).clamp(0.0, 1.0)
+}
+
 /// シュートで、腕を振り出してから放すまで（秒）。
 pub const SHOT_SWING: f64 = 0.14;
 

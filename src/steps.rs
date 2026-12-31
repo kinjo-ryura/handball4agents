@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::blocking;
 use crate::court::{self, End, LENGTH, LINE_WIDTH, WIDTH};
-use crate::gait::{PASS_OPEN, QUICK, SHOT_SWING, SLOW, along, beat, in_air, jump, tread};
+use crate::gait::{PASS_OPEN, QUICK, SHOT_SWING, SLOW, along, beat, in_air, jump, moving, tread};
 use crate::play::{FOOT_LENGTH, FORMAT, Side, Sign, Signal};
 use crate::saving::{self, Dive, Form};
 use crate::scene::{BodyPart, Id, Person, Team};
@@ -42,6 +42,10 @@ const WATCHED: f64 = 8.0;
 const TOES_TO_GOAL: f64 = 0.3;
 /// 床に着いた足から、体が離れられる長さ（m）。脚の長さで決まる。
 const REACH: f64 = 0.55;
+/// 構えて腰を落としたキーパーの足から、体が離れられる長さ（m）。脚の長さと、構えた腰の高さから出る。
+const READY_REACH: f64 = 0.70;
+/// 走っている人の、体の真ん中から足までの横の長さ（m）。
+const RUN: f64 = 0.07;
 /// 着く足を、もう片方の足から横に離す長さ（m）。
 const APART: f64 = 0.1;
 /// 体を回す速さの上限（度/秒）。
@@ -1142,7 +1146,7 @@ impl Dots {
                     }
                 };
                 for (i, leave) in [(foot, plant - in_air(pace(plant - 0.2))), (1 - foot, back)] {
-                    done[standing[i]].leave(leave, reach, path, shown);
+                    done[standing[i]].leave(leave, |_| reach, path, shown);
                 }
                 for (foot, down, up) in touches {
                     let (toe, deg) = if s.leap.is_some() {
@@ -1171,15 +1175,17 @@ impl Dots {
                 save = saves.next();
                 let (from, deg) = (path.at(start), body.chest(start));
                 let dive = Dive { from, deg, reach };
-                for (i, (side, up, down)) in dive.feet().into_iter().enumerate() {
+                for (side, fall) in dive.feet() {
                     let was = done.iter_mut().rfind(|c| c.foot == side);
                     let was = was.expect("両足とも、始めから着いている");
-                    was.up = start + up;
-                    let (deg, down) = (was.deg, start + down);
-                    let (toe, deg) = match i {
-                        0 => dive.lunge(deg),
-                        _ => body.place(path, side, down, beat(pace(down))),
-                    };
+                    let down = start + fall.down;
+                    let to = dive.lands(fall.to, (was.toe, was.deg));
+                    if to == Some((was.toe, was.deg)) {
+                        continue;
+                    }
+                    was.up = start + fall.up;
+                    let (toe, deg) =
+                        to.unwrap_or_else(|| body.place(path, side, down, beat(pace(down))));
                     next = down + QUICK;
                     done.push(Step {
                         foot: side,
@@ -1187,10 +1193,11 @@ impl Dots {
                         deg,
                         down,
                         up: f64::MAX,
-                        next: (i == 1).then_some(next),
+                        next: None,
                         fixed: start,
                     });
                 }
+                settle(&mut done, next);
                 continue;
             }
             if let Some(raise) = block
@@ -1265,10 +1272,10 @@ impl Dots {
             let was = &mut done[standing[foot]];
             // 止めに行った人は、両足が着き直すまで、残した足で支える。
             let saves = self.saves_by(who).filter(|(start, _)| *start < next);
-            let rises = saves.map(|(start, reach)| start + Form::of(reach).feet[1].down);
+            let rises = saves.map(|(start, reach)| start + Form::of(reach).settled());
             was.leave(
                 next - in_air(pace(next - 0.2)),
-                REACH,
+                |t| body.reach(t),
                 path,
                 rises.fold(shown, f64::max),
             );
@@ -1288,7 +1295,7 @@ impl Dots {
             let out = [ahead[1] * side.sign(), -ahead[0] * side.sign()];
             let (here, there) = (step.middle(), done[standing[1 - foot]].middle());
             let apart = (here[0] - there[0]) * out[0] + (here[1] - there[1]) * out[1];
-            let push = if between(there, path.at(next)) < REACH {
+            let push = if between(there, path.at(next)) < body.reach(next) {
                 (APART - apart).max(0.0)
             } else {
                 0.0
@@ -1331,13 +1338,13 @@ fn settle(feet: &mut [Step], next: f64) {
 impl Step {
     /// `up` に床を離れる。体が `reach` より離れて脚が届かなくなったら、つま先が残せないので、その前に。
     /// `shown` までは着いているのを、もう見せた。
-    fn leave(&mut self, up: f64, reach: f64, path: &Path, shown: f64) {
+    fn leave(&mut self, up: f64, reach: impl Fn(f64) -> f64, path: &Path, shown: f64) {
         if self.up <= shown {
             return;
         }
         let (up, middle) = (up.max(self.down + 0.15), self.middle());
         let mut far = self.down + 0.1;
-        while far < up && between(middle, path.at(far)) < reach {
+        while far < up && between(middle, path.at(far)) < reach(far) {
             far += TICK;
         }
         self.up = up.min(far).max(shown);
@@ -1461,6 +1468,8 @@ struct Turning {
     chest: Vec<f64>,
     hips: Vec<f64>,
     toes: Vec<f64>,
+    /// キーパーが打たれるのに構えている度合い（0〜1）。
+    ready: Vec<f64>,
 }
 
 impl Turning {
@@ -1481,6 +1490,7 @@ impl Turning {
         let ticks = ((dots.end() + BEFORE + 1.0) / TICK).ceil() as usize;
         let (holds, turns) = (dots.holds(), dots.turns());
         let (mut chest, mut hips, mut toes) = (Vec::new(), Vec::new(), Vec::new());
+        let mut ready = Vec::new();
         let diving = |t: f64| {
             let saves = dots.saves_by(who);
             let saves = saves.map(|(start, reach)| (start, Form::of(reach).free));
@@ -1492,7 +1502,7 @@ impl Turning {
             let t = n as f64 * TICK - BEFORE;
             // 止めに行く間と、跳んでから両足で受け止めるまでは、体を回さない。
             if diving(t) {
-                for track in [&mut chest, &mut hips, &mut toes] {
+                for track in [&mut chest, &mut hips, &mut toes, &mut ready] {
                     track.extend(track.last().copied());
                 }
                 continue;
@@ -1508,6 +1518,8 @@ impl Turning {
             };
             let v = path.pace(t);
             let fast = length(v);
+            let near = who.map_or(0.0, |who| dots.shot_at(who, attacking, t, here, paths));
+            ready.push(near * (1.0 - moving(fast)));
             let most = 180.0 + smooth(fast / 2.0) * (RUNNING_LOOK - 180.0);
             let look = look.clamp(-most, most);
             let sign = signs.iter().find(|(from, to, _)| *from < t && t < *to);
@@ -1547,7 +1559,12 @@ impl Turning {
                 track.push(to);
             }
         }
-        Turning { chest, hips, toes }
+        Turning {
+            chest,
+            hips,
+            toes,
+            ready,
+        }
     }
 
     fn read(track: &[f64], t: f64) -> f64 {
@@ -1564,6 +1581,11 @@ impl Turning {
         Self::read(&self.hips, t)
     }
 
+    /// 床に着いた足から、体が離れられる長さ（m）。
+    fn reach(&self, t: f64) -> f64 {
+        REACH + Self::read(&self.ready, t) * (READY_REACH - REACH)
+    }
+
     /// 時刻 t に着く足の、つま先の所と向き。着いている間の `OVER` の時に、体がその上を通る所に着く。
     /// `long` は 1 歩にかかる時間。同じ足は 2 歩ごとに着く。
     fn place(&self, path: &Path, foot: Side, t: f64, long: f64) -> (Point, f64) {
@@ -1572,7 +1594,7 @@ impl Turning {
         let ahead = (v[0] * front[0] + v[1] * front[1]) / length(v).max(BARELY);
         let over = 0.5 + (OVER - 0.5) * ahead;
         let mid = t + over * (2.0 * long - in_air(length(v)));
-        self.place_under(path, foot, [t, mid], long, REACH)
+        self.place_under(path, foot, [t, mid], long, self.reach(t))
     }
 
     /// 時刻 t に着き、体が時刻 mid にその上を通る足の、つま先の所と向き。
@@ -1590,7 +1612,9 @@ impl Turning {
         let fast = ((length(v) - 1.0) / 2.0).clamp(0.0, 1.0);
         // 横へ動くときは、足が交差しないだけ開く。
         let across = (v[0] * left[0] + v[1] * left[1]).abs();
-        let wide = (0.16 - 0.09 * fast).max(across * long / 2.0 + 0.04);
+        let ready = Self::read(&self.ready, mid);
+        let stand = blocking::STANCE + ready * (saving::STANCE - blocking::STANCE);
+        let wide = (stand + fast * (RUN - stand)).max(across * long / 2.0 + 0.04);
         let deg = Self::read(&self.toes, mid);
         let toe = heading(deg);
         let to: Point = std::array::from_fn(|k| body[k] - foot.sign() * wide * left[k]);
@@ -1621,6 +1645,25 @@ impl Dots {
         } else {
             towards(here, self.goal_of(who.team.other())) + 180.0
         }
+    }
+
+    /// `who` が守っているキーパーなら、打たれるほどボールが近い度合い（0〜1）。
+    fn shot_at(
+        &self,
+        who: Person,
+        attacking: Team,
+        t: f64,
+        here: Point,
+        paths: &BTreeMap<Person, Path>,
+    ) -> f64 {
+        if who.id != KEEPER || attacking == who.team {
+            return 0.0;
+        }
+        let [near, far] = saving::WITHIN;
+        let ball = self.ball(t, paths);
+        ball.map_or(1.0, |ball| {
+            smooth((far - between(here, ball)) / (far - near))
+        })
     }
 
     /// 審判の正面と、そこから何度かで、見る方。攻めているゴールの前を正面にして、いつもボールを見る。
