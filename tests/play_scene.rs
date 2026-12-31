@@ -4,6 +4,7 @@ use handball4agents::play::{self, Play, Side};
 use handball4agents::play_scene::{self, Judged};
 use handball4agents::pose::{Motion, heel};
 use handball4agents::ruling::{Outcome, Ruling, Throw};
+use handball4agents::saving;
 use handball4agents::scene::{Event, Feet, Scene, Team};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -209,6 +210,11 @@ fn the_receiver_can_take_too_many_steps() {
 
 #[test]
 fn landing_before_the_release_is_entering() {
+    // キーパーは、放すのを見て動くので、着くのも遅くなる。
+    let [first, second] = saving::STEPS.feet.map(|f| {
+        let lands = format!("\"down\": \"save.start+{}\"", f.down);
+        ["3.40", "4.00"].map(|up| format!("{lands}, \"up\": {up}"))
+    });
     // ゴールエリアに下り、もう一度跳んでから放す。
     let judged = play_scene::judge(&shot(&[
         (
@@ -228,6 +234,8 @@ fn landing_before_the_release_is_entering() {
             r#""toe": [33.50, 12.00], "down": "block.raise+0.61", "up": 3.40"#,
             r#""toe": [33.50, 12.00], "down": "block.raise+0.61", "up": 4.00"#,
         ),
+        (&first[0], &first[1]),
+        (&second[0], &second[1]),
     ]))
     .unwrap();
     let ruling = only_ruling(&judged);
@@ -356,7 +364,7 @@ const GOAL: &str = r#"{"id": "goal", "type": "ball_in_goal", "goal": "black", "a
 /// キーパーに当たって落ちたボールを、キーパーが拾えば、ゴールキーパースロー。外れても同じ。
 #[test]
 fn a_saved_or_missed_shot_is_a_goalkeeper_throw() {
-    let saved = r#"{"id": "stop", "type": "touch", "by": "black:1", "at": 2.83, "point": [38.95, 11.70, 1.60]},
+    let saved = r#"{"id": "stop", "type": "touch", "by": "black:1", "at": 2.83, "point": [38.95, 11.58, 1.60]},
         {"id": "pick_up", "type": "catch", "by": "black:1", "at": 2.95, "point": [38.50, 11.50, 0.10]}"#;
     let missed = r#"{"id": "out", "type": "ball_out", "end": "black", "at": 2.85}"#;
     for end in [saved, missed] {
@@ -400,7 +408,7 @@ fn a_blocked_shot_goes_on_by_the_rules() {
 #[test]
 fn a_touched_ball_can_still_go_in() {
     let touched = format!(
-        r#"{{"id": "stop", "type": "touch", "by": "black:1", "at": 2.83, "point": [38.95, 11.70, 1.60]}},
+        r#"{{"id": "stop", "type": "touch", "by": "black:1", "at": 2.83, "point": [38.95, 11.58, 1.60]}},
         {}"#,
         GOAL.replace("2.85}", "2.90, \"point\": [40.0, 9.5, 0.5]}")
     );

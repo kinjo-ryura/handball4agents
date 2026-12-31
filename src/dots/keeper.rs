@@ -8,7 +8,7 @@ use super::place::{
 use super::squad::{CROSS, Pace, Rush};
 use crate::court::{End, LENGTH};
 use crate::play::Point3;
-use crate::saving::{self, Dive};
+use crate::saving::{self, Dive, Form};
 use crate::scene::BodyPart;
 
 /// 守っている間、ゴールラインから前へ出る長さ（m）と、ボールの向き（ゴールの中央から見て、正面が 0）が
@@ -26,13 +26,13 @@ pub struct Keeper {
     pub save: Option<Save>,
 }
 
-/// 腰が `from` から `to` へ動き、手は `reach` へ出る。
+/// 腰が `from` から動き、踏み出した足が着くと `rest` に落ち着く。手は `reach` へ出る。
 #[derive(Debug, Clone, Copy)]
 pub struct Save {
     /// 動き出してからの秒数。
     t: f64,
     from: Point,
-    pub to: Point,
+    rest: Point,
     pub reach: Point3,
 }
 
@@ -46,19 +46,19 @@ impl Keeper {
 
     /// 今いる所。止めに行っていたら、止まる所。
     pub fn settles(&self) -> Point {
-        self.save.map_or(self.at, |save| save.to)
+        self.save.map_or(self.at, |save| save.rest)
     }
 
     pub fn go(&mut self, to: Point, dt: f64) {
         self.run(to, CROSS, dt);
     }
 
-    /// 止めに行っている間は、伸び切って止まるまで続ける。
+    /// 止めに行っている間は、次へ動けるようになるまで続ける。
     pub fn run(&mut self, to: Point, pace: Pace, dt: f64) {
         if let Some(save) = &mut self.save {
             save.t += dt;
             self.at = save.hips();
-            if save.t > saving::REACH + saving::HOLD {
+            if save.t > save.form().free {
                 self.save = None;
             }
             return;
@@ -98,9 +98,9 @@ impl Keeper {
     pub fn stops(&self, shot: &Shot, met: &Met) -> Option<(f64, BodyPart)> {
         let from = met.at - saving::start(shot.release);
         let ball = |t: f64| on_goal(met.path.at(t - from));
-        let until = saving::REACH + saving::HOLD;
-        let touch = self
-            .save?
+        let save = self.save?;
+        let until = save.form().free;
+        let touch = save
             .dive(shot)
             .touch(ball, from, until.min(from + met.path.ends()))?;
         Some((touch.at - from, touch.with))
@@ -113,7 +113,7 @@ impl Keeper {
             rush: self.rush.flipped(),
             save: self.save.map(|save| Save {
                 from: flip(save.from),
-                to: flip(save.to),
+                rest: flip(save.rest),
                 ..save
             }),
         }
@@ -129,10 +129,10 @@ impl Save {
         let mut save = Save {
             t: 0.0,
             from: at,
-            to: at,
+            rest: at,
             reach: shot.towards(to, shot.release + beside * flight),
         };
-        save.to = from_court(End::X0, save.dive(shot).to());
+        save.rest = from_court(End::X0, save.dive(shot).rest());
         save
     }
 
@@ -144,11 +144,12 @@ impl Save {
         }
     }
 
-    /// 腰は、床を押し終わる頃に動く。
+    fn form(&self) -> &'static Form {
+        Form::of(self.reach)
+    }
+
     fn hips(&self) -> Point {
-        let (push, reach) = (saving::LIFT, saving::REACH);
-        let s = ((self.t - push) / (reach - push)).clamp(0.0, 1.0);
-        mix(self.from, self.to, s * s * (3.0 - 2.0 * s))
+        mix(self.from, self.rest, self.form().moved(self.t))
     }
 }
 

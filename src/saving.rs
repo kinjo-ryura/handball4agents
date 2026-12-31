@@ -4,7 +4,7 @@ use std::array::from_fn;
 
 use crate::gait::SHOT_SWING;
 use crate::play::{Contact, FOOT_LENGTH, Kind, Point3, Side};
-use crate::pose::usual_open;
+use crate::pose::{turn, usual_open};
 use crate::scene::{Id, Person, Team};
 use crate::touch::{Solo, Touch};
 
@@ -12,18 +12,121 @@ use crate::touch::{Solo, Touch};
 pub const AFTER: f64 = 0.21;
 /// 動き出してから、手が伸び切るまで（秒）。
 pub const REACH: f64 = 0.49;
-/// 動き出してから、踏み出す足が離れるまで・着くまでと、押した足が付いてくるまで（秒）。
-pub const LIFT: f64 = 0.17;
-pub const STEP: f64 = 0.35;
-pub const FOLLOW: f64 = 0.57;
-/// 伸び切ったまま止まっている長さ（秒）。
-pub const HOLD: f64 = 0.15;
-/// 伸び切ったとき、押した足から踏み出した足へ、腰が移っている割合。
-pub const ONTO_STEP: f64 = 0.55;
-/// 伸び切るまでに、腰が横へ動く長さ（m）。
-const SHIFT: f64 = 0.23;
+/// これより高い球は手で、低い球は脚と手で止める（m。立ったときの腰の高さ）。
+const WAIST: f64 = 1.0;
+
+/// 動き出してから、腰が動き始めるまで（秒）。
+const PUSHED: f64 = 0.17;
+
+/// 足が床を離れて、着き直すまで。時刻は動き出してからの秒数。
+#[derive(Debug)]
+pub struct Footfall {
+    /// 球の側の足か。
+    pub near: bool,
+    pub up: f64,
+    pub down: f64,
+}
+
+/// 止め方。時刻は動き出してからの秒数で、手が伸び切るのは、どれも `REACH`。
+#[derive(Debug)]
+pub struct Form {
+    /// 踏み出す足と、その次に着く足。
+    pub feet: [Footfall; 2],
+    /// 止めた形を解き始める時刻と、そこから構えに戻るまでの長さ。
+    pub hold: f64,
+    pub rise: f64,
+    /// 次へ動ける時刻。
+    pub free: f64,
+    /// 腰が横へ動く長さ（m）。伸び切るまでと、踏み出した足が着くまで。球が近ければ、これより短い。
+    pub shift: [f64; 2],
+    /// 踏み出した足が着いたときの、腰から見たその足の真ん中（前、球の側。m）。
+    pub out: [f64; 2],
+    /// 着いた足のつま先が、胸の向きから外へ開く角度と、かかとを残して上がる角度（度）。
+    pub toe_out: f64,
+    pub toe_up: f64,
+    /// 腰の高さ（身長に対する比）。伸び切ったときと、踏み出した足が着いて落ち着いたとき。
+    pub hips: [f64; 2],
+    /// 胴の傾き（前、球の側。ラジアン）。手が届かなければ、もっと倒す。
+    pub lean: [f64; 2],
+    /// 球から遠い手の、腰から見た所（前、球の側、上。m）。上が無ければ、球と同じ高さ。
+    pub far_hand: (f64, f64, Option<f64>),
+}
+
+/// 踏み出して、立ったまま両手を上げる。押した足は、後から付いてくる。
+pub const STEPS: Form = Form {
+    feet: [
+        Footfall {
+            near: true,
+            up: 0.34,
+            down: 0.59,
+        },
+        Footfall {
+            near: false,
+            up: 0.59,
+            down: 0.90,
+        },
+    ],
+    hold: 0.64,
+    rise: 0.25,
+    free: 0.64,
+    shift: [0.11, 0.23],
+    out: [0.0, 0.44],
+    toe_out: 0.0,
+    toe_up: 0.0,
+    hips: [0.41, 0.41],
+    lean: [0.02, 0.14],
+    far_hand: (0.31, -0.13, None),
+};
+/// 脚を伸ばして滑り込み、腰を落とす。立つときに、伸ばした足を引き寄せる。
+pub const SLIDES: Form = Form {
+    feet: [
+        Footfall {
+            near: true,
+            up: 0.27,
+            down: 0.69,
+        },
+        Footfall {
+            near: true,
+            up: 0.94,
+            down: 1.25,
+        },
+    ],
+    hold: 0.94,
+    rise: 0.50,
+    free: 1.44,
+    shift: [0.10, 0.37],
+    out: [0.38, 0.95],
+    toe_out: 30.0,
+    toe_up: 40.0,
+    hips: [0.36, 0.185],
+    lean: [0.07, 0.17],
+    far_hand: (0.37, -0.18, Some(0.38)),
+};
+
+impl Form {
+    /// `reach` へ手を出すときの止め方。
+    pub fn of(reach: Point3) -> &'static Form {
+        if reach[2] < WAIST { &SLIDES } else { &STEPS }
+    }
+
+    /// 動き出したときの腰から横へ `foot` の所に足を踏み出すとき、腰が横へ動く長さ。脚を伸ばすのが先で、足りない分だけ腰が動く。
+    pub fn shifted(&self, foot: f64) -> f64 {
+        (foot - self.out[1]).clamp(0.0, self.shift[1])
+    }
+
+    /// 動き出して `t` 秒の腰が、落ち着く所までのどれだけを動いたか（0〜1）。
+    pub fn moved(&self, t: f64) -> f64 {
+        let on = |from: f64, to: f64| ((t - from) / (to - from)).clamp(0.0, 1.0);
+        let share = self.shift[0] / self.shift[1];
+        let left = 1.0 - on(REACH, self.feet[0].down);
+        share * on(PUSHED, REACH).powi(2) + (1.0 - share) * (1.0 - left * left)
+    }
+}
+
 /// 構えているときの、体の真ん中から足までの横の長さ（m）。
 const STANCE: f64 = 0.16;
+/// 踏み出す足は、球が横を通る所までの長さの、何倍の所に着くか。脚が届く所まで（仮の値）。
+const BEYOND: f64 = 1.5;
 
 /// 放す時刻から、キーパーが動き出す時刻。
 pub fn start(release: f64) -> f64 {
@@ -53,6 +156,10 @@ impl Dive {
         (self.reach[0] - self.from[0]) * left[0] + (self.reach[1] - self.from[1]) * left[1]
     }
 
+    pub fn form(&self) -> &'static Form {
+        Form::of(self.reach)
+    }
+
     /// 踏み出す足。
     pub fn side(&self) -> Side {
         if self.across() > 0.0 {
@@ -62,17 +169,35 @@ impl Dive {
         }
     }
 
-    /// 伸び切ったときの、腰の所。
-    pub fn to(&self) -> [f64; 2] {
-        let most = self.across() / 2.0;
-        let left = self.left();
-        from_fn(|i| self.from[i] + most.clamp(-SHIFT, SHIFT) * left[i])
+    /// 動き出すときの腰から見て、前へ `ahead`、踏み出す側へ `aside` の所。
+    fn beside(&self, ahead: f64, aside: f64) -> [f64; 2] {
+        let out = turn(self.deg, [ahead, self.side().sign() * aside, 0.0]);
+        from_fn(|i| self.from[i] + out[i])
     }
 
-    /// 踏み出した足が着く所。`push` は押す足の所で、どちらも足の真ん中。
-    pub fn step(&self, push: [f64; 2]) -> [f64; 2] {
-        let to = self.to();
-        from_fn(|i| push[i] + (to[i] - push[i]) / ONTO_STEP)
+    /// 踏み出した足の真ん中が着く所までの、横の長さ。
+    fn foot(&self) -> f64 {
+        let form = self.form();
+        (BEYOND * self.across().abs()).clamp(STANCE, form.shift[1] + form.out[1])
+    }
+
+    /// 踏み出した足が着いて、腰が落ち着く所。
+    pub fn rest(&self) -> [f64; 2] {
+        self.beside(0.0, self.form().shifted(self.foot()))
+    }
+
+    /// 踏み出す足と、その次に着く足の、離れる時刻と着く時刻。
+    pub fn feet(&self) -> [(Side, f64, f64); 2] {
+        let near = self.side();
+        let side = |f: &Footfall| if f.near { near } else { near.other() };
+        self.form().feet.each_ref().map(|f| (side(f), f.up, f.down))
+    }
+
+    /// 踏み出した足の、つま先の所と向き（度）。`was` は、踏み出す前の向き。
+    pub fn lunge(&self, was: f64) -> ([f64; 2], f64) {
+        let form = self.form();
+        let deg = was - self.side().sign() * form.toe_out;
+        (toe(self.beside(form.out[0], self.foot()), deg), deg)
     }
 
     /// `from` から `to` までの間に、ボールが体に当たったか。`ball` は、その時刻のボールの所。
@@ -85,30 +210,32 @@ impl Dive {
             team: Team::White,
             id: Id::Player(1),
         };
-        let (left, toe) = (
-            self.left(),
-            [self.deg.to_radians().cos(), self.deg.to_radians().sin()],
-        );
-        let step = self.side();
-        let beside = |foot: Side, hips: [f64; 2]| -> [f64; 2] {
-            let out = if foot == Side::Left { STANCE } else { -STANCE };
-            from_fn(|i| hips[i] + out * left[i])
+        let left = self.left();
+        let stand = |foot: Side, hips: [f64; 2]| {
+            let middle = from_fn(|i| hips[i] - foot.sign() * STANCE * left[i]);
+            (toe(middle, self.deg), self.deg)
         };
-        let push = beside(step.other(), self.from);
-        let contact = |foot: Side, middle: [f64; 2], down: f64, up: f64| Contact {
+        let end = self.form().free + 1.0;
+        let contact = |foot: Side, (toe, deg): ([f64; 2], f64), down: f64| Contact {
             foot,
-            toe: from_fn(|i| middle[i] + FOOT_LENGTH / 2.0 * toe[i]),
-            deg: None,
+            toe,
+            deg: Some(deg),
             down,
-            up,
+            up: end,
         };
-        let end = REACH + 1.0;
-        let feet = vec![
-            contact(step, beside(step, self.from), f64::MIN, LIFT),
-            contact(step.other(), push, f64::MIN, STEP),
-            contact(step, self.step(push), STEP, end),
-            contact(step.other(), beside(step.other(), self.to()), FOLLOW, end),
+        let mut feet = vec![
+            contact(Side::Left, stand(Side::Left, self.from), f64::MIN),
+            contact(Side::Right, stand(Side::Right, self.from), f64::MIN),
         ];
+        for (i, (foot, up, down)) in self.feet().into_iter().enumerate() {
+            let was = feet.iter_mut().rfind(|c| c.foot == foot);
+            was.expect("両足とも、始めから着いている").up = up;
+            let to = match i {
+                0 => self.lunge(self.deg),
+                _ => stand(foot, self.rest()),
+            };
+            feet.push(contact(foot, to, down));
+        }
         Solo::new(by, feet, self.deg, end, |start| Kind::Save {
             by,
             start,
@@ -116,4 +243,10 @@ impl Dive {
             reach_point: self.reach,
         })
     }
+}
+
+/// 足の真ん中が `middle` にあるときの、つま先の所。
+fn toe(middle: [f64; 2], deg: f64) -> [f64; 2] {
+    let (sin, cos) = deg.to_radians().sin_cos();
+    from_fn(|i| middle[i] + FOOT_LENGTH / 2.0 * [cos, sin][i])
 }
