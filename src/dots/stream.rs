@@ -35,15 +35,22 @@ impl Floor {
         // 打つか味方へ出すかは、踏み切る直前に決まるので、続きを見る。
         let mut after = self.seen.range(known..);
         let next = after.find(|m| m.now.aiming != now.aiming);
-        let shoots = next.is_some_and(|m| matches!(m.ball, Ball::Shot(_)));
+        let shoots = next.is_some_and(|m| {
+            let leaves = m
+                .jump_pass
+                .is_some_and(|pass| pass.asked && m.t < pass.release);
+            matches!(m.ball, Ball::Shot(_)) || leaves
+        });
         let aiming = now.aiming.filter(|_| shoots);
         Now { aiming, ..now }
     }
 
-    /// 誰かがボールを持っていて、つかまれてもいないか。パスもシュートもつかまれたことも、終わって 1 コマ経つまで点の動きに書けない。
+    /// 誰かがボールを持っていて、跳んでもつかまれてもいないか。パスもシュートもつかまれたことも、終わって 1 コマ経つまで点の動きに書けない。
     pub(crate) fn told(&self) -> bool {
-        let held =
-            |m: &Moment| matches!(m.ball, Ball::Held(_) | Ball::Dead(_)) && m.holds.is_none();
+        let held = |m: &Moment| {
+            let has = matches!(m.ball, Ball::Held(_) | Ball::Dead(_));
+            has && m.holds.is_none() && m.jump_pass.is_none()
+        };
         let last = |m: &&Moment| m.t > self.clock - EVERY - TICK;
         self.seen.iter().rev().take_while(last).all(held)
     }
@@ -68,7 +75,7 @@ impl Floor {
 
     /// `from` より後の、始まった時刻と、点の動き。それより前は忘れる。
     pub(crate) fn since(&mut self, from: f64) -> Result<(f64, Dots), String> {
-        let held = |n: usize| matches!(self.seen[n].ball, Ball::Held(_));
+        let held = |n: usize| self.seen[n].stands();
         let caught = |n: &usize| held(*n) && (*n == 0 || !held(n - 1));
         let known = self.seen.partition_point(|m| m.t <= from);
         let first = (0..known)

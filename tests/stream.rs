@@ -8,11 +8,14 @@ use handball4agents::stream::{Call, Part, RATE, Stream};
 use handball4agents::{formation, moves};
 use serde_json::{Value, json};
 
-const MOVES: [&str; 3] = [
+const MOVES: [&str; 4] = [
     "ユーゴ（左バックに預ける）",
     "ユーゴ（左サイドに預ける）",
     "すぐ打つ",
+    "スクリーン",
 ];
+/// ポスト（PV）の、`Now::aiming` での番号。
+const PIVOT: usize = 6;
 /// 1 度に頼む長さ（秒）。
 const PART: f64 = 0.2;
 
@@ -207,6 +210,93 @@ fn a_shot_can_be_aimed_while_the_ball_is_in_hand() {
     }
 }
 
+/// 打つ人がボールを持ってから踏み切るまでなら、どのコマからでも、打たずにポストへ出すのを選べる。
+/// 受けたポストが打つときも、狙う所を選べる。
+#[test]
+fn the_ball_can_be_dropped_while_it_is_in_hand() {
+    let mut stream = stream();
+    let before = stream.more(&[], 3.0).unwrap();
+    stream.back(60);
+    let ask = json!({"do": "move", "name": "スクリーン", "by": "white", "must_shoot": true});
+    let first = stream.more(&[order(ask)], 6.0).unwrap();
+    let frames = [&before.frames[..60], &first.frames].concat();
+    let mut shown = before.shown[..60].to_vec();
+    shown.extend(first.shown);
+    let aimed = |shown: &[Now]| shown.iter().position(|now| now.aiming.is_some());
+    let start = aimed(&shown).unwrap();
+    let shooter = shown[start].aiming;
+    let long = shown[start..]
+        .iter()
+        .take_while(|now| now.aiming == shooter);
+    let long = long.count();
+    assert!(long >= 8, "選べるのが {long} コマしかない");
+    for n in 0..long {
+        let (mut stream, mut frames) = (stream.clone(), frames.clone());
+        stream.back((start + n) as u64);
+        let feed = order(json!({"do": "feed", "to": "PV"}));
+        let part = stream.more(&[feed], 1.5).unwrap();
+        frames.truncate(start + n);
+        frames.extend(part.frames);
+        let still = part.shown.iter().take_while(|now| now.aiming == shooter);
+        let left = still.count();
+        assert_eq!(left, long - n, "{n}: 選んでも、踏み切るのは同じ時");
+        // 受けたポストの番。
+        let again = left + aimed(&part.shown[left..]).unwrap();
+        assert_ne!(part.shown[again].aiming, shooter, "{n}");
+        let from = start + n + again + 2;
+        stream.back(from as u64);
+        let orders = [
+            order(json!({"do": "aim", "to": "left_high"})),
+            order(json!({"do": "guard", "to": "right_low"})),
+        ];
+        let part = stream.more(&orders, 3.0).unwrap();
+        frames.truncate(from);
+        frames.extend(part.frames);
+        unbroken(&frames);
+        assert!(part.ball.iter().any(scored), "{n}: 入らない");
+    }
+}
+
+/// ポストへ出した後も、少しずつ頼むのと、まとめて頼むのとで、同じ時刻のコマが出る。すぐ近くのポストは、出した人が着地する前に受ける。
+/// 選手の腰は足の合わせ方でも動くので、審判で比べる。ポストに狙う所を選べる印が付けば、つかまれずに打つ。
+#[test]
+fn a_drop_is_the_same_in_small_parts() {
+    for wall in ["6-0", "5-1", "4-2", "3-2-1", "3-3"] {
+        for name in MOVES {
+            let ask = json!({"do": "move", "name": name, "by": "white"});
+            let orders = [
+                defend(wall),
+                order(ask),
+                order(json!({"do": "feed", "to": "PV"})),
+            ];
+            let mut stream = stream();
+            stream.more(&orders, 1.0).unwrap();
+            let once = stream.clone().more(&[], 14.0).unwrap();
+            let mut parts: Vec<Frame> = vec![];
+            while parts.len() < once.frames.len() {
+                parts.extend(stream.more(&[], PART).unwrap().frames);
+            }
+            unbroken(&once.frames);
+            for (n, (a, b)) in once.frames.iter().zip(&parts).enumerate() {
+                for (a, b) in a.referees.iter().zip(&b.referees) {
+                    let gap = apart(a.hips, b.hips);
+                    assert!(
+                        gap < 0.1,
+                        "{wall}・{name}: {n} コマ目の審判が {gap:.2} m ずれる"
+                    );
+                }
+            }
+            let caught = once.shown.iter().position(|now| now.aiming == Some(PIVOT));
+            let after = &once.shown[caught.unwrap_or(once.shown.len())..];
+            assert_eq!(
+                passed_up(after),
+                None,
+                "{wall}・{name}: 印が付いたのに打たない"
+            );
+        }
+    }
+}
+
 /// どの守りが相手でも、狙う所を選べる印は、本当に打つときだけ付く。
 #[test]
 fn only_a_real_shot_can_be_aimed() {
@@ -353,7 +443,9 @@ fn every_button_ends_in_a_shot() {
     for name in MOVES {
         let mut stream = stream();
         stream.more(&[], 1.0).unwrap();
-        let mut part = stream.more(&[move_of(name)], PART).unwrap();
+        // スクリーンでは、ポストを見る守りが跳んで届くことがあるので、その手が届かない隅を狙う。
+        let aim = order(json!({"do": "aim", "to": "far_high"}));
+        let mut part = stream.more(&[aim, move_of(name)], PART).unwrap();
         assert!(part.ahead.playing, "{name}: 始まらない");
         let (mut ball, mut shown) = (vec![], vec![]);
         while part.ahead.playing {

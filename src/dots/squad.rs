@@ -33,7 +33,7 @@ const RECEIVE_AWAY: f64 = 3.6;
 /// 受けてから、1 歩で踏み切って床を離れるまでに進む長さ（m）。
 const LEAP: f64 = RUN_IN * (QUICK + jump::PLANT_TO_TAKEOFF);
 /// 走っていた人が、着いたとみなす近さ（m）。
-const ARRIVED: f64 = 0.1;
+pub const ARRIVED: f64 = 0.1;
 /// 順に切り替えるとき、並びに着いてから止まっている時間（秒）。
 const PAUSE: f64 = 1.0;
 

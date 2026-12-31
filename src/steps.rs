@@ -54,6 +54,10 @@ const SPIN: f64 = 400.0;
 const EVEN: f64 = 0.3;
 /// 腕を引き始める・振り出す時刻（放す何秒前か）。
 const DRAW: f64 = 0.45;
+/// 受けてから放すまでの、一番短い秒数。点の動きは 1 コマずつ進むので、DRAW ちょうどには放せない。
+const SOONEST: f64 = DRAW - EVEN / 10.0;
+/// 受けてから、跳んで投げるために踏み切れるまでの秒数。
+const READY_TO_LEAP: f64 = jump::PLANT_TO_TAKEOFF + jump::DRAW_TO_PLANT;
 const SWING: f64 = 0.16;
 /// 受けてから腕を引き始めるまでと、そこから胸を開き切るまでに、短くてもかかる時間（秒。仮の値）。
 const READY: f64 = 0.08;
@@ -195,6 +199,12 @@ pub struct Pass {
     pub to: Person,
     pub release: f64,
     pub catch: f64,
+    /// 打つのと同じに跳んで、宙から出すなら。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leap: Option<Leap>,
+    /// そのとき、打つと見て跳んだ人。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<Person>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -361,14 +371,25 @@ struct Hold {
     dead: bool,
 }
 
-impl Shot {
+/// 最後の足を合わせて放すもの。シュートと、宙から出すパス。
+#[derive(Debug, Clone, Copy)]
+struct Throw {
+    by: Person,
+    release: f64,
+    leap: Option<Leap>,
+    block: Option<Person>,
+}
+
+impl Throw {
     /// 最後の足が着く時刻。跳ぶなら踏み切る足、床からなら前に踏み込む足。
     fn plant(&self) -> f64 {
         self.leap.map_or(self.release - FRONT_FOOT, |l| {
             l.takeoff - jump::PLANT_TO_TAKEOFF
         })
     }
+}
 
+impl Shot {
     /// 次に誰かが拾うまでに、最後にボールが当たったか、線を越えた時刻。
     fn over(&self) -> f64 {
         let end = self.off.as_ref().and_then(|off| off.end);
@@ -483,6 +504,32 @@ impl Dots {
         Ok(())
     }
 
+    /// `since` に受けた人が、踏み切り、放し、着地するのが、この順で、終わりまでに済むか。
+    fn leaps(&self, since: Option<f64>, leap: Leap, release: f64) -> bool {
+        let ready = since.map_or(0.0, |since| since + READY_TO_LEAP);
+        let times = [ready, leap.takeoff, release, leap.landing];
+        times.is_sorted_by(|a, b| a < b) && leap.landing <= self.end()
+    }
+
+    /// `block` が、`by` の投げるボールに、跳んで手を出せるか。
+    fn check_block(
+        &self,
+        block: Option<Person>,
+        by: Person,
+        leap: Option<Leap>,
+    ) -> Result<(), String> {
+        match block {
+            Some(foe)
+                if foe.team == by.team || !self.people.contains_key(&foe) || leap.is_none() =>
+            {
+                Err(format!(
+                    "{foe} が跳んで手を出せるのは、守っていて、投げる人も跳ぶときだけ"
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// `holder` が `since` に受けて打つ。始めから持っていれば無く、もう腕を引いていてもよい。
     fn check_shot(&self, s: &Shot, holder: Person, since: Option<f64>) -> Result<(), String> {
         if s.by != holder {
@@ -491,24 +538,15 @@ impl Dots {
                 s.by
             ));
         }
-        let ready = |long: f64| since.map_or(0.0, |since| since + long);
-        let times = match s.leap {
-            Some(l) => vec![
-                ready(jump::PLANT_TO_TAKEOFF + jump::DRAW_TO_PLANT),
-                l.takeoff,
-                s.release,
-                l.landing,
-            ],
-            None => vec![ready(DRAW - EVEN / 10.0), s.release],
+        let ready = since.map_or(0.0, |since| since + SOONEST);
+        let in_time = match s.leap {
+            Some(l) => self.leaps(since, l, s.release),
+            None => ready < s.release && s.release <= self.end(),
         };
-        if !times.is_sorted_by(|a, b| a < b)
-            || times[times.len() - 1] > self.end()
-            || s.ends <= s.release
-        {
+        if !in_time || s.ends <= s.release {
             return Err(format!(
                 "シュートを放すのは、受けて {DRAW} 秒より後。跳ぶなら、受けて {:.2} 秒より後に踏み切り、放して、着地する。始めから持っていれば、始まりより後ならよい（{:.2} 秒）",
-                jump::PLANT_TO_TAKEOFF + jump::DRAW_TO_PLANT,
-                s.release
+                READY_TO_LEAP, s.release
             ));
         }
         if let Some(save) = &s.save
@@ -516,13 +554,7 @@ impl Dots {
         {
             return Err(format!("{} は、守っているキーパーではない", save.by));
         }
-        if let Some(by) = s.block
-            && (by.team == s.by.team || !self.people.contains_key(&by) || s.leap.is_none())
-        {
-            return Err(format!(
-                "{by} が跳んで手を出せるのは、守っていて、打つ人も跳ぶときだけ"
-            ));
-        }
+        self.check_block(s.block, s.by, s.leap)?;
         if let Ending::Touch { by, .. } = s.result
             && Some(by) != s.save.map(|save| save.by)
             && Some(by) != s.block
@@ -666,8 +698,15 @@ impl Dots {
                     p.release, p.by
                 ));
             }
+            if p.leap.is_some_and(|l| !self.leaps(since, l, p.release)) {
+                return Err(format!(
+                    "{} が跳んで出すなら、受けて {:.2} 秒より後に踏み切り、放して、着地する（{:.2} 秒）",
+                    p.by, READY_TO_LEAP, p.release
+                ));
+            }
+            self.check_block(p.block, p.by, p.leap)?;
             // 引き始めてから振り出すまでに、腕を上げる時間が要る。
-            if since.is_some_and(|since| p.release - since < DRAW) || p.catch <= p.release {
+            if since.is_some_and(|since| p.release - since < SOONEST) || p.catch <= p.release {
                 return Err(format!(
                     "{} が受けてから放すまでは {DRAW} 秒以上、受けるのは放した後（{:.2} 秒）",
                     p.by, p.release
@@ -739,7 +778,10 @@ impl Dots {
         let passed: Vec<f64> = self
             .passes
             .iter()
-            .map(|p| on_floor(p.release, &walks[&p.by]))
+            .map(|p| match p.leap {
+                Some(_) => p.release,
+                None => on_floor(p.release, &walks[&p.by]),
+            })
             .collect();
         let people: serde_json::Map<String, Value> = walks
             .iter()
@@ -779,23 +821,21 @@ impl Dots {
             let mut fouls = self.fouls.iter().filter(|f| f.on == p.by);
             fouls.any(|f| since(p.by, p.release) == f.at)
         };
+        let circling = |l: Leap| l.takeoff - jump::PLANT_TO_TAKEOFF - jump::DRAW_TO_PLANT;
+        let circle = json!({
+            "draw_path": "circle", "jump_height": jump::HEIGHT,
+            "release_pose": {"arm_up": 35, "trunk_forward": 15, "trunk_side": 20},
+        });
+        // `throw` を打つと見て、跳んで手を出す。
+        let block = |id: String, throw: String, by: Person| {
+            let raise = json!({"sees": format!("{throw}.plant"), "after": blocking::AFTER});
+            let lower = format!("{id}.raise+{}", blocking::LOWER);
+            json!({
+                "id": id, "type": "block", "by": by, "raise": raise, "lower": lower, "jump_height": blocking::HEIGHT,
+            })
+        };
         for (n, (p, release)) in self.passes.iter().zip(&passed).enumerate() {
             let n = n + 1;
-            let (turn, pose) = if tossed(p) {
-                (
-                    0.1,
-                    json!({
-                        "arm_up": -45, "trunk_forward": 8, "trunk_side": 0, "elbow_bend": 60, "forearm_forward": 60
-                    }),
-                )
-            } else {
-                (
-                    0.4,
-                    json!({
-                        "arm_up": 25, "trunk_forward": 18, "trunk_side": 8, "elbow_bend": 50, "forearm_forward": 0
-                    }),
-                )
-            };
             let to = paths[&p.to].at(p.catch);
             let ahead = heading(bodies[&p.to].chest(p.catch));
             let aim = [
@@ -804,18 +844,42 @@ impl Dots {
                 CATCH_HEIGHT,
             ];
             let caught = since(p.by, p.release);
-            // 足に合わせて放すのを早めると、間に合わないことがある。その分だけ、腕を速く動かす。
-            let hurry = ((release - caught) / QUICKEST).min(1.0);
-            let draw = (release - DRAW).max(caught + READY * hurry);
-            // 走りながら受けてすぐ出すと、構え始めが、開き切るいつもの時刻より遅くなる。
-            let open = (release - PASS_OPEN).max(draw + OPENING * hurry);
-            actions.push(json!({
+            let (draw, swing, how) = if let Some(l) = p.leap {
+                let draw = circling(l).max(caught + READY);
+                (draw, SHOT_SWING, circle.clone())
+            } else {
+                // 足に合わせて放すのを早めると、間に合わないことがある。その分だけ、腕を速く動かす。
+                let hurry = ((release - caught) / QUICKEST).min(1.0);
+                let draw = (release - DRAW).max(caught + READY * hurry);
+                // 走りながら受けてすぐ出すと、構え始めが、開き切るいつもの時刻より遅くなる。
+                let open = (release - PASS_OPEN).max(draw + OPENING * hurry);
+                let (turn, pose) = if tossed(p) {
+                    (
+                        0.1,
+                        json!({
+                            "arm_up": -45, "trunk_forward": 8, "trunk_side": 0, "elbow_bend": 60, "forearm_forward": 60
+                        }),
+                    )
+                } else {
+                    (
+                        0.4,
+                        json!({
+                            "arm_up": 25, "trunk_forward": 18, "trunk_side": 8, "elbow_bend": 50, "forearm_forward": 0
+                        }),
+                    )
+                };
+                let how = json!({"open": open, "draw_path": "straight", "turn": turn, "release_pose": pose});
+                (draw, SWING * hurry, how)
+            };
+            let mut pass = json!({
                 "id": format!("pass{n}"), "type": "throw", "by": p.by, "to": p.to, "aim": aim,
-                "draw": draw, "open": open, "swing": release - SWING * hurry, "release": release,
-                "draw_path": "straight",
-                "turn": turn,
-                "release_pose": pose,
-            }));
+                "draw": draw, "swing": release - swing, "release": release,
+            });
+            extend(&mut pass, &how);
+            actions.push(pass);
+            if let Some(by) = p.block {
+                saves.push(block(format!("pass_block{n}"), format!("pass{n}"), by));
+            }
             actions.push(
                 json!({"id": format!("catch{n}"), "type": "catch", "by": p.to, "at": p.catch}),
             );
@@ -844,13 +908,7 @@ impl Dots {
                 "swing": s.release - SHOT_SWING, "release": s.release,
             });
             let (draw, how) = match s.leap {
-                Some(l) => (
-                    l.takeoff - jump::PLANT_TO_TAKEOFF - jump::DRAW_TO_PLANT,
-                    json!({
-                        "draw_path": "circle", "jump_height": jump::HEIGHT,
-                        "release_pose": {"arm_up": 35, "trunk_forward": 15, "trunk_side": 20},
-                    }),
-                ),
+                Some(l) => (circling(l), circle.clone()),
                 None => (
                     s.release - DRAW,
                     json!({
@@ -868,17 +926,10 @@ impl Dots {
                 }));
             }
             if let Some(by) = s.block {
-                let id = format!("block{n}");
-                let raise = json!({"sees": format!("shot{n}.plant"), "after": blocking::AFTER});
-                let lower = format!("{id}.raise+{}", blocking::LOWER);
-                saves.push(json!({
-                    "id": id, "type": "block", "by": by, "raise": raise, "lower": lower, "jump_height": blocking::HEIGHT,
-                }));
+                saves.push(block(format!("block{n}"), format!("shot{n}"), by));
             }
             shot["draw"] = json!(draw.max(since(s.by, s.release) + READY));
-            shot.as_object_mut()
-                .expect("上で作った")
-                .extend(how.as_object().cloned().expect("上で作った"));
+            extend(&mut shot, &how);
             actions.push(shot);
             let end = a.team.other();
             if let Some(OffEnd { at, point, how }) = s.off.as_ref().and_then(|off| off.end) {
@@ -978,10 +1029,32 @@ impl Dots {
         self.before.as_ref().map_or(f64::MIN, |b| b.at)
     }
 
-    /// 足をまだ決めていないシュート。
-    fn shots_ahead(&self, who: Option<Person>) -> impl Iterator<Item = &Shot> {
+    /// `who` が、足をまだ決めていないもの。
+    fn throws_ahead(&self, who: Option<Person>) -> impl Iterator<Item = Throw> {
         let shown = self.shown();
-        self.shots_by(who).filter(move |s| s.plant() > shown)
+        self.throws()
+            .into_iter()
+            .filter(move |s| Some(s.by) == who && s.plant() > shown)
+    }
+
+    /// 時刻の順。
+    fn throws(&self) -> Vec<Throw> {
+        let shots = self.shots.iter().map(|s| Throw {
+            by: s.by,
+            release: s.release,
+            leap: s.leap,
+            block: s.block,
+        });
+        let passes = self.passes.iter().filter(|p| p.leap.is_some());
+        let passes = passes.map(|p| Throw {
+            by: p.by,
+            release: p.release,
+            leap: p.leap,
+            block: p.block,
+        });
+        let mut all: Vec<Throw> = shots.chain(passes).collect();
+        all.sort_by(|a, b| a.release.total_cmp(&b.release));
+        all
     }
 
     fn shots_by(&self, who: Option<Person>) -> impl Iterator<Item = &Shot> {
@@ -998,11 +1071,9 @@ impl Dots {
 
     /// `who` が跳んで手を出すときの、腕を上げ始める時刻。
     fn blocks_by(&self, who: Option<Person>) -> impl Iterator<Item = f64> {
-        let shots = self
-            .shots
-            .iter()
-            .filter(move |s| who.is_some() && s.block == who);
-        shots.map(|s| s.plant() + blocking::AFTER)
+        let throws = self.throws().into_iter();
+        let throws = throws.filter(move |s| who.is_some() && s.block == who);
+        throws.map(|s| s.plant() + blocking::AFTER)
     }
 
     /// 左右の足が着く所。シュートを打つ人は、投げる手と反対の足で踏み切れる（床からなら、踏み込める）ように、
@@ -1014,7 +1085,7 @@ impl Dots {
         // 競技が止まっている間は、何歩でも進める。
         let live: Vec<Hold> = holds.iter().copied().filter(|h| !h.dead).collect();
         let mut tempos: Vec<f64> = Vec::new();
-        for shot in self.shots_ahead(who) {
+        for shot in self.throws_ahead(who) {
             let plant = shot.plant();
             let hold = holds.iter().find(|h| h.to == shot.release);
             let since = hold.map_or(0.0, |h| h.from);
@@ -1107,7 +1178,7 @@ impl Dots {
         let mut save = saves.next();
         let mut blocks = self.blocks_by(who).filter(|raise| *raise > shown);
         let mut block = blocks.next();
-        let mut shots = self.shots_ahead(who).zip(tempos);
+        let mut shots = self.throws_ahead(who).zip(tempos);
         let mut shot = shots.next();
         while next < end && (to_end || shot.is_some()) {
             let last = done[done.len() - 1];
@@ -1326,6 +1397,14 @@ struct Step {
     next: Option<f64>,
     /// 着く所が決まる時刻。前にその足が床を離れた時で、シュートや、跳んで手を出す動きの足なら、その動きが始まる時。
     fixed: f64,
+}
+
+/// `more` の項目を足す。どちらも、項目を並べた JSON。
+fn extend(action: &mut Value, more: &Value) {
+    let more = more.as_object().into_iter().flatten();
+    for (key, value) in more {
+        action[key] = value.clone();
+    }
 }
 
 /// 最後の足まで決まり、その次は `next` から考える。

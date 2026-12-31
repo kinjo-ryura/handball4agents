@@ -52,6 +52,9 @@ pub struct Step {
     /// パスを放した瞬間に走り出す人から、行き先。行き先は、始めの並びで誰（どの役）が立つ所かで書く。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub runs: BTreeMap<String, String>,
+    /// 受けて打つ人を見る守りの横へ入り、体で道をふさぐ人（スクリーン）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<String>,
     /// 受けた人が、受けてから次に放すまでに進む歩数。
     #[serde(default = "one_step")]
     pub carry: u8,
@@ -112,7 +115,10 @@ impl Move {
         let roles: BTreeSet<&String> = self
             .steps
             .iter()
-            .flat_map(|s| s.pass.iter().chain(s.runs.keys()).chain(s.runs.values()))
+            .flat_map(|s| {
+                let runs = s.runs.keys().chain(s.runs.values());
+                s.pass.iter().chain(runs).chain(&s.screen)
+            })
             .collect();
         if !cast.who.keys().eq(roles.iter().copied()) {
             return Err(format!("人を当てる役は {roles:?} の全部です"));
@@ -130,6 +136,7 @@ impl Move {
                 Ok(Step {
                     pass: step.pass.each_ref().map(who),
                     runs: run,
+                    screen: step.screen.as_ref().map(who),
                     ..step.clone()
                 })
             })
@@ -171,7 +178,11 @@ impl CastMove {
             ));
         }
         for Step {
-            pass, runs, carry, ..
+            pass,
+            runs,
+            screen,
+            carry,
+            shoot,
         } in &self.steps
         {
             let [from, to] = pass;
@@ -179,6 +190,7 @@ impl CastMove {
                 .iter()
                 .chain(runs.keys())
                 .chain(runs.values())
+                .chain(screen)
                 .find(|w| !spots.contains_key(*w))
             {
                 return Err(format!("{who} が並び {} にいません", self.formation));
@@ -198,6 +210,18 @@ impl CastMove {
             }
             if runs.contains_key(to) {
                 return Err(format!("{to} は受ける人なので、このパスでは走り出せません"));
+            }
+            if let Some(who) = screen {
+                if !shoot {
+                    return Err(format!(
+                        "{who} が道をふさげるのは、受けた人が打つパスでだけです"
+                    ));
+                }
+                if pass.contains(who) || runs.contains_key(who) {
+                    return Err(format!(
+                        "{who} は、道をふさぐ間、パスにも走りにも加われません"
+                    ));
+                }
             }
             for (who, place) in runs {
                 places.insert(who, place);
