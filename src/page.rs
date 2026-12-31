@@ -16,6 +16,7 @@ use crate::{moves, play, steps, viewer};
 thread_local! {
     static FLOOR: RefCell<Option<Floor>> = const { RefCell::new(None) };
     static STREAM: RefCell<Option<Stream>> = const { RefCell::new(None) };
+    static REFEREES: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
     static ANSWER: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
 }
 
@@ -160,14 +161,18 @@ pub unsafe extern "C" fn more(at: *mut u8, len: usize, seconds: f64) -> *const u
     answer(orders.and_then(|orders| with_stream(|stream| stream.more(&orders, seconds))))
 }
 
+/// 直前の `more` が出したコマの、審判 2 人。返す本文は `stream::Part::referee_numbers`。
+#[unsafe(no_mangle)]
+pub extern "C" fn referees() -> *const u8 {
+    answer(Ok(REFEREES.take()))
+}
+
 fn with_stream(run: impl FnOnce(&mut Stream) -> Result<Part, String>) -> Result<Vec<u8>, String> {
+    let bytes = |numbers: Vec<f32>| numbers.into_iter().flat_map(f32::to_le_bytes).collect();
     STREAM.with_borrow_mut(|stream| {
         let part = run(stream.as_mut().ok_or("動きがまだ始まっていません")?)?;
-        Ok(part
-            .numbers()
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect())
+        REFEREES.set(bytes(part.referee_numbers()));
+        Ok(bytes(part.numbers()))
     })
 }
 

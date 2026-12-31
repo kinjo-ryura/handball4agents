@@ -65,11 +65,17 @@ fn scored(p: &[f64; 3]) -> bool {
     p[0] >= 40.0 && (p[1] - 10.0).abs() < 1.5 && p[2] < 2.0
 }
 
+/// 選手と審判の体。
+fn bodies(frame: &Frame) -> impl Iterator<Item = (String, &Joints)> {
+    let people = frame.people.iter().map(|(who, j)| (who.to_string(), j));
+    let referees = frame.referees.iter().enumerate();
+    people.chain(referees.map(|(n, j)| (format!("審判 {n}"), j)))
+}
+
 fn unbroken(frames: &[Frame]) {
     for (n, w) in frames.windows(2).enumerate() {
-        for (who, was) in &w[0].people {
-            let now = parts(&w[1].people[who]);
-            for ((part, a, fast), (_, b, _)) in parts(was).into_iter().zip(now) {
+        for ((who, was), (_, now)) in bodies(&w[0]).zip(bodies(&w[1])) {
+            for ((part, a, fast), (_, b, _)) in parts(was).into_iter().zip(parts(now)) {
                 let gone = apart(a, b) * RATE;
                 assert!(
                     gone < fast,
@@ -283,8 +289,8 @@ fn going_back_alone_changes_nothing() {
     stream.back(last as u64);
     let part = stream.more(&[], PART).unwrap();
     for (was, now) in frames.split_off(last).iter().zip(&part.frames) {
-        for (who, was) in &was.people {
-            for ((part, a, _), (_, b, _)) in parts(was).into_iter().zip(parts(&now.people[who])) {
+        for ((who, was), (_, now)) in bodies(was).zip(bodies(now)) {
+            for ((part, a, _), (_, b, _)) in parts(was).into_iter().zip(parts(now)) {
                 let off = apart(a, b);
                 assert!(off < 0.02, "{who} の{part}が {off:.2} m ずれる");
             }
@@ -364,4 +370,43 @@ fn every_button_ends_in_a_shot() {
         let late = turned.expect("攻守が替わらない") as f64 - goal;
         assert!(late.abs() / RATE < 0.2, "{name}: {late} コマずれる");
     }
+}
+
+/// つかまれて止まると、審判の 1 人が笛を吹き、攻める方向を指して、つかんだしるしを出す。頼むのが細切れでも、途中で消えない。
+#[test]
+fn a_referee_calls_a_foul() {
+    let mut stream = stream();
+    let orders = [defend("3-2-1"), move_of("ユーゴ（右バックに預ける）")];
+    let mut part = stream.more(&orders, PART).unwrap();
+    let (mut frames, mut blowing) = (vec![], vec![]);
+    while frames.len() < 12 * RATE as usize {
+        // 1 人に 15 の関節が 2 人分と、笛。
+        assert_eq!(part.referee_numbers().len(), part.frames.len() * 91);
+        frames.extend(part.frames);
+        blowing.extend(part.blowing);
+        part = stream.more(&[], PART).unwrap();
+    }
+    unbroken(&frames);
+    let from = blowing.iter().position(Option::is_some);
+    let from = from.expect("笛が鳴らない");
+    let calls = blowing[from].unwrap();
+    let long = blowing[from..].iter().take_while(|b| **b == Some(calls));
+    let long = long.count() as f64 / RATE;
+    assert!((0.6..0.8).contains(&long), "笛が {long} 秒");
+    let after = |seconds: f64| &frames[from + (seconds * RATE) as usize].referees[calls];
+    let points = |j: &Joints| [0, 1].map(|n| j.hand[n][0] - j.shoulder[n][0]);
+    let [left, right] = points(after(1.5));
+    assert!(
+        left.max(right) > 0.45,
+        "指していない: {left:.2}・{right:.2}"
+    );
+    let fists = |seconds: f64| {
+        let [left, right] = after(seconds).hand;
+        apart(left, right)
+    };
+    let gaps = [1.5, 2.9, 3.4].map(fists);
+    assert!(
+        gaps[0] > 0.4 && gaps[1] < 0.2 && gaps[2] < 0.2,
+        "{gaps:.2?}"
+    );
 }
