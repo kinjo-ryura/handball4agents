@@ -1564,6 +1564,64 @@ fn choosing_a_corner_takes_back_the_drop() {
     );
 }
 
+/// 打つ人が自分へ出すように選ばれていても、選ばれていないのと同じに、打てなければ味方へ出す。
+#[test]
+fn a_drop_to_the_shooter_changes_nothing() {
+    let (defense, _, moves) = read();
+    let mut gives = 0;
+    for name in names(&defense) {
+        let mut warm = passing();
+        warm.foresee(&formation_of("defense", name)).unwrap();
+        for m in &moves {
+            let [from, shooter] = &m.steps.last().unwrap().pass;
+            let [from, by] = [from, shooter].map(|name| Id::Player(number(name)));
+            let feed = order(json!({"do": "feed", "to": shooter}));
+            let mut chosen = warm.clone();
+            chosen.order(&feed).unwrap();
+            // 打つ人が受けたパスの、次のパス。
+            let [with, without] = [chosen, warm.clone()].map(|mut floor| {
+                let passes = floor.foresee(&move_of(&m.name)).unwrap().passes;
+                let to_shoot = |p: &steps::Pass| (p.by.id, p.to.id) == (from, by);
+                let next = passes.iter().position(to_shoot).unwrap() + 1;
+                passes.get(next).map(|p| (p.by.id, p.to.id, p.release))
+            });
+            if without.is_some_and(|(who, ..)| who == by) {
+                assert_eq!(with, without, "{name}・{}", m.name);
+                gives += 1;
+            }
+        }
+    }
+    assert!(gives > 0, "どれも、打てないと見なかった");
+}
+
+/// ポストがボールを持っている所から始めても、ポストは、出した後で道をふさぎに入る。
+#[test]
+fn the_pivot_screens_after_passing() {
+    let (.., moves) = read();
+    let id = |name: &String| Id::Player(number(name));
+    for m in moves.iter().filter(|m| m.steps[0].screen.is_some()) {
+        let mut floor = floor();
+        let pass = order(json!({"do": "pass", "to": "PV"}));
+        let first = floor.foresee(&pass).unwrap().passes;
+        assert_eq!(first.last().unwrap().to.id, id(&"PV".into()));
+        let dots = floor.foresee(&move_of(&m.name)).unwrap();
+        let ends = m.steps[0].pass.each_ref().map(id);
+        let last = dots.passes.iter().find(|p| [p.by.id, p.to.id] == ends);
+        let last = last.unwrap_or_else(|| panic!("{}: {:?}", m.name, dots.passes));
+        let pivot = Person {
+            id: id(&"PV".into()),
+            ..last.to
+        };
+        let gap = |n: usize| {
+            let [a, b] = [last.to, pivot].map(|who| dots.people[&who][n]);
+            (a[0] - b[0]).hypot(a[1] - b[1])
+        };
+        let caught = (last.catch / dots.every) as usize;
+        let near = (caught..caught + 20).map(gap).fold(f64::INFINITY, f64::min);
+        assert!(near < 2.5, "{}: 一番近くで {near:.1} m", m.name);
+    }
+}
+
 /// 選んだ後に攻めの並びが替わっても、次に打つ人は、ポストへ出す。
 #[test]
 fn the_drop_outlives_the_formation() {

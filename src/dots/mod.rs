@@ -89,6 +89,8 @@ struct Moment {
     /// 役が替わっても、同じ人は同じ順。
     referees: [[f64; 2]; 2],
     ball: Ball,
+    /// ボールを持っている打つ人が、打たずに出すように選ばれている相手。
+    feeds: Option<Person>,
     /// 打つ人が、宙からパスを出すために跳んで、まだ着地していないなら。
     jump_pass: Option<Aloft>,
     /// 打つ人をつかんでいる守り。
@@ -388,8 +390,7 @@ impl Floor {
             Order::Move { .. } => a.running_up(),
             _ => false,
         };
-        let settled =
-            |a: &Attack| a.shot.is_none() && !a.feeding() && a.hold.is_none() && !runs_up(a);
+        let settled = |a: &Attack| a.leap().is_none() && a.hold.is_none() && !runs_up(a);
         while attacks && !self.attack.as_ref().is_none_or(settled) {
             self.advance(TICK);
         }
@@ -908,6 +909,9 @@ impl Floor {
             people: [white, black],
             referees: referees.map(|p| on_court(end, p)),
             ball,
+            feeds: attack
+                .feeds()
+                .map(|to| person(self.attacker, self.number(true, to))),
             jump_pass,
             holds: attack.hold.as_ref().map(|hold| foe(hold.by)),
             called,

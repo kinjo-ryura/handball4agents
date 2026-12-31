@@ -1,6 +1,6 @@
 //! 続けて見せるために、動きを少しずつ進める。
 
-use super::{Ball, EVERY, Floor, Moment, TICK};
+use super::{Aloft, Ball, EVERY, Floor, Moment, TICK};
 use crate::scene::Team;
 use crate::steps::Dots;
 
@@ -33,13 +33,16 @@ impl Floor {
         let known = self.seen.partition_point(|m| m.t <= t).saturating_sub(1);
         let now = self.seen[known].now;
         // 打つか味方へ出すかは、踏み切る直前に決まるので、続きを見る。
-        let mut after = self.seen.range(known..);
-        let next = after.find(|m| m.now.aiming != now.aiming);
-        let shoots = next.is_some_and(|m| {
-            let leaves = m
-                .jump_pass
-                .is_some_and(|pass| pass.asked && m.t < pass.release);
-            matches!(m.ball, Ball::Shot(_)) || leaves
+        let after = self.seen.range(known..);
+        let mut steps = after.clone().zip(after.skip(1));
+        let last = steps.find(|(_, m)| m.now.aiming != now.aiming);
+        let shoots = last.is_some_and(|(was, m)| match &m.ball {
+            Ball::Shot(_) => true,
+            Ball::Flying(to) => was.feeds == Some(*to),
+            _ => {
+                let leaps = |pass: &Aloft| pass.asked && m.t < pass.release;
+                m.jump_pass.as_ref().is_some_and(leaps)
+            }
         });
         let aiming = now.aiming.filter(|_| shoots);
         Now { aiming, ..now }

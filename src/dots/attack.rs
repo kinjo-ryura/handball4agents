@@ -376,6 +376,11 @@ impl Attack {
         shaking || self.rushing().is_some() || shoots || self.feeding()
     }
 
+    /// 打つ人が、今決めれば出す相手。
+    pub fn feeds(&self) -> Option<usize> {
+        self.feed.filter(|to| self.aiming() && *to != self.holder)
+    }
+
     /// 打つ人が跳んでから、宙からパスを出すまでか。
     pub fn feeding(&self) -> bool {
         self.jump_pass.as_ref().is_some_and(JumpPass::holds)
@@ -949,6 +954,7 @@ impl Attack {
         let (runs_in, again) = (running.follows(), running.again);
         run.can_give = again < MOST_AGAIN && !running.must_shoot;
         let left = run.left_to_let_go();
+        let asked = self.feed.filter(|to| *to != self.holder);
         if let Some((choice @ Choice::Give, _)) = &mut run.decided
             && left > 0.0
         {
@@ -956,7 +962,7 @@ impl Attack {
             let screen = self.screen.as_ref();
             let free = screen.filter(|s| s.frees(self.squad.at[s.who], foes));
             run.drops_to = free.map(|s| s.who);
-            if self.feed.or(run.drops_to).is_some() {
+            if asked.or(run.drops_to).is_some() {
                 *choice = if run.leaps {
                     Choice::Jump
                 } else {
@@ -1066,11 +1072,13 @@ impl Attack {
     ) -> Option<usize> {
         let screen = self.screen.as_ref()?;
         let (who, to) = (screen.who, screen.shooter);
+        if self.holder == who && self.flying.is_none() {
+            // 動きの始めのパスより前に持っているだけなら、出した後でふさぐ。
+            self.screen
+                .take_if(|_| self.running.as_ref().is_none_or(|r| r.next > 0));
+            return None;
+        }
         let shooter = match &self.carry {
-            _ if self.holder == who && self.flying.is_none() => {
-                self.screen = None;
-                return None;
-            }
             Some(Carry::ToShoot(run)) if run.decided.is_none() => Shooter::Holds,
             Some(Carry::ToShoot(_)) => Shooter::Leaves,
             _ if self.leap().is_some() => Shooter::Leaves,
