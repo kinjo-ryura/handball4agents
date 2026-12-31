@@ -117,17 +117,27 @@ pub struct Dots {
 }
 
 /// 出した動きの、全員の足。
-#[derive(Clone)]
-pub struct Feet(BTreeMap<Person, Vec<Step>>);
+#[derive(Debug, Clone)]
+pub struct Feet {
+    people: BTreeMap<Person, Vec<Step>>,
+    referees: Vec<Vec<Step>>,
+}
 
 /// 続きの始まり。`at` より前は、もう見せた。
 #[derive(Debug, Clone)]
 pub struct Before {
     at: f64,
-    feet: BTreeMap<Person, Vec<Step>>,
+    feet: Feet,
 }
 
 impl Feet {
+    fn of(&self, whose: Whose) -> &Vec<Step> {
+        match whose {
+            Whose::Player(who) => &self.people[&who],
+            Whose::Referee(n) => &self.referees[n],
+        }
+    }
+
     /// `at` まで見せた続きを、`start` から始まる点の動きで出すとき。
     /// 見せた所までに決まった足だけを残し、その先は決め直す。
     pub fn before(&self, at: f64, start: f64) -> Before {
@@ -146,7 +156,10 @@ impl Feet {
         };
         Before {
             at: at - start,
-            feet: self.0.iter().map(|(p, feet)| (*p, keep(feet))).collect(),
+            feet: Feet {
+                people: self.people.iter().map(|(p, f)| (*p, keep(f))).collect(),
+                referees: self.referees.iter().map(keep).collect(),
+            },
         }
     }
 }
@@ -370,13 +383,6 @@ pub fn parse(text: &str) -> Result<Dots, String> {
 }
 
 impl Dots {
-    pub fn drop_referees(&mut self) {
-        self.referees.clear();
-        for foul in &mut self.fouls {
-            foul.referee = None;
-        }
-    }
-
     fn check(&self) -> Result<(), String> {
         if !(0.005..=0.2).contains(&self.every) {
             return Err(format!("every は 0.005〜0.2 秒: {}", self.every));
@@ -697,7 +703,7 @@ impl Dots {
             .collect();
         let mut walks: BTreeMap<Person, Vec<Step>> = paths
             .iter()
-            .map(|(p, path)| (*p, self.walk(Some(*p), path, &bodies[p])))
+            .map(|(p, path)| (*p, self.walk(Whose::Player(*p), path, &bodies[p])))
             .collect();
         for a in self.phases() {
             if let (Start::ThrowIn, Some(throw)) = (a.start, a.passes.first())
@@ -732,16 +738,13 @@ impl Dots {
                 (p.to_string(), body)
             })
             .collect();
-        let referees: Vec<Value> = self
-            .referees
-            .iter()
-            .enumerate()
-            .map(|(n, points)| {
-                let path = Path::new(points, self.every);
-                let body = Turning::new(self, Whose::Referee(n), &path, &paths);
-                self.body(&body, &self.walk(None, &path, &body), &[])
-            })
-            .collect();
+        let referees = self.referees.iter().enumerate().map(|(n, points)| {
+            let (who, path) = (Whose::Referee(n), Path::new(points, self.every));
+            let body = Turning::new(self, who, &path, &paths);
+            let feet = self.walk(who, &path, &body);
+            (self.body(&body, &feet, &[]), feet)
+        });
+        let (referees, stood): (Vec<Value>, Vec<_>) = referees.unzip();
         let (mut actions, mut saves) = (Vec::new(), Vec::new());
         let holds = self.holds();
         let since = |by: Person, release: f64| {
@@ -906,7 +909,11 @@ impl Dots {
             "referees": referees,
             "actions": actions,
         });
-        (play, Feet(walks))
+        let feet = Feet {
+            people: walks,
+            referees: stood,
+        };
+        (play, feet)
     }
 
     /// 足と、投げる間（`releases` の前後）のほかの、胸の向き。
@@ -976,8 +983,8 @@ impl Dots {
 
     /// 左右の足が着く所。シュートを打つ人は、投げる手と反対の足で踏み切れる（床からなら、踏み込める）ように、
     /// 走る 1 歩の時間を少しずつ変えて足を合わせる。
-    /// `who` が無ければ、審判。
-    fn walk(&self, who: Option<Person>, path: &Path, body: &Turning) -> Vec<Step> {
+    fn walk(&self, whose: Whose, path: &Path, body: &Turning) -> Vec<Step> {
+        let who = whose.player();
         let holds = self.holds();
         let mut tempos: Vec<f64> = Vec::new();
         for shot in self.shots_ahead(who) {
@@ -988,7 +995,7 @@ impl Dots {
             let since = hold.map_or(0.0, |h| h.from);
             let cost = |tempo: f64| {
                 let feet = &[&tempos[..], &[tempo]].concat();
-                let feet = self.steps(who, path, body, feet);
+                let feet = self.steps(whose, path, body, feet);
                 let i = feet.iter().position(|c| c.down == plant);
                 let i = i.expect("踏み切る足は、いつも着く");
                 let held = feet[..=i].iter().filter(|c| c.down > since).count();
@@ -1006,16 +1013,17 @@ impl Dots {
             let best = tries.min_by(|a, b| cost(*a).total_cmp(&cost(*b)));
             tempos.push(best.expect("1 つは試している"));
         }
-        self.steps(who, path, body, &tempos)
+        self.steps(whose, path, body, &tempos)
     }
 
     /// 歩く間は交互に出し、止まっている間は、ずれが大きくなったら踏み直す。
     /// `tempos` は、その人のシュートごとの、打つまでの 1 歩の時間に掛ける数。書いた数のシュートまでを合わせる。
-    fn steps(&self, who: Option<Person>, path: &Path, body: &Turning, tempos: &[f64]) -> Vec<Step> {
+    fn steps(&self, whose: Whose, path: &Path, body: &Turning, tempos: &[f64]) -> Vec<Step> {
+        let who = whose.player();
         let end = self.end() + AFTER;
         let shown = self.shown();
-        let before = self.before.as_ref().zip(who);
-        let before = before.map(|(b, who)| b.feet[&who].clone());
+        let before = self.before.as_ref();
+        let before = before.map(|b| b.feet.of(whose).clone());
         let mut done = before.unwrap_or_else(|| {
             [Side::Left, Side::Right]
                 .map(|foot| {
@@ -1391,9 +1399,19 @@ impl Path {
 }
 
 /// 選手か、`referees` の何番目か。
+#[derive(Clone, Copy)]
 enum Whose {
     Player(Person),
     Referee(usize),
+}
+
+impl Whose {
+    fn player(self) -> Option<Person> {
+        match self {
+            Whose::Player(who) => Some(who),
+            Whose::Referee(_) => None,
+        }
+    }
 }
 
 /// 時刻ごとの、胸と腰とつま先の向き（度）。腰が胸と違うのは、走りながら投げるか、審判が腕で指す間だけ。
@@ -1406,13 +1424,10 @@ struct Turning {
 impl Turning {
     /// `path` は、`whose` の道筋。
     fn new(dots: &Dots, whose: Whose, path: &Path, paths: &BTreeMap<Person, Path>) -> Self {
-        let (who, referee) = match whose {
-            Whose::Player(who) => (Some(who), None),
-            Whose::Referee(n) => (None, Some(n)),
-        };
+        let who = whose.player();
         // 腕で方向を指す審判は、指し終えるまでボールを追わず、笛が鳴ったときに決めた向きを保つ。
         let calls = dots.fouls.iter();
-        let calls = calls.filter(|f| referee.is_some() && f.referee == referee);
+        let calls = calls.filter(|f| matches!(whose, Whose::Referee(n) if f.referee == Some(n)));
         let signs: Vec<(f64, f64)> = calls
             .map(|f| (f.at, dots.beside_way(f.at, path.at(f.at), paths)))
             .collect();

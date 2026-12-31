@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 
 use crate::gait::jump;
-use crate::pose;
+use crate::pose::{self, signalling::BLOWN};
 use crate::scene::{BodyPart, Line, Person, State};
 
 pub const FORMAT: u32 = 1;
@@ -965,6 +965,15 @@ impl RawPlay {
 }
 
 impl Play {
+    /// 反則の笛を吹いた審判と、鳴り始め、鳴り終わり。
+    pub fn whistles(&self) -> Vec<(usize, f64, f64)> {
+        let blown = |a: &Action| match a.kind {
+            Kind::Foul { at, referee, .. } => Some((referee?, at, at + BLOWN)),
+            _ => None,
+        };
+        self.actions.iter().filter_map(blown).collect()
+    }
+
     /// シュートの後、攻守が入れ替わった時刻。ボールが最後に線を越えたか、体に当たった時で、次に受けるか拾うのがどちらのチームかで分かる。
     pub fn turns(&self) -> Vec<f64> {
         let mut actions: Vec<(f64, &Kind)> = self

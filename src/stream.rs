@@ -6,9 +6,9 @@ use crate::dots::{Floor, Now, Order};
 use crate::play;
 use crate::play::Point3;
 use crate::pose::{Frame, Joints, Motion};
-use crate::scene::{Person, Team};
+use crate::scene::Team;
 use crate::steps::Feet;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
 /// 1 秒のコマ数。
 pub const RATE: f64 = 25.0;
@@ -59,31 +59,14 @@ pub struct Part {
     pub frames: Vec<Frame>,
     /// `RATE` の `BALL` 倍の細かさの、ボールの所。
     pub ball: Vec<Point3>,
+    /// コマごとの、反則の笛を吹いている審判。`Frame::referees` の何番目か（0 から）。
+    pub blowing: Vec<Option<usize>>,
 }
 
 impl Part {
     /// `first` と `ahead`。続けて、コマごとに、全員（白、黒の背番号の順）の 15 の関節、その間のボールの所、`shown`。
     /// `Now` は、白が攻めているかと、決まった動きの途中かを 1 か 0 で、`aiming` を、無ければ 0 で。
     pub fn numbers(&self) -> Vec<f32> {
-        let joints = |j: &Joints| {
-            [
-                j.hip[0],
-                j.hip[1],
-                j.shoulder[0],
-                j.shoulder[1],
-                j.head,
-                j.elbow[0],
-                j.elbow[1],
-                j.hand[0],
-                j.hand[1],
-                j.knee[0],
-                j.knee[1],
-                j.heel[0],
-                j.heel[1],
-                j.toe[0],
-                j.toe[1],
-            ]
-        };
         let now = |now: &Now| {
             let [white, playing] = [now.attacker == Team::White, now.playing].map(usize::from);
             [white, playing, now.aiming.unwrap_or(0)].map(|n| n as f64)
@@ -91,13 +74,45 @@ impl Part {
         let balls = self.ball.chunks(BALL as usize);
         let frames = self.frames.iter().zip(balls).zip(&self.shown);
         let frames = frames.flat_map(|((frame, ball), shown)| {
-            let people = frame.people.values().flat_map(joints);
+            let people = frame.people.values().flat_map(sent);
             let points = people.chain(ball.iter().copied()).flatten();
             points.chain(now(shown))
         });
         let head = [self.first as f64].into_iter().chain(now(&self.ahead));
         head.chain(frames).map(|v| v as f32).collect()
     }
+
+    /// コマごとに、審判 2 人の 15 の関節と、笛を吹いている審判の番号（1 から。いなければ 0）。
+    /// `numbers` と分けてあるのは、審判を知らない古いページが、`numbers` をそのまま読めるように。
+    pub fn referee_numbers(&self) -> Vec<f32> {
+        let frames = self.frames.iter().zip(&self.blowing);
+        let frames = frames.flat_map(|(frame, blowing)| {
+            let points = frame.referees.iter().flat_map(sent).flatten();
+            points.chain([blowing.map_or(0.0, |n| (n + 1) as f64)])
+        });
+        frames.map(|v| v as f32).collect()
+    }
+}
+
+/// ページへ渡す 15 の関節。
+fn sent(j: &Joints) -> [Point3; 15] {
+    [
+        j.hip[0],
+        j.hip[1],
+        j.shoulder[0],
+        j.shoulder[1],
+        j.head,
+        j.elbow[0],
+        j.elbow[1],
+        j.hand[0],
+        j.hand[1],
+        j.knee[0],
+        j.knee[1],
+        j.heel[0],
+        j.heel[1],
+        j.toe[0],
+        j.toe[1],
+    ]
 }
 
 impl Stream {
@@ -160,8 +175,6 @@ impl Stream {
             self.floor.tick();
         }
         let (start, mut dots) = self.floor.since(shown - BACK)?;
-        // `Part::numbers` には入れないので、足も計算しない。
-        dots.drop_referees();
         if let Some((was, feet)) = &self.feet {
             dots.before = Some(feet.before(shown - was, start - was));
         }
@@ -184,6 +197,12 @@ impl Stream {
                 add(ball, off.ball, left(1.0 + n as f64 / BALL as f64));
             }
         }
+        let whistles = play.whistles();
+        let blows = |t: f64| {
+            let mut whistles = whistles.iter();
+            whistles.find(|w| w.1 <= t && t < w.2).map(|w| w.0)
+        };
+        let blowing = (self.next..end).map(|n| blows(time(n, RATE))).collect();
         let shown = (self.next..end).map(|n| self.floor.at(n as f64 / RATE));
         let shown = shown.collect();
         let old = self.frames.len().saturating_sub((KEEP * RATE) as usize);
@@ -197,6 +216,7 @@ impl Stream {
             shown,
             frames,
             ball,
+            blowing,
         })
     }
 }
@@ -209,28 +229,30 @@ fn left(n: f64) -> f64 {
 
 /// 最後に出したコマの、同じ時刻を計算し直したものからのずれ。
 struct Off {
-    people: BTreeMap<Person, Vec<Point3>>,
+    /// 選手、審判の順。
+    bodies: Vec<Vec<Point3>>,
     ball: Point3,
 }
 
 impl Off {
     fn new(last: &Frame, again: &Frame) -> Self {
         let less = |a: Point3, b: Point3| std::array::from_fn(|k| a[k] - b[k]);
-        let people = last.people.iter().map(|(who, was)| {
-            let (mut was, mut now) = (was.clone(), again.people[who].clone());
-            let both = points(&mut was).into_iter().zip(points(&mut now));
-            (*who, both.map(|(a, b)| less(*a, *b)).collect())
-        });
+        let (mut last, mut again) = (last.clone(), again.clone());
         let ball = last.ball.zip(again.ball);
+        let both = bodies(&mut last).zip(bodies(&mut again));
+        let bodies = both.map(|(was, now)| {
+            let both = points(was).into_iter().zip(points(now));
+            both.map(|(a, b)| less(*a, *b)).collect()
+        });
         Off {
-            people: people.collect(),
+            bodies: bodies.collect(),
             ball: ball.map_or([0.0; 3], |(a, b)| less(a, b)),
         }
     }
 
     fn add(&self, frame: &mut Frame, share: f64) {
-        for (who, joints) in &mut frame.people {
-            for (point, off) in points(joints).into_iter().zip(&self.people[who]) {
+        for (joints, off) in bodies(frame).zip(&self.bodies) {
+            for (point, off) in points(joints).into_iter().zip(off) {
                 add(point, *off, share);
             }
         }
@@ -238,6 +260,10 @@ impl Off {
             add(ball, self.ball, share);
         }
     }
+}
+
+fn bodies(frame: &mut Frame) -> impl Iterator<Item = &mut Joints> {
+    frame.people.values_mut().chain(&mut frame.referees)
 }
 
 fn add(point: &mut Point3, off: Point3, share: f64) {
