@@ -1,9 +1,10 @@
 //! ボタンで頼んだ動きが、前の動きから切れ目なく続き、つかまれずにシュートまで行くことを確かめる。
 
 use handball4agents::dots::{Floor, Now, Order};
+use handball4agents::play::Sign;
 use handball4agents::pose::{Frame, Joints};
 use handball4agents::scene::Team;
-use handball4agents::stream::{Part, RATE, Stream};
+use handball4agents::stream::{Call, Part, RATE, Stream};
 use handball4agents::{formation, moves};
 use serde_json::{Value, json};
 
@@ -372,6 +373,60 @@ fn every_button_ends_in_a_shot() {
     }
 }
 
+/// 古いページにも渡す、反則の笛を吹いている審判。
+fn fouls_called(part: &Part) -> Vec<Option<usize>> {
+    // 1 人に 15 の関節が 2 人分と、笛。
+    let numbers = part.referee_numbers();
+    assert_eq!(numbers.len(), part.frames.len() * 91);
+    let by = numbers.chunks(91).map(|frame| frame[90] as usize);
+    by.map(|by| by.checked_sub(1)).collect()
+}
+
+/// 得点とスローオフの笛は、頼むのが細切れでも途中で消えない。反則の笛だけを知っている古いページには、鳴ったと伝えない。
+#[test]
+fn a_goal_is_called_without_calling_a_foul() {
+    let mut stream = stream();
+    let orders = [defend("6-0"), move_of("ユーゴ（左サイドに預ける）")];
+    let mut part = stream.more(&orders, PART).unwrap();
+    let mut calls = vec![];
+    while calls.len() < 20 * RATE as usize {
+        assert!(fouls_called(&part).iter().all(Option::is_none));
+        let numbers = part.call_numbers();
+        assert_eq!(numbers.len(), part.frames.len() * 4);
+        for (call, n) in part.calls.iter().zip(numbers.chunks(4)) {
+            let by = call.map_or(0, |c| c.signal.referee + 1);
+            let blows = call.is_some_and(|c| c.blows);
+            assert_eq!([n[0], n[2]], [by as f32, f32::from(blows)]);
+        }
+        calls.extend(part.calls);
+        part = stream.more(&[], PART).unwrap();
+    }
+    // 同じことを示している間の、審判と秒数と、笛の鳴った回数。
+    let mut all: Vec<(Sign, usize, f64, usize)> = vec![];
+    let shows = |call: &Option<Call>| call.map(|c| c.signal.shows);
+    for same in calls.chunk_by(|a, b| shows(a) == shows(b)) {
+        if let Some(Call { signal, since, .. }) = same[0] {
+            // 起きてからの秒で、示し始める。
+            let late = since - signal.shows.span()[0];
+            assert!((0.0..1.0 / RATE + 1e-6).contains(&late), "{late}");
+            let blows: Vec<bool> = same.iter().map(|call| call.unwrap().blows).collect();
+            let blasts = blows.chunk_by(|a, b| a == b).filter(|blast| blast[0]);
+            let long = same.len() as f64 / RATE;
+            all.push((signal.shows, signal.referee, long, blasts.count()));
+        }
+    }
+    let [goal, throw_off] = all[..] else {
+        panic!("{all:?}")
+    };
+    assert_eq!((goal.0, goal.3), (Sign::Goal, 2), "{all:?}");
+    assert_eq!((throw_off.0, throw_off.3), (Sign::ThrowOff, 1), "{all:?}");
+    assert_eq!(goal.1, throw_off.1, "{all:?}");
+    for (sign, _, long, _) in all {
+        let [from, to] = sign.span();
+        assert!((long - (to - from)).abs() < 0.06, "{sign:?}: {long}");
+    }
+}
+
 /// つかまれて止まると、審判の 1 人が笛を吹き、攻める方向を指して、つかんだしるしを出す。頼むのが細切れでも、途中で消えない。
 #[test]
 fn a_referee_calls_a_foul() {
@@ -380,10 +435,8 @@ fn a_referee_calls_a_foul() {
     let mut part = stream.more(&orders, PART).unwrap();
     let (mut frames, mut blowing) = (vec![], vec![]);
     while frames.len() < 12 * RATE as usize {
-        // 1 人に 15 の関節が 2 人分と、笛。
-        assert_eq!(part.referee_numbers().len(), part.frames.len() * 91);
+        blowing.extend(fouls_called(&part));
         frames.extend(part.frames);
-        blowing.extend(part.blowing);
         part = stream.more(&[], PART).unwrap();
     }
     unbroken(&frames);

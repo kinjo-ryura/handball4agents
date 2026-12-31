@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 
 use crate::court::End;
 use crate::play::{
-    BALL_RADIUS, Body, Contact, DrawPath, FOOT_LENGTH, GRAVITY, Kind, Play, Point3, Side, Throw,
+    BALL_RADIUS, Body, Contact, DrawPath, FOOT_LENGTH, GRAVITY, Kind, Play, Point3, Side, Sign,
+    Signal, Throw,
 };
 use crate::saving;
 use crate::scene::{Person, Phase, Team};
@@ -243,22 +244,79 @@ mod blocking {
     pub const HANDS_AT_TOP: Point3 = [0.42, -0.10, 0.86];
 }
 
-/// 反則の笛と合図。秒は、笛の鳴り始めから。手と肘の側は、肩から見た（前、外、上）。
+/// 審判の笛と合図。秒は、示すことが起きた時（`Signal::at`）から。手と肘の側は、肩から見た（前、外、上）。
 pub(crate) mod signalling {
     use super::Point3;
+    use crate::court::{End, LENGTH, WIDTH};
+    use crate::play::Sign;
 
-    /// 笛が鳴る長さ。
-    pub const BLOWN: f64 = 0.7;
-    /// 笛を口に当てている間と、その手。
-    pub const WHISTLE: [f64; 2] = [-0.4, BLOWN];
+    /// 笛を口に当てる、鳴り始めの何秒前かと、その手。
+    pub const LIFT: f64 = 0.4;
     pub const MOUTH: Point3 = [0.18, -0.27, 0.20];
-    /// 投げる方向を指している間と、その腕が水平から上がる角度（度）。
-    pub const WAY: [f64; 2] = [0.3, 2.3];
+    /// 投げる方向を指す腕が、水平から上がる角度（度）。
     pub const UP: f64 = 15.0;
     /// つかんだことを、胸の前で両肘を張り、両手の拳を突き合わせて示している間。
     pub const HELD: [f64; 2] = [2.6, 3.6];
     pub const FISTS: Point3 = [0.40, -0.21, -0.16];
     pub const ELBOWS_OUT: Point3 = [0.2, 1.0, 0.0];
+    /// ゴールキーパースローで腕を向ける所。ゴールの中央から、コートの中へ（m）。
+    const IN_AREA: f64 = 3.0;
+
+    impl Sign {
+        /// 笛の、鳴り始めと鳴り終わり。
+        pub fn blasts(self) -> &'static [[f64; 2]] {
+            match self {
+                Sign::FreeThrow => &[[0.0, 0.7]],
+                Sign::Goal => &[[1.10, 1.31], [1.84, 2.05]],
+                Sign::ThrowOff => &[[0.0, 0.37]],
+                Sign::ThrowIn | Sign::GoalkeeperThrow => &[],
+            }
+        }
+
+        /// 腕で指している間。
+        pub fn points(self) -> Option<[f64; 2]> {
+            match self {
+                Sign::FreeThrow => Some([0.3, 2.3]),
+                Sign::Goal => Some([0.6, 1.3]),
+                Sign::ThrowOff => None,
+                Sign::ThrowIn => Some([0.5, 2.5]),
+                Sign::GoalkeeperThrow => Some([0.6, 1.6]),
+            }
+        }
+
+        /// `here` にいる審判が指す、床の上の方向（長さ 1）。`end` は、指すゴールの側。上を指すか、指さないなら無い。
+        pub fn way(self, end: End, here: [f64; 2]) -> Option<[f64; 2]> {
+            let (toward, line) = match end {
+                End::X0 => (-1.0, 0.0),
+                End::X40 => (1.0, LENGTH),
+            };
+            match self {
+                Sign::FreeThrow | Sign::ThrowIn => Some([toward, 0.0]),
+                Sign::GoalkeeperThrow => {
+                    let [x, y] = [line - toward * IN_AREA - here[0], WIDTH / 2.0 - here[1]];
+                    let long = x.hypot(y);
+                    Some([x / long, y / long])
+                }
+                Sign::Goal | Sign::ThrowOff => None,
+            }
+        }
+
+        /// 腕で指す間、胸を `way` からどこまで離してよいか（度）。
+        pub fn chest_off(self) -> f64 {
+            // 両腕を平行に伸ばすなら、真横までは回れない。
+            if self == Sign::ThrowIn { 60.0 } else { 90.0 }
+        }
+
+        /// 笛か腕で示し始めてから、示し終えるまで。
+        pub fn span(self) -> [f64; 2] {
+            let held = (self == Sign::FreeThrow).then_some(HELD);
+            let all = self.blasts().iter().copied().chain(self.points());
+            all.chain(held)
+                .fold([f64::MAX, f64::MIN], |[from, to], [a, b]| {
+                    [from.min(a), to.max(b)]
+                })
+        }
+    }
 }
 
 /// ボールが近いときの、守る人の構え。
@@ -388,23 +446,14 @@ impl<'a> Motion<'a> {
             people.map(|(p, b)| (*p, figure(Some(*p), b))).collect();
         let referees = play.referees.iter();
         let mut referees: Vec<_> = referees.map(|b| figure(None, b)).collect();
+        for signal in &play.signals {
+            referees[signal.referee].signals(signal, play.state.positions.end(signal.goal));
+        }
         for a in &play.actions {
             if let Kind::Foul {
-                by,
-                on,
-                grab,
-                at,
-                referee,
-                ..
+                by, on, grab, at, ..
             } = a.kind
             {
-                if let Some(n) = referee {
-                    let toward = match play.state.positions.end(by.team) {
-                        End::X0 => -1.0,
-                        End::X40 => 1.0,
-                    };
-                    referees[n].signals(at, toward);
-                }
                 let grips = figures[&by].grips(&figures[&on], grab, at);
                 let arms = figures.get_mut(&by).map(|f| &mut f.arms);
                 for (tracks, grip) in arms.into_iter().flatten().zip(grips) {
@@ -1925,27 +1974,48 @@ impl Figure {
         }
     }
 
-    /// 審判が、`at` に笛を吹き、投げる方向（x の `toward` の側）と、つかんだことを順に示す。
-    /// 笛は、指す腕と反対の手で持ち、口に当てたまま指す。
-    fn signals(&mut self, at: f64, toward: f64) {
-        use signalling::{ELBOWS_OUT, FISTS, HELD, MOUTH, UP, WAY, WHISTLE};
+    /// 審判が、`signal` を笛と腕で示す。笛は、指す腕と反対の手で持つ。`end` は、腕で指すゴールの側。
+    fn signals(&mut self, signal: &Signal, end: End) {
+        use signalling::{ELBOWS_OUT, FISTS, HELD, LIFT, MOUTH, UP};
+        let Signal { at, shows, .. } = *signal;
         let still = |[from, to]: [f64; 2], v| Track::from_table(&[(at + from, v), (at + to, v)]);
-        // 笛が鳴ってから指すまでに、体が回る。
-        let turned = at + WAY[0];
-        let points = self.near_hand(turned, add(self.hips(turned), [toward, 0.0, 0.0]));
-        let (up, flat) = UP.to_radians().sin_cos();
-        // 指している間に体が回っても、腕は同じ方向を指す。
-        let mut way = Track::default();
-        for n in 0..=20 {
-            let t = at + WAY[0] + (WAY[1] - WAY[0]) * f64::from(n) / 20.0;
-            let [ahead, right, up] = turn_back(self.chest(t), [toward * flat, 0.0, up]);
-            way.push(t, [ahead, right * points.sign(), up]);
+        let raised = if shows == Sign::FreeThrow { UP } else { 0.0 };
+        let (up, flat) = raised.to_radians().sin_cos();
+        let way = |f: &Self, t: f64| {
+            let [x, y, _] = f.hips(t);
+            let way = shows.way(end, [x, y]);
+            way.map_or([0.0, 0.0, 1.0], |[x, y]| [flat * x, flat * y, up])
+        };
+        let mut blows = Side::Right;
+        if let Some([from, to]) = shows.points() {
+            // 示すことが起きてから指すまでに、体が回る。
+            let turned = at + from;
+            let near = self.near_hand(turned, add(self.hips(turned), way(self, turned)));
+            blows = near.other();
+            for side in SIDES {
+                if side == blows && shows != Sign::ThrowIn {
+                    continue;
+                }
+                // 指している間に体が回っても、腕は同じ方向を指す。
+                let mut arm = Track::default();
+                for n in 0..=20 {
+                    let t = turned + (to - from) * f64::from(n) / 20.0;
+                    let [ahead, right, up] = turn_back(self.chest(t), way(self, t));
+                    arm.push(t, [ahead, right * side.sign(), up]);
+                }
+                self.arms[index(side)].push(arm);
+            }
         }
-        self.arms[index(points)].push(way);
-        self.arms[index(points.other())].push(still(WHISTLE, MOUTH));
-        for side in SIDES {
-            self.arms[index(side)].push(still(HELD, FISTS));
-            self.elbows[index(side)].push(still(HELD, ELBOWS_OUT));
+        if let [[from, _], ..] = shows.blasts()
+            && let Some([_, to]) = shows.blasts().last()
+        {
+            self.arms[index(blows)].push(still([from - LIFT, *to], MOUTH));
+        }
+        if shows == Sign::FreeThrow {
+            for side in SIDES {
+                self.arms[index(side)].push(still(HELD, FISTS));
+                self.elbows[index(side)].push(still(HELD, ELBOWS_OUT));
+            }
         }
     }
 

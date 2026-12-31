@@ -4,7 +4,7 @@
 
 use crate::dots::{Floor, Now, Order};
 use crate::play;
-use crate::play::Point3;
+use crate::play::{Point3, Sign, Signal};
 use crate::pose::{Frame, Joints, Motion};
 use crate::scene::Team;
 use crate::steps::Feet;
@@ -59,8 +59,18 @@ pub struct Part {
     pub frames: Vec<Frame>,
     /// `RATE` の `BALL` 倍の細かさの、ボールの所。
     pub ball: Vec<Point3>,
-    /// コマごとの、反則の笛を吹いている審判。`Frame::referees` の何番目か（0 から）。
-    pub blowing: Vec<Option<usize>>,
+    /// コマごとの、審判が示していること。
+    pub calls: Vec<Option<Call>>,
+}
+
+/// あるコマで、審判が示していること。
+#[derive(Clone, Copy)]
+pub struct Call {
+    pub signal: Signal,
+    /// 示すことが起きてからの秒。
+    pub since: f64,
+    /// 笛が鳴っているか。
+    pub blows: bool,
 }
 
 impl Part {
@@ -82,15 +92,43 @@ impl Part {
         head.chain(frames).map(|v| v as f32).collect()
     }
 
-    /// コマごとに、審判 2 人の 15 の関節と、笛を吹いている審判の番号（1 から。いなければ 0）。
+    /// コマごとに、審判 2 人の 15 の関節と、反則の笛を吹いている審判の番号（1 から。いなければ 0）。
     /// `numbers` と分けてあるのは、審判を知らない古いページが、`numbers` をそのまま読めるように。
+    /// 反則のほかの笛は `call_numbers` だけに入れる。古いページは、笛が鳴れば反則だと書くため。
     pub fn referee_numbers(&self) -> Vec<f32> {
-        let frames = self.frames.iter().zip(&self.blowing);
-        let frames = frames.flat_map(|(frame, blowing)| {
+        let frames = self.frames.iter().zip(&self.calls);
+        let frames = frames.flat_map(|(frame, call)| {
             let points = frame.referees.iter().flat_map(sent).flatten();
-            points.chain([blowing.map_or(0.0, |n| (n + 1) as f64)])
+            let foul = call.filter(|c| c.blows && c.signal.shows == Sign::FreeThrow);
+            points.chain([foul.map_or(0.0, |c| (c.signal.referee + 1) as f64)])
         });
         frames.map(|v| v as f32).collect()
+    }
+
+    /// コマごとに、示している審判の番号（1 から。いなければ 0）・何を示しているか（1 から、フリースロー・得点・スローオフ・
+    /// スローイン・ゴールキーパースロー）・笛が鳴っているか（1 か 0）・起きてからの秒。示していなければ、全部 0。
+    pub fn call_numbers(&self) -> Vec<f32> {
+        let call = |call: &Option<Call>| {
+            call.map_or(
+                [0.0; 4],
+                |Call {
+                     signal,
+                     since,
+                     blows,
+                 }| {
+                    let shows = match signal.shows {
+                        Sign::FreeThrow => 1.0,
+                        Sign::Goal => 2.0,
+                        Sign::ThrowOff => 3.0,
+                        Sign::ThrowIn => 4.0,
+                        Sign::GoalkeeperThrow => 5.0,
+                    };
+                    let by = (signal.referee + 1) as f32;
+                    [by, shows, f32::from(blows), since as f32]
+                },
+            )
+        };
+        self.calls.iter().flat_map(call).collect()
     }
 }
 
@@ -197,12 +235,18 @@ impl Stream {
                 add(ball, off.ball, left(1.0 + n as f64 / BALL as f64));
             }
         }
-        let whistles = play.whistles();
-        let blows = |t: f64| {
-            let mut whistles = whistles.iter();
-            whistles.find(|w| w.1 <= t && t < w.2).map(|w| w.0)
+        let call = |t: f64| {
+            play.signals.iter().find_map(|signal| {
+                let since = t - signal.at;
+                let on = |[from, to]: [f64; 2]| (from..to).contains(&since);
+                on(signal.shows.span()).then(|| Call {
+                    signal: *signal,
+                    since,
+                    blows: signal.shows.blasts().iter().any(|blast| on(*blast)),
+                })
+            })
         };
-        let blowing = (self.next..end).map(|n| blows(time(n, RATE))).collect();
+        let calls = (self.next..end).map(|n| call(time(n, RATE))).collect();
         let shown = (self.next..end).map(|n| self.floor.at(n as f64 / RATE));
         let shown = shown.collect();
         let old = self.frames.len().saturating_sub((KEEP * RATE) as usize);
@@ -216,7 +260,7 @@ impl Stream {
             shown,
             frames,
             ball,
-            blowing,
+            calls,
         })
     }
 }

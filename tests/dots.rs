@@ -1,11 +1,11 @@
 //! 並びと決まった動きから計算した点の動きが、守りの並び・動き・歩数のどの組み合わせでも、棒人形になって裁けることと、
 //! 図の操作が書き方どおりに効くことを確かめる。
 
-use handball4agents::court::Point;
+use handball4agents::court::{End, Point};
 use handball4agents::dots::{Floor, Order, Side, Watching};
 use handball4agents::formation::Formations;
 use handball4agents::gait::jump;
-use handball4agents::play::{self, Kind, Play, Point3, Target};
+use handball4agents::play::{self, Kind, Play, Point3, Sign, Target};
 use handball4agents::play_scene::TimedEvent;
 use handball4agents::pose::{Joints, Motion};
 use handball4agents::scene::{Event, Id, Person};
@@ -1518,6 +1518,90 @@ fn a_referee_comes_to_the_free_throw() {
         }
     }
     assert!(came > 5 && left > 1, "{came} と {left}");
+}
+
+/// 線を越えたか、入ったか、キーパーが収めると、審判の 1 人が、どちらのボールで続くかを示す。得点とスローオフだけ、笛を吹く。
+#[test]
+fn a_referee_shows_who_has_the_ball_next() {
+    let mut seen = BTreeMap::new();
+    for (aim, guard, name) in [
+        ("far_low", "near_high", "ユーゴ（左サイドに預ける）"),
+        ("wide", "near_high", "ユーゴ（左サイドに預ける）"),
+        ("far_high", "far_high", "ユーゴ（左サイドに預ける）"),
+        ("far_low", "near_high", "ユーゴ（右バックに預ける）"),
+        ("wide", "near_high", "ユーゴ（右バックに預ける）"),
+    ] {
+        let mut floor = facing(aim, guard);
+        floor.foresee(&formation_of("defense", "6-0")).unwrap();
+        // 攻守が替わって、反対のゴールでも。
+        let dots = floor
+            .foresee_all(&[move_of(name), move_of("すぐ打つ（左バック）")])
+            .unwrap();
+        let play = play::parse(&dots.play().to_string()).unwrap();
+        let motion = Motion::new(&play);
+        let mut scored = None;
+        for signal in &play.signals {
+            let what = format!("{aim} {name}: {signal:?}");
+            let [x, sideways] = match play.state.positions.end(signal.goal) {
+                End::X0 => [0.0, -1.0],
+                End::X40 => [40.0, 1.0],
+            };
+            let one = |t: f64, n: usize| motion.at(signal.at + t).referees[n].clone();
+            let up = |t: f64, n: usize| {
+                let man = one(t, n);
+                let high = |hand: &&Point3| hand[2] > man.head[2] + 0.4;
+                man.hand.iter().filter(high).count()
+            };
+            let blows = |t: f64, n: usize| {
+                let man = one(t, n);
+                man.hand.iter().any(|hand| far(*hand, man.head) < 0.2)
+            };
+            // 肩から手までが、`way` へどれだけ伸びているか。
+            let reach = |t: f64, way: &dyn Fn(Point3) -> [f64; 2]| {
+                let man = one(t, signal.referee);
+                let [a, b] = way(man.hips);
+                let long = |s: usize| {
+                    let [dx, dy] = [0, 1].map(|k| man.hand[s][k] - man.shoulder[s][k]);
+                    (dx * a + dy * b) / a.hypot(b)
+                };
+                [0, 1].map(long).into_iter().filter(|r| *r > 0.6).count()
+            };
+            let (by, other) = (signal.referee, 1 - signal.referee);
+            let deep = |n: usize| (one(0.0, n).hips[0] - x).abs();
+            match signal.shows {
+                Sign::Goal => {
+                    assert!(deep(by) < 1.0, "{what}");
+                    assert_eq!([0.5, 0.95, 1.9].map(|t| up(t, by)), [0, 1, 0], "{what}");
+                    assert_eq!(
+                        [0.2, 1.2, 1.95, 2.5].map(|t| blows(t, by)),
+                        [false, true, true, false]
+                    );
+                    scored = Some(by);
+                }
+                Sign::ThrowOff => {
+                    assert_eq!(scored.take(), Some(by), "{what}");
+                    assert!(blows(0.2, by) && up(0.2, by) == 0, "{what}");
+                }
+                Sign::ThrowIn => {
+                    assert_eq!(reach(1.5, &|_| [sideways, 0.0]), 2, "{what}");
+                    assert!(!blows(1.5, by), "{what}");
+                }
+                Sign::GoalkeeperThrow => {
+                    assert!(deep(by) < deep(other), "{what}");
+                    let area = |[a, b, _]: Point3| [x - 3.0 * sideways - a, 10.0 - b];
+                    assert_eq!(reach(1.1, &area), 1, "{what}");
+                    assert!(!blows(1.1, by), "{what}");
+                }
+                Sign::FreeThrow => panic!("{what}"),
+            }
+            for t in [0.2, 0.95, 1.2, 1.95] {
+                assert!(up(t, other) == 0 && !blows(t, other), "{what}");
+            }
+            *seen.entry(format!("{:?}", signal.shows)).or_insert(0) += 1;
+        }
+    }
+    let all = ["Goal", "GoalkeeperThrow", "ThrowIn", "ThrowOff"];
+    assert!(seen.keys().eq(all.iter()), "{seen:?}");
 }
 
 /// スローインへ走る人がゴールラインの後ろの審判の所を通ると、審判は脇へ寄り、通り過ぎたら立つ所へ戻る。
