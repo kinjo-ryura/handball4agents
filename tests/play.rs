@@ -150,6 +150,50 @@ fn possession_turns_when_the_other_team_gets_the_ball() {
     }
 }
 
+/// パスを奪われたら、奪った側は手を下ろし、奪われた側が構える。攻めるチームは、書かれていなければボールを持つ人で決まる。
+#[test]
+fn the_other_team_guards_after_a_steal() {
+    let stands = |who: &str, x: f64, y: f64| {
+        format!(
+            r#""{who}": {{"height": 1.85, "facing": [{{"at": 0, "deg": 0}}], "feet": [
+                {{"foot": "left", "toe": [{x}, {}], "down": 0, "up": 4}},
+                {{"foot": "right", "toe": [{x}, {}], "down": 0, "up": 4}}]}}"#,
+            y + 0.15,
+            y - 0.15
+        )
+    };
+    let people = [
+        stands("white:5", 28.0, 10.0),
+        stands("white:9", 28.0, 13.0),
+        stands("black:4", 31.0, 11.0),
+        stands("black:6", 31.0, 13.0),
+    ];
+    let play = play::parse(&format!(
+        r#"{{"format": 1, "title": "奪う",
+            "state": {{"ball": {{"handling": {{"by": "white:5", "phase": "held"}}}}}},
+            "people": {{{}}},
+            "actions": [
+                {{"id": "pass", "type": "throw", "by": "white:5", "to": "white:9", "aim": [28, 13, 1.4],
+                  "draw": 0.9, "swing": 1.3, "release": 1.5, "draw_path": "straight", "turn": 0.6,
+                  "release_pose": {{"arm_up": 25, "trunk_forward": 18, "trunk_side": 8, "elbow_bend": 50, "forearm_forward": 0}}}},
+                {{"id": "steal", "type": "catch", "by": "black:4", "at": 1.8, "point": [30.6, 11, 1.4]}}]}}"#,
+        people.join(",")
+    ))
+    .unwrap();
+    let motion = Motion::new(&play);
+    let spread = |who: &str, t: f64| {
+        let people = motion.at(t).people;
+        let hand = people[&who.parse().unwrap()].hand;
+        distance(hand[0], hand[1])
+    };
+    for (who, before, after) in [("white:9", false, true), ("black:6", true, false)] {
+        for (t, guards) in [(0.2, before), (3.5, after)] {
+            let wide = spread(who, t);
+            assert_eq!(wide > 0.75, guards, "{who} {t}: {wide:.2} m");
+        }
+    }
+}
+
 #[test]
 fn mistakes_are_refused() {
     let (text, _) = jump_shot();
