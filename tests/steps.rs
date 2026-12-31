@@ -794,6 +794,29 @@ fn starting_and_stopping_do_not_jerk() {
     }
 }
 
+/// 横へ動く人は、足を寄せて進む間も、腰が 1 歩ごとに止まらない。
+#[test]
+fn moving_sideways_does_not_stop_at_each_step() {
+    for referee in [false, true] {
+        for speed in [1.5, 2.2] {
+            for turn in [-90.0, 60.0, 90.0, 120.0] {
+                let bodies = mover(speed, turn, referee);
+                let gone = steady(&bodies).windows(11).map(|w| {
+                    let [a, b] = [w[0].hips, w[10].hips];
+                    (b[0] - a[0]).hypot(b[1] - a[1]) / 0.1 / speed
+                });
+                let (slow, fast) = gone.fold((f64::MAX, 0.0_f64), |(slow, fast), v| {
+                    (slow.min(v), fast.max(v))
+                });
+                assert!(
+                    slow > 0.6 && fast < 1.5,
+                    "{speed} m/秒・{turn} 度で、腰の速さが {slow:.2}〜{fast:.2} 倍"
+                );
+            }
+        }
+    }
+}
+
 /// 走りながら受けて、いちばん早く次へ出す。放す時刻が、1 歩のどこに当たっても読める。
 #[test]
 fn a_runner_passes_on_as_soon_as_caught() {

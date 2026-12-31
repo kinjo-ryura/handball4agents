@@ -1300,6 +1300,14 @@ impl Figure {
         ]
     }
 
+    /// 続けて歩くか走る間、`c` で立つときの、反対の足のある側。前に着いた所と、次に着く所の真ん中。
+    fn opposite(&self, c: &Contact) -> Option<Point3> {
+        let near = |o: &&Contact| o.foot != c.foot && (o.down - c.down).abs() < going::LONGEST;
+        let was = self.feet.iter().rfind(|o| near(o) && o.down < c.down)?;
+        let next = self.feet.iter().find(|o| near(o) && o.down > c.down)?;
+        Some(lerp(self.middle(was), self.middle(next), 0.5))
+    }
+
     /// `legs` は `place_swings` と同じ。
     fn place_hips(&mut self, jumps: &[Jump], braked: &[&Throw], legs: &[&Throw]) {
         let h = self.height;
@@ -1376,10 +1384,16 @@ impl Figure {
                     if before_air || after_air {
                         let v = heading(self.facing.at(mid)[0]);
                         let left = [-v[1], v[0], 0.0];
-                        let inward = scale(left, 0.04 * h * c.foot.sign());
+                        // 横へは両足が寄って着くので、足の上だけを通すと、腰が 1 歩ごとに止まる。
+                        let inward = match self.opposite(c) {
+                            Some(there) if !lands(a) && !leaves(b) => {
+                                dot(sub(there, self.middle(c)), left) / 2.0
+                            }
+                            _ => 0.04 * h * c.foot.sign(),
+                        };
                         // 着いた足の少し前を通る。
                         let ahead = scale(v, 0.08);
-                        floor.push(mid, add(add(self.middle(c), inward), ahead));
+                        floor.push(mid, add(add(self.middle(c), scale(left, inward)), ahead));
                     }
                     if lands(a) {
                         level.push(mid, [0.41 * h, 0.0, 0.0]);
