@@ -25,8 +25,14 @@ use crate::steps::{FRONT_FOOT, HEIGHT, IN_AIR};
 
 /// パスの速さ（m/秒。仮の値）。
 pub const PASS: f64 = 15.0;
-/// 走り込まない人の、受けるときの速さ（m/秒。実測の中央値）。放した後に戻る速さにも使う。
+/// 走り込まない人の、受けるときの速さ（m/秒。実測の中央値）。ポストも、この速さで歩く。
 const WALK: f64 = 1.0;
+/// 放した後に、自分の所へ戻る走り方。遠いほど速くなる（試合で、遠くから戻る動きに合う値）。
+const RETURN: Pace = Pace {
+    top: RUN_IN,
+    speed_up: SPEED_UP,
+    ease: 1.7,
+};
 /// 受けてから放すまでに、短くてもかかる時間（秒。1 歩で出した場面の実測の中央値）。
 pub const THROW: f64 = 0.65;
 /// 反対のゴールの前へ走って上がる間に、受けてから放すまで（秒）。持って進める歩数を使い切る（7:3）。
@@ -950,8 +956,12 @@ impl Attack {
     }
 
     /// 6 人の行き先。ポストは守りの間で、ほかの人は並びの所。
-    fn places(&self, foes: &[Point; PEOPLE], marks: Option<&[usize; PEOPLE]>) -> [Point; PEOPLE] {
-        let homes = self.squad.goals();
+    fn places(
+        &self,
+        homes: &[Point; PEOPLE],
+        foes: &[Point; PEOPLE],
+        marks: Option<&[usize; PEOPLE]>,
+    ) -> [Point; PEOPLE] {
         std::array::from_fn(|w| match marks {
             Some(marks) if is_pivot(homes[w]) => {
                 // 自分を見る人は、こちらに合わせて動くので数えない。数えると、2 人で一緒にずれ続ける。
@@ -962,7 +972,7 @@ impl Attack {
         })
     }
 
-    /// 歩いている人を進める。ボールを持たない人は、行き先へ歩く。
+    /// 歩いている人を進める。ボールを持たない人は自分の所へ戻り、ポストは行き先へ歩く。
     fn walk(&mut self, dt: f64, foes: &[Point; PEOPLE], marks: Option<&[usize; PEOPLE]>) {
         let shaking = self.shake(dt, foes);
         let stays = [
@@ -971,15 +981,25 @@ impl Attack {
             shaking,
             self.squad.dragged,
         ];
-        for (w, to) in self.places(foes, marks).into_iter().enumerate() {
+        let homes = self.squad.goals();
+        for (w, to) in self.places(&homes, foes, marks).into_iter().enumerate() {
             if self.squad.legs[w].is_none() && !stays.contains(&Some(w)) {
                 let at = &mut self.squad.at[w];
-                // 打ちに行って出した人は、走っていた勢いを止めてから戻る。
-                let speed = WALK.min(between(*at, to) / dt);
-                let v = slowed(self.v[w], heading(*at, to).map(|d| d * speed), dt);
+                let (dir, long) = (heading(*at, to), between(*at, to));
                 // ゴールエリアの丸い所を、まっすぐ横切らない。
                 let least = out(*at).min(out(to)).min(GOAL_AREA + CLEAR);
-                *at = outside(ahead(*at, v, dt), least);
+                // 打ちに行って出した人は、走っていた勢いを止めてから戻る。
+                let v = self.v[w];
+                // ポストまで緩めながら着かせると、守りの間が動くたびに遅れてつく。
+                if is_pivot(homes[w]) {
+                    let speed = WALK.min(long / dt);
+                    *at = ahead(*at, slowed(v, dir.map(|d| d * speed), dt), dt);
+                } else {
+                    let top = RETURN.top.min(long / dt);
+                    let mut rush = Rush { v, wait: 0.0 };
+                    rush.on(at, dir, long, Pace { top, ..RETURN }, dt);
+                }
+                *at = outside(*at, least);
             }
         }
         if self.shot.is_some() {
@@ -994,9 +1014,10 @@ impl Attack {
             return;
         }
         let at = &mut self.squad.at[self.holder];
+        let v = self.v[self.holder];
         let caught = self.flying.is_none();
         match &mut self.carry {
-            Some(Carry::ToPass(walk)) => walk.on(dt, at, caught, foes),
+            Some(Carry::ToPass(walk)) => walk.on(dt, at, v, caught, foes),
             Some(Carry::ToShoot(run)) => {
                 let feet = &self.feet[self.holder];
                 if let Some(shot) = run.on(dt, at, caught, foes, feet, self.aim) {
@@ -1068,11 +1089,17 @@ impl Walk {
         f64::from(self.steps) * stride(speed)
     }
 
-    /// 決めた歩数だけ、受けたときの速さのまま進む。
-    fn on(&mut self, dt: f64, at: &mut Point, caught: bool, foes: &[Point; PEOPLE]) {
+    /// 決めた歩数だけ、受けたときの速さのまま進む。戻る途中で出された人は、その勢い `v` を先に止める。
+    fn on(&mut self, dt: f64, at: &mut Point, v: Point, caught: bool, foes: &[Point; PEOPLE]) {
         let Some((speed, dir)) = self.pace else {
             return;
         };
+        let goes = dir.map(|d| d * speed);
+        let slows = slowed(v, goes, dt);
+        if self.caught.is_none() && between(slows, goes) > 1e-6 {
+            *at = ahead(*at, slows, dt);
+            return;
+        }
         if caught && self.caught.is_none() {
             self.caught = Some((*at, self.long(speed)));
         }
