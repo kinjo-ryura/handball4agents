@@ -158,6 +158,12 @@ fn moves_that_cannot_be_played_are_refused() {
     assert!(refused("\"隣\": \"CB\", ", "").contains("役は"));
     assert!(refused("右バックに預ける", "左バックに預ける").contains("2 つあります"));
     assert!(refused("\"carry\": 3", "\"carry\": 4").contains("3 歩まで"));
+    let screen = "\"screen\": \"ふさぐ\"";
+    assert!(refused(screen, "\"screen\": \"出す\"").contains("役は"));
+    assert!(refused("\"ふさぐ\": \"PV\"", "\"ふさぐ\": \"CB\"").contains("加われません"));
+    assert!(refused("\"ふさぐ\": \"PV\"", "\"ふさぐ\": \"XX\"").contains("XX が並び"));
+    let unshot = format!("{screen}, \"carry\": 3, \"shoot\": true");
+    assert!(refused(&unshot, screen).contains("打つパスでだけ"));
     let early = "\"runs\": {\"隣\": \"もらう\", \"もらう\": \"隣\"}";
     let e = refused(early, &format!("{early}, \"shoot\": true"));
     assert!(e.contains("最後のパスにだけ"), "{e}");

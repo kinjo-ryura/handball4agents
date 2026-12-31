@@ -265,6 +265,11 @@ pub fn chase(at: &mut Point, rush: &mut Rush, stand: Point, pace: f64, since: f6
     *at = outside(*at, least);
 }
 
+/// `from` から `to` へ行く人が、ゴールへこれより近づかない距離（m）。どちらかがもうゴールエリアの中なら、そこまでは入ってよい。
+pub fn nearest_to_goal(from: Point, to: Point) -> f64 {
+    out(from).min(out(to)).min(GOAL_AREA + CLEAR)
+}
+
 /// ゴールからの距離が `least` より近ければ、その距離まで離した所。
 pub fn outside(p: Point, least: f64) -> Point {
     if out(p) >= least { p } else { put_at(p, least) }

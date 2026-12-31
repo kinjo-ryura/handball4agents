@@ -5,9 +5,9 @@ use std::collections::VecDeque;
 
 use super::attack::{Attack, PASS};
 use super::hold::{GRIP, REACH};
-use super::loose::{CLEAR, outside};
+use super::loose::{CLEAR, nearest_to_goal, outside};
 use super::place::{
-    Point, ahead, between, dot, entry, guard_spot, heading, is_pivot, length, out, to_court,
+    Point, ahead, between, dot, entry, guard_spot, heading, is_pivot, length, to_court,
 };
 use super::restart::{BACK, STROLL, give_way};
 use super::squad::{RUN, Rush, Squad};
@@ -104,7 +104,7 @@ impl Defense {
                 line,
             }
         }));
-        pairs.hand_over(&rivals.squad.at, self.exchange);
+        pairs.hand_over(&rivals.squad, self.exchange);
         pairs.marks
     }
 
@@ -142,7 +142,9 @@ impl Defense {
         }
         // 跳ぶ人は、シュートが終わるまで、その場から動かない。引っぱっている人は、指の下にいる。
         // 引っぱっても、跳んだ体とつかんだ手は離れず、相手のスローから離れる間と、戻る間は、そちらが先。
-        let jumper = rivals.shot.as_ref().and_then(|s| s.block).map(|b| b.by);
+        let jumper = rivals.shot.as_ref().and_then(|s| s.block);
+        let faked = rivals.jump_pass.as_ref().and_then(|pass| pass.jumper());
+        let jumper = jumper.or(faked).map(|b| b.by);
         let dragged = self.squad.dragged.filter(|w| {
             let free = match duty {
                 Duty::Guard => true,
@@ -174,15 +176,22 @@ impl Defense {
             self.slide(goals, drift, top, dt);
         }
         let ran = self.squad.shown;
+        // ポストと、道をふさぐ人の体は、よけて回る。
+        let (spots, screener) = (rivals.squad.goals(), rivals.screen.as_ref().map(|s| s.who));
+        let stands = (0..PEOPLE).filter(|r| is_pivot(spots[*r]) || screener == Some(*r));
+        let bodies: Vec<Point> = stands.map(|r| rivals.squad.shown[r]).chain([foe]).collect();
         // ボールを持つ人とぶつかったら、守る人が押される。戻る途中の人は、よけたことにする。
+        // 跳んだ人を押すと、跳んだ所で決めたボールの当たり方と、見える体がずれる。
         // まっすぐ行くか押されるかして、ゴールエリアに入るなら、縁に沿って回る。
         for w in 0..PEOPLE {
-            let least = out(was[w]).min(out(goals[w])).min(GOAL_AREA + CLEAR);
+            let least = nearest_to_goal(was[w], goals[w]);
             let (shown, crossing) = (&mut self.squad.shown[w], self.squad.crossing[w]);
             for _ in 0..SQUEEZE {
                 let was = *shown;
-                if !crossing && between(foe, *shown) < BODY {
-                    *shown = ahead(foe, heading(foe, *shown), BODY);
+                for body in bodies.iter().filter(|_| !crossing && jumper != Some(w)) {
+                    if between(*body, *shown) < BODY {
+                        *shown = ahead(*body, heading(*body, *shown), BODY);
+                    }
                 }
                 *shown = outside(*shown, least);
                 if *shown == was {
@@ -318,16 +327,17 @@ fn within(v: Point, most: f64) -> Point {
 
 impl Pairs {
     /// 攻めの 2 人がすれ違ったら、その 2 人を見ていた守りどうしが、相手を交換する（受け渡し）。
-    /// ほかの 4 人は替わらない。6m ラインの近くにいる人とのすれ違いでは、交換しない。
-    fn hand_over(&mut self, rivals: &[Point; PEOPLE], exchange: bool) {
+    /// ほかの 4 人は替わらない。6m ラインの前の人とのすれ違いでは、交換しない。
+    fn hand_over(&mut self, rivals: &Squad, exchange: bool) {
         for last in (1..PEOPLE).rev() {
             for i in 0..last {
                 let (a, b) = (self.line[i], self.line[i + 1]);
-                if rivals[a][0] >= rivals[b][0] {
+                if rivals.at[a][0] >= rivals.at[b][0] {
                     continue;
                 }
                 self.line.swap(i, i + 1);
-                if exchange && !is_pivot(rivals[a]) && !is_pivot(rivals[b]) {
+                let goals = rivals.goals();
+                if exchange && !is_pivot(goals[a]) && !is_pivot(goals[b]) {
                     for m in &mut self.marks {
                         *m = match *m {
                             m if m == a => b,

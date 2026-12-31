@@ -8,11 +8,13 @@ mod block;
 mod defense;
 mod feet;
 mod hold;
+mod jump_pass;
 mod keeper;
 mod loose;
 mod place;
 mod referees;
 mod restart;
+mod screen;
 mod squad;
 mod stream;
 
@@ -31,6 +33,7 @@ pub use attack::Aim;
 use attack::{Attack, How};
 use block::Block;
 use defense::{Defense, Duty};
+use jump_pass::JumpPass;
 use keeper::Keeper;
 use loose::{Chasers, Loose, Then};
 use place::{Point, flip, from_court, is_pivot, mix, on_court, to_court, to_spot};
@@ -86,11 +89,31 @@ struct Moment {
     /// 役が替わっても、同じ人は同じ順。
     referees: [[f64; 2]; 2],
     ball: Ball,
+    /// 打つ人が、宙からパスを出すために跳んで、まだ着地していないなら。
+    jump_pass: Option<Aloft>,
     /// 打つ人をつかんでいる守り。
     holds: Option<Person>,
     /// フリースローを待つ間、その笛を吹いた審判。`referees` の順。
     called: Option<usize>,
     whistled: bool,
+}
+
+impl Moment {
+    /// 誰かが持っていて、宙からパスを出した人も着地しているか。点の動きは、ここから始められる。
+    fn stands(&self) -> bool {
+        matches!(self.ball, Ball::Held(_)) && self.jump_pass.is_none()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Aloft {
+    by: Person,
+    /// 図で選ばれて出すか。
+    asked: bool,
+    release: f64,
+    leap: Leap,
+    /// 跳んで手を出す人。
+    block: Option<Person>,
 }
 
 #[derive(Clone)]
@@ -132,6 +155,8 @@ pub enum Order {
     Paces { steps: u8 },
     /// 次に打つ人が狙う所。
     Aim { to: Aim },
+    /// 次に打つ人が、打たずに、攻めの `to` へ出す。跳んで打つところなら、宙から出す。狙う所を選び直すと、やめる。
+    Feed { to: String },
     /// 次に止めに行くキーパーが、手を出す側。
     Guard { to: Aim },
     /// 決まった動きをする。`name` に人の当て方（`casts` の名前）を書かなければ、一番早く始められるものにする。`back` なら、守っていた側も、反対のゴールへ同じ動きで返す。
@@ -308,9 +333,14 @@ impl Floor {
     /// 落ち着いた後も、`long` 秒と、飛んでいるボールを受け、跳んで打った人が着地するまで進める。`EVERY` より短いと、最後に受けたパスが図に残らない。
     fn linger(&mut self, long: f64) {
         let until = self.clock + long;
-        while self.clock < until || self.flying() || self.aloft(self.clock) {
+        while self.clock < until || self.flying() || self.aloft(self.clock) || self.leaping() {
             self.advance(TICK);
         }
+    }
+
+    /// 宙からパスを出すために跳んだ人が、まだ着地していないか。
+    fn leaping(&self) -> bool {
+        self.seen.back().is_some_and(|m| m.jump_pass.is_some())
     }
 
     /// 最後に跳んで打った人が、時刻 `t` に、まだ着地していないか。着地した所が図の 1 コマに残るまでを含む。
@@ -358,7 +388,8 @@ impl Floor {
             Order::Move { .. } => a.running_up(),
             _ => false,
         };
-        let settled = |a: &Attack| a.shot.is_none() && a.hold.is_none() && !runs_up(a);
+        let settled =
+            |a: &Attack| a.shot.is_none() && !a.feeding() && a.hold.is_none() && !runs_up(a);
         while attacks && !self.attack.as_ref().is_none_or(settled) {
             self.advance(TICK);
         }
@@ -391,7 +422,14 @@ impl Floor {
                 return Err(format!("持って進めるのは {MOST_STEPS} 歩までです（7:3）"));
             }
             Order::Paces { steps } => self.attack_mut()?.paces = *steps,
-            Order::Aim { to } => self.attack_mut()?.aim = *to,
+            Order::Aim { to } => {
+                let attack = self.attack_mut()?;
+                (attack.aim, attack.feed) = (*to, None);
+            }
+            Order::Feed { to } => {
+                let attack = self.attack_mut()?;
+                attack.feed = Some(attack.squad.index(to)?);
+            }
             Order::Guard { to: Aim::Wide } => {
                 return Err("キーパーは、枠の外へは手を出しません".into());
             }
@@ -525,7 +563,7 @@ impl Floor {
     /// 跳ぶと分かるのは踏み切ったときなので、覚えている動きをさかのぼる。
     fn block(&mut self, dt: f64) {
         let Some(attack) = &self.attack else { return };
-        if !attack.shot.as_ref().is_some_and(attack::Shot::just_left) {
+        if !attack.leap().is_some_and(attack::Shot::just_left) {
             return;
         }
         let planted = self.clock + dt - jump::PLANT_TO_TAKEOFF;
@@ -547,7 +585,7 @@ impl Floor {
         };
         let shooter = attack.squad.shown[attack.holder];
         let block = Block::new(by, self.defense.squad.shown[by], shooter);
-        if let Some(shot) = self.attack.as_mut().and_then(|a| a.shot.as_mut()) {
+        if let Some(shot) = self.attack.as_mut().and_then(Attack::leap_mut) {
             shot.block = Some(block);
         }
     }
@@ -810,6 +848,7 @@ impl Floor {
             id: Id::Player(n as u8 + 1),
         };
         let holder = person(self.attacker, self.number(true, attack.holder));
+        let foe = |w: usize| person(self.attacker.other(), self.number(false, w));
         let ball = match (&self.restart, &attack.shot) {
             (Some(r), _) => match r.stage {
                 Stage::Loose => {
@@ -830,14 +869,28 @@ impl Floor {
                 save: self.keepers[0]
                     .save
                     .map(|save| (person(self.attacker.other(), 0), save.reach)),
-                block: s
-                    .block
-                    .map(|block| person(self.attacker.other(), self.number(false, block.by))),
+                block: s.block.map(|block| foe(block.by)),
                 end,
             })),
             (None, None) if attack.flying.is_some() => Ball::Flying(holder),
             (None, None) => Ball::Held(holder),
         };
+        let jump_pass = attack.jump_pass.as_ref();
+        let jump_pass = jump_pass.map(|pass @ JumpPass { shot, .. }| {
+            let takeoff = self.clock - shot.t;
+            Aloft {
+                by: person(self.attacker, self.number(true, pass.by)),
+                asked: pass.asked,
+                release: takeoff + shot.release,
+                leap: Leap {
+                    takeoff,
+                    landing: takeoff + shot.landing.expect("跳んだときだけ"),
+                },
+                block: shot.block.map(|block| foe(block.by)),
+            }
+        });
+        // 着地した所が、図の 1 コマに残るまで。
+        let jump_pass = jump_pass.filter(|pass| self.clock < pass.leap.landing + EVERY);
         let awaited = self.restart.as_ref().and_then(Restart::awaited);
         let mut called = awaited.map(|(_, called)| called);
         let mut referees = referees.at;
@@ -855,10 +908,8 @@ impl Floor {
             people: [white, black],
             referees: referees.map(|p| on_court(end, p)),
             ball,
-            holds: attack
-                .hold
-                .as_ref()
-                .map(|hold| person(self.attacker.other(), self.number(false, hold.by))),
+            jump_pass,
+            holds: attack.hold.as_ref().map(|hold| foe(hold.by)),
             called,
             whistled: self.restart.as_ref().is_some_and(Restart::whistled),
         });
@@ -885,16 +936,17 @@ impl Floor {
         }
     }
 
-    /// 覚えている動きのうち、誰かが持っている所から、ボールが飛んでおらず、打った人が着地している所まで。始めに図を開いたときに攻めていたのが白で、x = 40 へ攻める。
+    /// 覚えている動きのうち、誰かが持って立っている所から、ボールが飛んでおらず、跳んだ人が着地している所まで。始めに図を開いたときに攻めていたのが白で、x = 40 へ攻める。
     fn recorded(&self, title: &str) -> Result<Dots, String> {
         let nothing = "見る動きがまだ無い";
         let from = self.seen.iter();
-        let from = from.clone().position(|m| matches!(m.ball, Ball::Held(_)));
+        let from = from.clone().position(Moment::stands);
         let from = from.ok_or(nothing)?;
         let to = self.seen.iter();
-        let to = to
-            .clone()
-            .rposition(|m| !matches!(m.ball, Ball::Flying(_) | Ball::Shot(_)) && !self.aloft(m.t));
+        let to = to.clone().rposition(|m| {
+            let flies = matches!(m.ball, Ball::Flying(_) | Ball::Shot(_));
+            !flies && !self.aloft(m.t) && m.jump_pass.is_none()
+        });
         let part: Vec<&Moment> = self.seen.range(from..=to.ok_or(nothing)?).collect();
         let (first, last) = (part[0], part[part.len() - 1]);
         let Ball::Held(holder) = first.ball else {
@@ -1046,12 +1098,20 @@ fn passes(part: &[&Moment]) -> Vec<Pass> {
     for w in part.windows(2) {
         let (a, b) = (w[0], w[1]);
         match (&a.ball, &b.ball) {
-            (Ball::Held(by) | Ball::Dead(by), Ball::Flying(to)) => passes.push(Pass {
-                by: *by,
-                to: *to,
-                release: a.t - start,
-                catch: f64::INFINITY,
-            }),
+            (Ball::Held(by) | Ball::Dead(by), Ball::Flying(to)) => {
+                let leapt = a.jump_pass.filter(|pass| pass.by == *by);
+                passes.push(Pass {
+                    by: *by,
+                    to: *to,
+                    release: leapt.map_or(a.t, |pass| pass.release) - start,
+                    catch: f64::INFINITY,
+                    leap: leapt.map(|pass| Leap {
+                        takeoff: pass.leap.takeoff - start,
+                        landing: pass.leap.landing - start,
+                    }),
+                    block: leapt.and_then(|pass| pass.block),
+                });
+            }
             (Ball::Flying(was), ball) => {
                 let Some(pass) = passes.last_mut() else {
                     continue;

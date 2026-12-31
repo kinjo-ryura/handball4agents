@@ -44,6 +44,11 @@ impl Block {
         Block { by, jump }
     }
 
+    /// 打つ人が踏み切って `t` 秒後に、まだ着地していないか。
+    pub fn aloft(&self, t: f64) -> bool {
+        t < RAISE + blocking::landing()
+    }
+
     /// この `dt` 秒の間に、ボールが体に当たったか。
     pub fn meet(&self, shot: &Shot, dt: f64) -> Option<Met> {
         /// 当たる直前の速さを見る長さ（秒）。

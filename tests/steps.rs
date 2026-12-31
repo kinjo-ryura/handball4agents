@@ -876,6 +876,33 @@ fn mistakes_are_refused() {
         let e = steps::parse(&dots.to_string()).unwrap_err();
         assert!(e.contains(why), "{at}: {e}");
     }
+    // 跳んで打つところを、宙から出すパスに替えたもの。
+    let mut fed = shot(0.65, true);
+    let shot_of = fed["shots"][0].take();
+    fed["shots"] = json!([]);
+    let release = shot_of["release"].as_f64().unwrap();
+    fed["passes"].as_array_mut().unwrap().push(json!({
+        "by": "white:4", "to": "white:5", "release": release, "catch": release + 0.3,
+        "leap": shot_of["leap"], "block": "black:4",
+    }));
+    let play = steps::parse(&fed.to_string()).unwrap().play();
+    let has = |id: &str| {
+        let mut actions = play["actions"].as_array().unwrap().iter();
+        actions.any(|a| a["id"] == id)
+    };
+    assert!(has("pass9") && has("pass_block9"));
+    for (at, to, why) in [
+        ("/passes/8/block", json!("white:3"), "手を出せる"),
+        ("/passes/8/block", json!("black:9"), "手を出せる"),
+        ("/passes/8/leap", json!(null), "手を出せる"),
+        ("/passes/8/leap/takeoff", json!(0.0), "0.40 秒より後"),
+        ("/passes/8/leap/landing", json!(0.0), "着地する"),
+    ] {
+        let mut dots = fed.clone();
+        *dots.pointer_mut(at).unwrap() = to;
+        let e = steps::parse(&dots.to_string()).unwrap_err();
+        assert!(e.contains(why), "{at}: {e}");
+    }
     for (jump, at) in [(true, "/shots/0/leap/takeoff"), (false, "/shots/0/release")] {
         let mut dots = shot(0.65, jump);
         dots["holder"] = dots["shots"][0]["by"].clone();
