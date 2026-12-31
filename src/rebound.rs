@@ -4,7 +4,7 @@
 
 use std::array::from_fn;
 
-use crate::court::{HALF_GOAL, LENGTH, WIDTH};
+use crate::court::{GOAL_HEIGHT, HALF_GOAL, LENGTH, WIDTH};
 use crate::play::{BALL_RADIUS, GRAVITY, Point3};
 
 /// ボールの重さ（kg。男子の 3 号球）。
@@ -18,8 +18,6 @@ const GRIP: f64 = 0.5;
 const DRAG: f64 = 0.3;
 /// 床からこれより遅く跳ね返るなら、もう弾まずに転がる（m/秒）。
 const FLAT: f64 = 0.6;
-/// ゴールの高さ（m。1:2）。
-const GOAL_HEIGHT: f64 = 2.0;
 
 /// 触れた面。`mass` は、押されて動く重さ（kg）。
 #[derive(Debug, Clone, Copy)]

@@ -109,6 +109,40 @@ fn a_deflected_ball_bounces_and_rolls() {
     assert!((ball(3.1)[2] - floor).abs() < 1e-6, "{:?}", ball(3.1));
 }
 
+/// 弾んだ後に転がって入るボールは、床を離れない。
+#[test]
+fn a_ball_rolls_into_the_goal() {
+    let (text, _) = jump_shot();
+    let rolls = r#""touch", "by": "black:5", "at": 2.60, "point": [33.3, 12.1, 2.6],
+        "bounces": [{"at": 2.8, "point": [37.0, 11.0]}]},
+        {"id": "in", "type": "ball_in_goal", "goal": "black", "at": 3.3, "point": [40.0, 10.5, 0.095]"#;
+    let play = play::parse(&text.replace(GOAL, rolls)).unwrap();
+    let motion = Motion::new(&play);
+    for t in [2.9, 3.05, 3.2, 3.4] {
+        let high = motion.at(t).ball.unwrap()[2];
+        assert!((high - play::BALL_RADIUS).abs() < 1e-6, "{t}: {high}");
+    }
+}
+
+/// 入ったボールは、キャッチネットまで飛んでから落ちる。外れたボールは、越えた所の真下に落ちる。
+#[test]
+fn a_goal_reaches_the_catch_net() {
+    let (text, scored) = jump_shot();
+    let out = r#""ball_out", "end": "black", "at": 2.85, "point": [40.0, 8.0, 0.5]"#;
+    let missed = play::parse(&text.replace(GOAL, out)).unwrap();
+    let deepest = |play: &Play| {
+        let motion = Motion::new(play);
+        let after = (0..20).map(|i| motion.at(2.85 + f64::from(i) / 100.0).ball.unwrap()[0]);
+        after.fold(0.0, f64::max)
+    };
+    assert!(deepest(&scored) > 40.6, "{}", deepest(&scored));
+    assert!(
+        (deepest(&missed) - 40.0).abs() < 1e-6,
+        "{}",
+        deepest(&missed)
+    );
+}
+
 /// 攻守が入れ替わるのは、ボールが守る側へ移ったとき。守りのコートプレーヤーに当たって出たなら、打った側が続ける。
 #[test]
 fn possession_turns_when_the_other_team_gets_the_ball() {

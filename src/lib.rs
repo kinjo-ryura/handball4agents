@@ -4,6 +4,7 @@
 //! 条文ごとの扱いは docs/coverage.md。
 
 pub mod blocking;
+pub mod catch_net;
 pub mod court;
 pub mod dots;
 mod engine;

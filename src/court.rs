@@ -9,6 +9,8 @@ pub const LENGTH: f64 = 40.0;
 pub const WIDTH: f64 = 20.0;
 /// ゴールの内側の幅の半分（1:2）。6m と 9m の円弧の中心は、柱の内側の後ろの角。
 pub const HALF_GOAL: f64 = 1.5;
+/// ゴールの内側の高さ（1:2）。
+pub const GOAL_HEIGHT: f64 = 2.0;
 /// ゴールエリアライン（1:4）。ゴールラインの後ろの縁から、ラインの前の縁まで。
 pub const GOAL_AREA: f64 = 6.0;
 /// フリースローライン（1:5。ゴールエリアラインの 3m 外）。
