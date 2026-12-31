@@ -118,7 +118,11 @@ const label = ([name, t]) => {
   return releases.length > 1 && by ? `${called(by, t)} ${what}` : what;
 };
 
-const blowing = (n, t) => data.whistles.some(([by, from, to]) => by === n && from <= t && t < to);
+// 短い笛は一瞬なので、鳴り終えた後も 0.5 秒は残す。
+const heard = (n, t) => {
+  const blasts = data.whistles.find(([by, all]) => by === n && all[0][0] <= t && t < all.at(-1)[1] + 0.5)?.[1] ?? [];
+  return blasts.filter(([from]) => from <= t).map(([from, to]) => (to - from > 0.5 ? 'ピーッ' : 'ピッ')).join('');
+};
 
 const pause = (t) => { state.playing = false; state.t = Math.min(end, Math.max(0, t)); };
 const clock = choice($('items'), '時刻', true);
@@ -349,7 +353,10 @@ function tick(now) {
     if (q.deep > 0.3) ctx.fillText(text, q.x, q.y);
   };
   for (const who of Object.keys(data.names)) name(f.people[who], called(who, state.t));
-  f.referees.forEach((j, n) => name(j, blowing(n, state.t) ? '審判「ピーッ」' : '審判'));
+  f.referees.forEach((j, n) => {
+    const sound = heard(n, state.t);
+    name(j, sound ? `審判「${sound}」` : '審判');
+  });
 
   if (kept) Object.assign(kept, { cam, goal: data.goal, view: state.view, speed: state.speed, follow: state.follow });
 

@@ -1,11 +1,11 @@
 //! プレー: 時刻つきで再生できる動きの JSON を読み、時刻を全部秒に直す。書き方は docs/play.md。
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use crate::gait::jump;
-use crate::pose::{self, signalling::BLOWN};
-use crate::scene::{BodyPart, Line, Person, State};
+use crate::pose;
+use crate::scene::{BodyPart, Line, Person, State, Team};
 
 pub const FORMAT: u32 = 1;
 pub const GRAVITY: f64 = 9.81;
@@ -154,6 +154,8 @@ struct RawPlay {
     people: BTreeMap<Person, RawBody>,
     #[serde(default)]
     referees: Vec<RawBody>,
+    #[serde(default)]
+    signals: Vec<RawSignal>,
     actions: Vec<RawAction>,
     ball_from: Option<RawBallFrom>,
 }
@@ -249,7 +251,7 @@ enum RawKind {
         bounces: Option<Vec<RawBounce>>,
     },
     BallInGoal {
-        goal: crate::scene::Team,
+        goal: Team,
         at: Time,
         /// 省けば、投げた人が狙った所。
         point: Option<Point3>,
@@ -259,7 +261,7 @@ enum RawKind {
         /// 省けば、アウターゴールライン（ゴールの脇か上）。
         line: Option<Line>,
         /// アウターゴールラインなら、その側を守るチーム。
-        end: Option<crate::scene::Team>,
+        end: Option<Team>,
         at: Time,
         /// 省けば、投げた人が狙った所。
         point: Option<Point3>,
@@ -274,9 +276,41 @@ enum RawKind {
         at: Time,
         /// フリースローを投げる人。それまでのパスは、この人へ渡すだけで、スローではない。省けば、次に投げる人。
         thrower: Option<Person>,
-        /// 笛を吹いて合図を出す審判。`referees` の何番目か（0 から）。
-        referee: Option<usize>,
     },
+}
+
+/// 審判が、起きたことを笛と腕で示す。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSignal {
+    referee: usize,
+    shows: Sign,
+    at: Time,
+    goal: Team,
+}
+
+/// 審判が示すこと。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sign {
+    /// つかんで止めて、フリースロー。
+    FreeThrow,
+    Goal,
+    ThrowOff,
+    ThrowIn,
+    GoalkeeperThrow,
+}
+
+/// 審判が、いつ、何を示すか。
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Signal {
+    /// `referees` の何番目か（0 から）。
+    pub referee: usize,
+    pub shows: Sign,
+    /// 示すことが起きた時。
+    pub at: f64,
+    /// 腕で指すゴールを守るチーム。
+    pub goal: Team,
 }
 
 #[derive(Debug, Deserialize)]
@@ -295,6 +329,7 @@ pub struct Play {
     pub people: BTreeMap<Person, Body>,
     /// 裁くときには使わない。
     pub referees: Vec<Body>,
+    pub signals: Vec<Signal>,
     pub actions: Vec<Action>,
     pub ball_from: Option<(f64, Point3)>,
     /// 名前（`shot.release` など）のついた瞬間。時刻の順。
@@ -360,14 +395,14 @@ pub enum Kind {
         bounces: Option<Vec<(f64, [f64; 2])>>,
     },
     BallInGoal {
-        goal: crate::scene::Team,
+        goal: Team,
         at: f64,
         point: Point3,
     },
     BallOut {
         line: Line,
         /// アウターゴールラインなら、その側を守るチーム。
-        end: Option<crate::scene::Team>,
+        end: Option<Team>,
         at: f64,
         point: Point3,
     },
@@ -380,7 +415,6 @@ pub enum Kind {
         grab: f64,
         at: f64,
         thrower: Option<Person>,
-        referee: Option<usize>,
     },
 }
 
@@ -833,11 +867,7 @@ impl RawPlay {
                 }
                 RawKind::Whistle { .. } => Kind::Whistle { at: mark("at")? },
                 RawKind::Foul {
-                    by,
-                    on,
-                    thrower,
-                    referee,
-                    ..
+                    by, on, thrower, ..
                 } => {
                     let (grab, at) = (mark("grab")?, mark("at")?);
                     if on.team == by.team || thrower.is_some_and(|t| t.team != on.team) {
@@ -849,19 +879,12 @@ impl RawPlay {
                     for who in [Some(*on), *thrower].into_iter().flatten() {
                         self.body(who)?;
                     }
-                    if referee.is_some_and(|n| n >= self.referees.len()) {
-                        return Err(format!(
-                            "{}: referee は、referees の何番目か（0 から）",
-                            a.id
-                        ));
-                    }
                     Kind::Foul {
                         by: *by,
                         on: *on,
                         grab,
                         at,
                         thrower: *thrower,
-                        referee: *referee,
                     }
                 }
             };
@@ -910,6 +933,18 @@ impl RawPlay {
         let referees = referees
             .map(|b| self.figure(b).map_err(|e| format!("審判: {e}")))
             .collect::<Result<Vec<_>, _>>()?;
+        let signals = self.signals.iter().map(|s| {
+            if s.referee >= self.referees.len() {
+                return Err("signals の referee は、referees の何番目か（0 から）".to_string());
+            }
+            Ok(Signal {
+                referee: s.referee,
+                shows: s.shows,
+                at: self.time(&s.at, DEPTH)?,
+                goal: s.goal,
+            })
+        });
+        let signals = signals.collect::<Result<_, String>>()?;
         let ball_from = match &self.ball_from {
             Some(b) => Some((self.time(&b.at, DEPTH)?, b.point)),
             None => None,
@@ -925,6 +960,7 @@ impl RawPlay {
             judgments: self.judgments,
             people,
             referees,
+            signals,
             actions,
             ball_from,
             marks,
@@ -965,15 +1001,6 @@ impl RawPlay {
 }
 
 impl Play {
-    /// 反則の笛を吹いた審判と、鳴り始め、鳴り終わり。
-    pub fn whistles(&self) -> Vec<(usize, f64, f64)> {
-        let blown = |a: &Action| match a.kind {
-            Kind::Foul { at, referee, .. } => Some((referee?, at, at + BLOWN)),
-            _ => None,
-        };
-        self.actions.iter().filter_map(blown).collect()
-    }
-
     /// シュートの後、攻守が入れ替わった時刻。ボールが最後に線を越えたか、体に当たった時で、次に受けるか拾うのがどちらのチームかで分かる。
     pub fn turns(&self) -> Vec<f64> {
         let mut actions: Vec<(f64, &Kind)> = self

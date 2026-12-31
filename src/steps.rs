@@ -8,8 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::blocking;
 use crate::court::{self, End, LENGTH, LINE_WIDTH, WIDTH};
 use crate::gait::{PASS_OPEN, QUICK, SHOT_SWING, SLOW, beat, jump};
-use crate::play::{FOOT_LENGTH, FORMAT, Side};
-use crate::pose::signalling::WAY;
+use crate::play::{FOOT_LENGTH, FORMAT, Side, Sign, Signal};
 use crate::saving::{self, Dive};
 use crate::scene::{BodyPart, Id, Person, Team};
 
@@ -578,39 +577,53 @@ impl Dots {
             since = shot.and_then(|s| Some(s.restart.as_ref()?.at));
             next = shot.and_then(|s| {
                 let r = s.restart.as_ref()?;
-                let end = s.off.as_ref().and_then(|off| off.end);
-                let (team, start) = match (s.result, end.map(|end| end.how)) {
-                    (Ending::Goal, _) | (_, Some(Stop::Goal)) => (team.other(), Start::ThrowOff),
-                    (_, Some(Stop::FarGoal)) => (team, Start::ThrowOff),
-                    (_, Some(Stop::FarOuterGoal)) => (team, Start::GoalkeeperThrow),
-                    (_, Some(Stop::OuterGoal | Stop::Side)) => (team, Start::ThrowIn),
-                    // 競技が止まらないので、どちらのチームも拾える。
-                    (Ending::Touch { by, .. }, None) if Some(by) == s.block => {
-                        let kept = r.by.id == KEEPER && self.in_own_area(r);
-                        let start = if kept {
-                            Start::GoalkeeperThrow
-                        } else {
-                            Start::Live
-                        };
-                        (r.by.team, start)
-                    }
-                    _ => (team.other(), Start::GoalkeeperThrow),
-                };
+                let (team, start) = self.resumes(team, s)?;
                 Some((team, r.by, Some(r), start))
             });
         }
         phases
     }
 
+    /// `team` のシュートの後、どちらのチームが、何で続けるか。拾う人で決まるのに、拾う人がいなければ無い。
+    fn resumes(&self, team: Team, s: &Shot) -> Option<(Team, Start)> {
+        let end = s.off.as_ref().and_then(|off| off.end);
+        Some(match (s.result, end.map(|end| end.how)) {
+            (Ending::Goal, _) | (_, Some(Stop::Goal)) => (team.other(), Start::ThrowOff),
+            (_, Some(Stop::FarGoal)) => (team, Start::ThrowOff),
+            (_, Some(Stop::FarOuterGoal)) => (team, Start::GoalkeeperThrow),
+            (_, Some(Stop::OuterGoal | Stop::Side)) => (team, Start::ThrowIn),
+            (Ending::Out, _) => (team.other(), Start::GoalkeeperThrow),
+            // 競技が止まらないので、どちらのチームも拾える。
+            (Ending::Touch { by, .. }, None) if Some(by) == s.block => {
+                let r = s.restart.as_ref()?;
+                let kept = r.by.id == KEEPER && self.in_own_area(r);
+                let start = if kept {
+                    Start::GoalkeeperThrow
+                } else {
+                    Start::Live
+                };
+                (r.by.team, start)
+            }
+            (Ending::Touch { .. }, _) => {
+                s.restart.as_ref()?;
+                (team.other(), Start::GoalkeeperThrow)
+            }
+        })
+    }
+
     /// 拾う人のチームが守るゴールエリアの中に、ボールがあるか。
     fn in_own_area(&self, r: &Restart) -> bool {
         let [x, y, _] = r.point;
-        let own = if self.goal_of(r.by.team.other())[0] < LENGTH / 2.0 {
+        self.end_of(r.by.team).in_goal_area(court::Point(x, y))
+    }
+
+    /// そのチームが守る側。
+    fn end_of(&self, team: Team) -> End {
+        if self.goal_of(team.other())[0] < LENGTH / 2.0 {
             End::X0
         } else {
             End::X40
-        };
-        own.in_goal_area(court::Point(x, y))
+        }
     }
 
     /// 攻守が入れ替わった時刻。
@@ -803,7 +816,7 @@ impl Dots {
                 let toss = phases.get(n + 1).and_then(|next| next.passes.first());
                 actions.push(json!({
                     "id": format!("foul{}", n + 1), "type": "foul", "by": f.by, "on": f.on, "grab": f.grab, "at": f.at,
-                    "thrower": toss.map(|p| p.to), "referee": f.referee,
+                    "thrower": toss.map(|p| p.to),
                 }));
             }
             if let Some(r) = a.restart {
@@ -907,6 +920,7 @@ impl Dots {
             }},
             "people": people,
             "referees": referees,
+            "signals": self.signals(),
             "actions": actions,
         });
         let feet = Feet {
@@ -1425,11 +1439,16 @@ impl Turning {
     /// `path` は、`whose` の道筋。
     fn new(dots: &Dots, whose: Whose, path: &Path, paths: &BTreeMap<Person, Path>) -> Self {
         let who = whose.player();
-        // 腕で方向を指す審判は、指し終えるまでボールを追わず、笛が鳴ったときに決めた向きを保つ。
-        let calls = dots.fouls.iter();
-        let calls = calls.filter(|f| matches!(whose, Whose::Referee(n) if f.referee == Some(n)));
-        let signs: Vec<(f64, f64)> = calls
-            .map(|f| (f.at, dots.beside_way(f.at, path.at(f.at), paths)))
+        // 腕で方向を指す審判は、指し終えるまでボールを追わず、示すことが起きたときに決めた向きを保つ。
+        let signals = dots.signals().into_iter();
+        let signals = signals.filter(|s| matches!(whose, Whose::Referee(n) if s.referee == n));
+        let signs: Vec<(f64, f64, f64)> = signals
+            .filter_map(|s| {
+                let ([_, to], here) = (s.shows.points()?, path.at(s.at));
+                let way = towards([0.0; 2], s.shows.way(dots.end_of(s.goal), here)?);
+                let chest = dots.beside_way(way, s.shows.chest_off(), s.at, here, paths);
+                Some((s.at, s.at + to, chest))
+            })
             .collect();
         let ticks = ((dots.end() + BEFORE + 1.0) / TICK).ceil() as usize;
         let (mut chest, mut hips, mut toes) = (Vec::new(), Vec::new(), Vec::new());
@@ -1460,8 +1479,8 @@ impl Turning {
             let v = path.pace(t);
             let most = 180.0 + smooth(length(v) / 2.0) * (RUNNING_LOOK - 180.0);
             let look = look.clamp(-most, most);
-            let sign = signs.iter().find(|(at, _)| *at < t && t < at + WAY[1]);
-            let look = sign.map_or(look, |(_, chest)| wrap(chest - front));
+            let sign = signs.iter().find(|(from, to, _)| *from < t && t < *to);
+            let look = sign.map_or(look, |(.., chest)| wrap(chest - front));
             // 1、2 歩だけ動くときは、体を回さない。
             let turn = wrap(towards([0.0; 2], v) - front - look);
             let run = look + turn;
@@ -1568,13 +1587,80 @@ impl Dots {
         (front, over_shoulder(ball, to([here[0], y])))
     }
 
-    /// `t` に笛を吹いた審判の胸の向き（度）。ボールの方から、攻める方向を指す腕が背中の側へ行かない所まで回る。
-    fn beside_way(&self, t: f64, here: Point, paths: &BTreeMap<Person, Path>) -> f64 {
-        let [x, y] = self.goal_of(self.attacking(t));
-        let way = if x > LENGTH / 2.0 { 0.0 } else { 180.0 };
+    /// `t` に `way`（度）を指し始める審判の胸の向き（度）。ボールの方から、指す腕が背中の側へ行かない所（`most` 度）まで回る。
+    fn beside_way(
+        &self,
+        way: f64,
+        most: f64,
+        t: f64,
+        here: Point,
+        paths: &BTreeMap<Person, Path>,
+    ) -> f64 {
         let (front, look) = self.watch(t, here, paths);
-        let inside = wrap(towards(here, [here[0], y]) - way);
-        way + over_shoulder(wrap(front + look - way), inside).clamp(-90.0, 90.0)
+        let inside = wrap(towards(here, [here[0], WIDTH / 2.0]) - way);
+        way + over_shoulder(wrap(front + look - way), inside).clamp(-most, most)
+    }
+
+    /// 審判が笛と腕で示すこと。誰が示すかは、反則のほかは、立っている所で決まる役で分かる。
+    fn signals(&self) -> Vec<Signal> {
+        let mut signals = vec![];
+        // `goal` は、腕で指すゴールを守るチーム。
+        let mut add = |referee: Option<usize>, shows: Sign, at: f64, goal: Team| {
+            signals.extend(referee.map(|referee| Signal {
+                referee,
+                shows,
+                at,
+                goal,
+            }));
+        };
+        // そのチームが守るゴールのラインから、どれだけ離れているか。
+        let from_line = |[x, y]: Point, goal: Team| {
+            let depth = self.end_of(goal).depth(court::Point(x, y));
+            depth.abs()
+        };
+        for a in self.phases() {
+            let attacked = a.team.other();
+            if let Some(f) = a.foul {
+                add(f.referee, Sign::FreeThrow, f.at, attacked);
+            }
+            if let Some(at) = a.restart.and_then(|r| r.whistle) {
+                let court = self.referee_at(at, |p| -from_line(p, attacked));
+                add(court, Sign::ThrowOff, at, attacked);
+            }
+            let Some(s) = a.shot else { continue };
+            let Some((next, start)) = self.resumes(a.team, s) else {
+                continue;
+            };
+            let (shows, goal) = match start {
+                Start::ThrowOff => (Sign::Goal, next),
+                Start::ThrowIn => (Sign::ThrowIn, next.other()),
+                Start::GoalkeeperThrow => (Sign::GoalkeeperThrow, next),
+                Start::FreeThrow | Start::Live => continue,
+            };
+            let end = s.off.as_ref().and_then(|off| off.end);
+            let how = end.map(|end| end.how);
+            let caught = matches!(s.result, Ending::Touch { .. })
+                && matches!(how, None | Some(Stop::Save(_)));
+            let picked = s.restart.as_ref().filter(|_| caught);
+            let at = picked.map_or(s.over(), |r| r.at);
+            let by = match end {
+                Some(end) if end.how == Stop::Side => {
+                    let [x, y, _] = end.point;
+                    self.referee_at(at, |p| between(p, [x, y]))
+                }
+                _ => self.referee_at(at, |p| from_line(p, goal)),
+            };
+            add(by, shows, at, goal);
+        }
+        signals
+    }
+
+    /// `t` に、`far` が一番小さい所にいる審判。
+    fn referee_at(&self, t: f64, far: impl Fn(Point) -> f64) -> Option<usize> {
+        let n = (t / self.every).round() as usize;
+        let at = |path: &Vec<Point>| far(path[n.min(path.len() - 1)]);
+        let all = self.referees.iter().map(at).enumerate();
+        all.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(n, _)| n)
     }
 
     /// `t` に攻めているチーム。

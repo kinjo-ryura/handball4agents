@@ -63,13 +63,21 @@ pub fn html(play: &Play) -> String {
         End::X0 => 0.0,
         End::X40 => LENGTH,
     };
+    // 審判ごとの、笛の鳴り始めと鳴り終わり。続けて吹くものは、1 つにまとめる。
+    let whistles = play.signals.iter().filter(|s| !s.shows.blasts().is_empty());
+    let whistles = whistles.map(|s| {
+        let blasts = s.shows.blasts().iter();
+        let blasts = blasts.map(|b| b.map(|t| s.at + t));
+        (s.referee, blasts.collect())
+    });
+    let whistles: Vec<(usize, Vec<[f64; 2]>)> = whistles.collect();
     let mut data = serde_json::json!({
         "title": play.title,
         "goal": goal,
         "actions": actions,
         "marks": play.marks,
         "turns": play.turns(),
-        "whistles": play.whistles(),
+        "whistles": whistles,
         "names": names,
         "fps": FRAMES_PER_SECOND,
         "frames": frames,

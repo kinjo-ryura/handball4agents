@@ -17,6 +17,7 @@ thread_local! {
     static FLOOR: RefCell<Option<Floor>> = const { RefCell::new(None) };
     static STREAM: RefCell<Option<Stream>> = const { RefCell::new(None) };
     static REFEREES: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
+    static CALLS: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
     static ANSWER: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
 }
 
@@ -167,11 +168,18 @@ pub extern "C" fn referees() -> *const u8 {
     answer(Ok(REFEREES.take()))
 }
 
+/// 直前の `more` が出したコマの、審判が笛と腕で示していること。返す本文は `stream::Part::call_numbers`。
+#[unsafe(no_mangle)]
+pub extern "C" fn calls() -> *const u8 {
+    answer(Ok(CALLS.take()))
+}
+
 fn with_stream(run: impl FnOnce(&mut Stream) -> Result<Part, String>) -> Result<Vec<u8>, String> {
     let bytes = |numbers: Vec<f32>| numbers.into_iter().flat_map(f32::to_le_bytes).collect();
     STREAM.with_borrow_mut(|stream| {
         let part = run(stream.as_mut().ok_or("動きがまだ始まっていません")?)?;
         REFEREES.set(bytes(part.referee_numbers()));
+        CALLS.set(bytes(part.call_numbers()));
         Ok(bytes(part.numbers()))
     })
 }
