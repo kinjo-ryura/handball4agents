@@ -9,7 +9,7 @@ use handball4agents::play::{self, Kind, Play, Point3, Sign, Target};
 use handball4agents::play_scene::TimedEvent;
 use handball4agents::pose::{Joints, Motion};
 use handball4agents::saving::{self, Form};
-use handball4agents::scene::{Event, Id, Person};
+use handball4agents::scene::{Event, Id, Person, Team};
 use handball4agents::steps::{Dots, Ending, Stop};
 use handball4agents::{formation, moves, play_scene, steps, touch};
 use serde_json::{Value, json};
@@ -627,25 +627,95 @@ fn a_shot_ends_where_the_ball_goes() {
     assert!(blocked > 0);
 }
 
-/// キーパーは、高い球を立ったまま両手を上げて止め、低い球は、球の側の脚を伸ばして滑り込み、腰を落として止める。
-#[test]
-fn the_keeper_stands_for_high_balls_and_slides_for_low_ones() {
+/// 止めに動くキーパーと、動き出す時刻と、手を出す所。
+type Saved = (Person, f64, Point3);
+
+/// どの動きでも、狙う所とキーパーの手を、4 つの隅でそろえたプレー。
+static SAVED: LazyLock<Vec<(String, Play, Vec<Saved>)>> = LazyLock::new(|| {
     let (.., moves) = read();
-    for (m, guard) in moves.iter().flat_map(|m| CORNERS.map(|guard| (m, guard))) {
+    let all = moves.iter().flat_map(|m| CORNERS.map(|guard| (m, guard)));
+    let all = all.map(|(m, guard)| {
         let mut floor = facing(guard, guard);
         let (play, ..) = sticks(&floor.foresee(&move_of(&m.name)).unwrap());
-        let at = format!("{}・{guard}", play.title);
         let saves = play.actions.iter().filter_map(|a| match a.kind {
             Kind::Save {
                 by,
                 start,
                 reach_point,
                 ..
-            } => Some((by, start, Form::of(reach_point))),
+            } => Some((by, start, reach_point)),
             _ => None,
         });
-        let motion = Motion::new(&play);
-        for (by, start, form) in saves {
+        let saves = saves.collect();
+        (format!("{}・{guard}", play.title), play, saves)
+    });
+    all.collect()
+});
+
+/// 打たれるキーパーは、足を開いて腰を落として待つ。ボールが遠い間は立っている。
+#[test]
+fn the_keeper_waits_low_on_wide_feet() {
+    let (mut wide, mut stood, mut guarding) = (Vec::new(), Vec::new(), 0);
+    for (at, play, saves) in SAVED.iter() {
+        let motion = Motion::new(play);
+        // 構えを解いても、足が宙で待たない。
+        for team in [Team::White, Team::Black] {
+            let feet = &play.people[&Person {
+                team,
+                id: Id::Player(1),
+            }]
+                .feet;
+            for foot in [play::Side::Left, play::Side::Right] {
+                let steps: Vec<_> = feet.iter().filter(|c| c.foot == foot).collect();
+                for w in steps.windows(2) {
+                    let air = w[1].down - w[0].up;
+                    assert!(
+                        air < 0.7,
+                        "{at}: {:.1} 秒から {air:.2} 秒、宙にある",
+                        w[0].up
+                    );
+                }
+            }
+        }
+        for &(by, start, _) in saves {
+            let j = motion.at(start).people[&by].clone();
+            let hips = j.hips[2];
+            assert!((0.70..0.79).contains(&hips), "{at}: 腰が {hips:.2} m");
+            wide.push(far(j.ankle[0], j.ankle[1]));
+            // 攻守が入れ替われば、逆のゴールのキーパーが、遠くから手を上げて守る。
+            let foe = Person {
+                team: by.team.other(),
+                ..by
+            };
+            for n in (start / 0.5) as u32..(play.duration / 0.5) as u32 {
+                let frame = motion.at(f64::from(n) * 0.5);
+                let (j, ball) = (&frame.people[&foe], frame.ball.unwrap());
+                if between([j.hips[0], j.hips[1]], [ball[0], ball[1]]) > 14.0 {
+                    let (hips, hand) = (j.hips[2], j.hand[0][2]);
+                    stood.push(hips);
+                    guarding += usize::from(hand > hips);
+                }
+            }
+        }
+    }
+    let half = |mut all: Vec<f64>| {
+        all.sort_by(f64::total_cmp);
+        all[all.len() / 2]
+    };
+    let saves = wide.len();
+    let (wide, stood) = (half(wide), half(stood));
+    assert!((0.75..1.05).contains(&wide), "足首の間が {wide:.2} m");
+    assert!(stood > 0.88, "遠いのに腰が {stood:.2} m");
+    assert!(guarding > saves, "{guarding} 枚");
+}
+
+/// キーパーは、高い球を立ったまま両手を上げて止め、低い球は、球の側の脚を伸ばして滑り込み、腰を落として止める。
+#[test]
+fn the_keeper_stands_for_high_balls_and_slides_for_low_ones() {
+    for (at, play, saves) in SAVED.iter() {
+        let motion = Motion::new(play);
+        for &(by, start, reach_point) in saves {
+            let form = Form::of(reach_point);
             let reach = start + saving::REACH;
             let body = |after: f64| motion.at(reach + after).people[&by].clone();
             let knee = |j: &Joints, i: usize| {
@@ -655,17 +725,16 @@ fn the_keeper_stands_for_high_balls_and_slides_for_low_ones() {
             let feet = &play.people[&by].feet;
             let on_floor = |t: f64| feet.iter().any(|c| c.down <= t && t < c.up);
             assert!(
-                (0..100).all(|n| on_floor(start + form.feet[1].down * f64::from(n) / 100.0)),
+                (0..100).all(|n| on_floor(start + form.settled() * f64::from(n) / 100.0)),
                 "{at}"
             );
-            let mut frames = (0..=45).map(|n| body(f64::from(n) / 100.0));
-            if guard.ends_with("high") {
+            if at.ends_with("high") {
                 let up = body(0.0);
                 assert!(up.hand.iter().all(|h| h[2] > up.shoulder[0][2]), "{at}");
+                let mut frames = (0..=45).map(|n| body(f64::from(n) / 100.0));
                 assert!(frames.all(|j| j.hips[2] > 0.65), "{at}");
             } else {
-                let sat = frames.min_by(|a, b| a.hips[2].total_cmp(&b.hips[2]));
-                let sat = sat.unwrap();
+                let sat = body(form.hold - saving::REACH);
                 assert!(sat.hips[2] < 0.45, "{at}: 腰が {:.2} m", sat.hips[2]);
                 let legs = [0, 1].map(|i| knee(&sat, i));
                 let [bent, long] = [legs[0].min(legs[1]), legs[0].max(legs[1])];

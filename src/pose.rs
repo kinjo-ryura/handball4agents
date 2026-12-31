@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use crate::catch_net;
 use crate::court::End;
+use crate::gait::moving;
 use crate::play::{
     BALL_RADIUS, Body, Contact, DrawPath, FOOT_LENGTH, GRAVITY, Kind, Play, Point3, Side, Sign,
     Signal, Throw,
@@ -334,6 +335,8 @@ struct Stance {
     lean: f64,
     /// 立つか歩いているときと、走っているときの手。
     hands: [Point3; 2],
+    /// 守っていて、ボールがまだ遠いときの手。無ければ、下ろす。
+    far: Option<Point3>,
 }
 
 /// 動作の無い間の姿。手は、使う時が近いほど上げておく。手の値は、肩から見た（前、外、上。腕の長さに対する比）。
@@ -360,6 +363,7 @@ mod waiting {
         hips: HIPS,
         lean: 0.18,
         hands: [[0.17, 0.29, -0.80], [0.24, 0.41, -0.56]],
+        far: None,
     };
     /// 構えるか緩めるのにかける長さ（秒）。
     pub const SHIFT: f64 = 0.8;
@@ -393,13 +397,16 @@ mod going {
 /// キーパー。
 mod keeping {
     use super::Stance;
+    use crate::saving;
 
+    /// 打たれるのに構えた形。
     pub const READY: Stance = Stance {
-        within: [15.0, 20.0],
+        within: saving::WITHIN,
         only_still: true,
-        hips: 0.44,
-        lean: 0.38,
-        hands: [[0.35, 0.42, -0.62]; 2],
+        hips: 0.395,
+        lean: 0.22,
+        hands: [[0.31, 0.54, -0.25]; 2],
+        far: Some([0.32, 0.06, -0.67]),
     };
     /// 動き出しからの秒と、腰が横へ動いた距離（m）・速さ（m/秒）。
     pub const SHIFT: &[(f64, f64, f64)] =
@@ -957,7 +964,7 @@ impl Whereabouts {
         })
     }
 
-    /// `who` がボールに備えている度合い（0〜1）。攻めている間は 0。どちらが攻めているか分からなければ、備える。
+    /// `who` がボールに備えている度合いと、ボールの遠さによらず守っている度合い（0〜1）。攻めている間は 0。どちらが攻めているか分からなければ、備える。
     fn alert(&self, duration: f64, who: Person, within: [f64; 2]) -> Track {
         const EVERY: f64 = 0.1;
         let half = (waiting::SHIFT / 2.0 / EVERY).round() as i32;
@@ -968,17 +975,20 @@ impl Whereabouts {
             let seen = t - waiting::SHIFT / 2.0;
             let attack = self.attacks.iter().rfind(|k| k.0 <= seen);
             if attack.is_none_or(|k| k.1 != who.team) {
-                self.close(who, t, within)
+                [self.close(who, t, within), 1.0, 0.0]
             } else {
-                0.0
+                [0.0; 3]
             }
         };
-        let sharp: Vec<f64> = (0..=last).map(sharp).collect();
+        let sharp: Vec<Point3> = (0..=last).map(sharp).collect();
         let mut track = Track::default();
         for n in 0..=last {
             let around = (n - half..=n + half).map(|k| sharp[k.clamp(0, last) as usize]);
-            let even = around.sum::<f64>() / f64::from(2 * half + 1);
-            track.push(f64::from(n) * EVERY, [even, 0.0, 0.0]);
+            let sum = around.fold([0.0; 3], add);
+            track.push(
+                f64::from(n) * EVERY,
+                scale(sum, 1.0 / f64::from(2 * half + 1)),
+            );
         }
         track.settled()
     }
@@ -1092,7 +1102,7 @@ struct Figure {
     height: f64,
     ready: Stance,
     running_lean: f64,
-    /// ボールに備えている度合い（0〜1）。
+    /// ボールに備えている度合いと、守っている度合い（0〜1）。
     alert: Track,
     feet: Vec<Contact>,
     facing: Track,
@@ -1686,7 +1696,7 @@ impl Figure {
 
     /// 動いている度合い（0〜1）。セーブの横への踏み出しは数えない。
     fn running(&self, t: f64) -> f64 {
-        let run = ((length(self.velocity(t)) - 0.5) / 1.5).clamp(0.0, 1.0);
+        let run = moving(length(self.velocity(t)));
         self.saving.iter().fold(run, |run, s| {
             let begun = smooth((t - s.start) / 0.2 + 1.0);
             run * (1.0 - begun * smooth((s.back() + 0.5 - t) / 0.4))
@@ -2507,6 +2517,11 @@ impl Figure {
     fn idle(&self, t: f64) -> (Point3, Point3) {
         let (moving, fast) = (self.running(t), self.fast(t));
         let walking = lerp(waiting::HANGING, going::WALKING[0], moving);
+        let guarding = self.alert.at(t)[1];
+        let walking = self
+            .ready
+            .far
+            .map_or(walking, |far| lerp(walking, far, guarding));
         let easy = lerp(walking, going::RUNNING[0], fast);
         let ready = lerp(self.ready.hands[0], self.ready.hands[1], fast);
         let hand = lerp(easy, ready, self.alert(t));

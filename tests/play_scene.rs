@@ -211,8 +211,8 @@ fn the_receiver_can_take_too_many_steps() {
 #[test]
 fn landing_before_the_release_is_entering() {
     // キーパーは、放すのを見て動くので、着くのも遅くなる。
-    let [first, second] = saving::STEPS.feet.map(|f| {
-        let lands = format!("\"down\": \"save.start+{}\"", f.down);
+    let [first, second] = [0, 1].map(|i| {
+        let lands = format!("\"down\": \"save.start+{}\"", saving::STEPS.feet[i].down);
         ["3.40", "4.00"].map(|up| format!("{lands}, \"up\": {up}"))
     });
     // ゴールエリアに下り、もう一度跳んでから放す。

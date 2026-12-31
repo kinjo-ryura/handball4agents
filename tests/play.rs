@@ -594,7 +594,8 @@ fn the_goalkeeper_reaches_before_stepping() {
         moved(0.0)
     );
     assert!(moved(0.40) > 0.2, "足が着くときに {:.3} m", moved(0.40));
-    assert!((ready.hand[1][2] - ready.hips[2]).abs() < 0.12);
+    let up = ready.hand[1][2] - ready.hips[2];
+    assert!((0.2..0.45).contains(&up), "手が腰から {up:.2} m");
 
     let first = |go: &dyn Fn(f64) -> f64| {
         (-30..=30)
@@ -931,6 +932,24 @@ fn a_written_block_moves_like_the_one_on_the_floor() {
     for after in [blocking::TAKEOFF, blocking::landing(), blocking::LOWER] {
         assert!(text.contains(&format!("block.raise+{after:.2}")), "{after}");
     }
+}
+
+/// 滑り込むキーパーは、腰から離れすぎた足だけを引き寄せる。近い球では腰が動かないので、足も動かない。
+#[test]
+fn only_a_foot_left_behind_is_drawn_in() {
+    let drawn = |aside: f64| {
+        let dive = Dive {
+            from: [0.0, 0.0],
+            deg: 0.0,
+            reach: [0.0, aside, 0.4],
+        };
+        let trailing = Form::of(dive.reach).feet[1].to;
+        let stood = [0.13, -saving::STANCE];
+        let ([_, y], _) = dive.lands(trailing, (stood, 0.0)).unwrap();
+        y - stood[1]
+    };
+    assert_eq!(drawn(0.5), 0.0);
+    assert!((drawn(1.5) - 0.22).abs() < 0.01, "{:.3} m", drawn(1.5));
 }
 
 /// 同じ所へ手を出しても、近くから上の隅へ打たれると、手が着く前に入る。

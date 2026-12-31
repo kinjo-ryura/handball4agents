@@ -25,13 +25,25 @@ pub struct Footfall {
     pub near: bool,
     pub up: f64,
     pub down: f64,
+    pub to: Landing,
+}
+
+/// 足が着く所。
+#[derive(Debug, Clone, Copy)]
+pub enum Landing {
+    /// 球の側へ踏み出した所。
+    Out,
+    /// 腰が落ち着く所から、球と反対の側へ、これだけ離れた所（m）。それより近ければ、動かさない。
+    Trailing(f64),
+    /// 立つときの足の所。
+    Under,
 }
 
 /// 止め方。時刻は動き出してからの秒数で、手が伸び切るのは、どれも `REACH`。
 #[derive(Debug)]
 pub struct Form {
-    /// 踏み出す足と、その次に着く足。
-    pub feet: [Footfall; 2],
+    /// 着く順。始めが、踏み出す足。
+    pub feet: &'static [Footfall],
     /// 止めた形を解き始める時刻と、そこから構えに戻るまでの長さ。
     pub hold: f64,
     pub rise: f64,
@@ -54,16 +66,18 @@ pub struct Form {
 
 /// 踏み出して、立ったまま両手を上げる。押した足は、後から付いてくる。
 pub const STEPS: Form = Form {
-    feet: [
+    feet: &[
         Footfall {
             near: true,
             up: 0.34,
             down: 0.59,
+            to: Landing::Out,
         },
         Footfall {
             near: false,
             up: 0.59,
             down: 0.90,
+            to: Landing::Under,
         },
     ],
     hold: 0.64,
@@ -79,16 +93,24 @@ pub const STEPS: Form = Form {
 };
 /// 脚を伸ばして滑り込み、腰を落とす。立つときに、伸ばした足を引き寄せる。
 pub const SLIDES: Form = Form {
-    feet: [
+    feet: &[
         Footfall {
             near: true,
             up: 0.27,
             down: 0.69,
+            to: Landing::Out,
+        },
+        Footfall {
+            near: false,
+            up: 0.69,
+            down: 0.90,
+            to: Landing::Trailing(0.61),
         },
         Footfall {
             near: true,
             up: 0.94,
             down: 1.25,
+            to: Landing::Under,
         },
     ],
     hold: 0.94,
@@ -109,6 +131,11 @@ impl Form {
         if reach[2] < WAIST { &SLIDES } else { &STEPS }
     }
 
+    /// 最後の足が着く時刻。
+    pub fn settled(&self) -> f64 {
+        self.feet[self.feet.len() - 1].down
+    }
+
     /// 動き出したときの腰から横へ `foot` の所に足を踏み出すとき、腰が横へ動く長さ。脚を伸ばすのが先で、足りない分だけ腰が動く。
     pub fn shifted(&self, foot: f64) -> f64 {
         (foot - self.out[1]).clamp(0.0, self.shift[1])
@@ -123,8 +150,11 @@ impl Form {
     }
 }
 
-/// 構えているときの、体の真ん中から足までの横の長さ（m）。
-const STANCE: f64 = 0.16;
+/// 打たれるのに構えているときの、体の真ん中から足までの横の長さ（m）。見えている足（src/steps.rs）も、これを使う。
+/// 別に書くと、見えている体と、球が当たる体がずれる。
+pub const STANCE: f64 = 0.46;
+/// 構え切るボールまでの長さと、構え始める長さ（m）。
+pub const WITHIN: [f64; 2] = [8.0, 13.0];
 /// 踏み出す足は、球が横を通る所までの長さの、何倍の所に着くか。脚が届く所まで（仮の値）。
 const BEYOND: f64 = 1.5;
 
@@ -186,18 +216,32 @@ impl Dive {
         self.beside(0.0, self.form().shifted(self.foot()))
     }
 
-    /// 踏み出す足と、その次に着く足の、離れる時刻と着く時刻。
-    pub fn feet(&self) -> [(Side, f64, f64); 2] {
+    /// 着く順の、どちらの足か。
+    pub fn feet(&self) -> impl Iterator<Item = (Side, &'static Footfall)> {
         let near = self.side();
-        let side = |f: &Footfall| if f.near { near } else { near.other() };
-        self.form().feet.each_ref().map(|f| (side(f), f.up, f.down))
+        let feet = self.form().feet.iter();
+        feet.map(move |f| (if f.near { near } else { near.other() }, f))
     }
 
-    /// 踏み出した足の、つま先の所と向き（度）。`was` は、踏み出す前の向き。
-    pub fn lunge(&self, was: f64) -> ([f64; 2], f64) {
+    /// 着く足の、つま先の所と向き（度）。`stood` と `was` は、離れる前のもので、動かさない足なら、それをそのまま返す。
+    /// 立つときの足の所なら無い。
+    pub fn lands(&self, to: Landing, (stood, was): ([f64; 2], f64)) -> Option<([f64; 2], f64)> {
         let form = self.form();
-        let deg = was - self.side().sign() * form.toe_out;
-        (toe(self.beside(form.out[0], self.foot()), deg), deg)
+        let (middle, deg) = match to {
+            Landing::Out => (
+                self.beside(form.out[0], self.foot()),
+                was - self.side().sign() * form.toe_out,
+            ),
+            Landing::Trailing(off) => {
+                let near = self.left().map(|v| -self.side().sign() * v);
+                let middle = toe(stood, was + 180.0);
+                let aside = (0..2).map(|i| (middle[i] - self.from[i]) * near[i]);
+                let left = form.shifted(self.foot()) - off - aside.sum::<f64>();
+                return Some((from_fn(|i| stood[i] + left.max(0.0) * near[i]), was));
+            }
+            Landing::Under => return None,
+        };
+        Some((toe(middle, deg), deg))
     }
 
     /// `from` から `to` までの間に、ボールが体に当たったか。`ball` は、その時刻のボールの所。
@@ -227,14 +271,16 @@ impl Dive {
             contact(Side::Left, stand(Side::Left, self.from), f64::MIN),
             contact(Side::Right, stand(Side::Right, self.from), f64::MIN),
         ];
-        for (i, (foot, up, down)) in self.feet().into_iter().enumerate() {
+        for (foot, fall) in self.feet() {
             let was = feet.iter_mut().rfind(|c| c.foot == foot);
-            was.expect("両足とも、始めから着いている").up = up;
-            let to = match i {
-                0 => self.lunge(self.deg),
-                _ => stand(foot, self.rest()),
-            };
-            feet.push(contact(foot, to, down));
+            let was = was.expect("両足とも、始めから着いている");
+            let to = self.lands(fall.to, (was.toe, self.deg));
+            if to == Some((was.toe, self.deg)) {
+                continue;
+            }
+            was.up = fall.up;
+            let to = to.unwrap_or_else(|| stand(foot, self.rest()));
+            feet.push(contact(foot, to, fall.down));
         }
         Solo::new(by, feet, self.deg, end, |start| Kind::Save {
             by,
