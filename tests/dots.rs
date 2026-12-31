@@ -319,13 +319,12 @@ fn comes_back(dots: &Dots, at: &str) {
 
 /// 守りの並び・歩数ごとに、パスを回している図。
 fn circulating() -> impl Iterator<Item = (Floor, u8)> {
-    circulating_with(ATTACK)
+    circulating_on(floor())
 }
 
-fn circulating_with(attack: &str) -> impl Iterator<Item = (Floor, u8)> {
+fn circulating_on(fresh: Floor) -> impl Iterator<Item = (Floor, u8)> {
     let (defense, ..) = read();
     let names: Vec<_> = defense.formations.iter().map(|f| f.name.clone()).collect();
-    let fresh = floor_with(attack);
     names.into_iter().flat_map(move |name| {
         let mut lined = fresh.clone();
         lined.foresee(&Order::Circulate).unwrap();
@@ -446,11 +445,17 @@ fn every_move_goes_there_and_back() {
 fn the_second_nearest_jumps_when_in_reach() {
     let (.., moves) = read();
     let mut jumped = [0; 3];
-    let attacks = ["3-3", "2-4"];
-    // 全員が右利きなら、足が合わずに床から打つ人も出る。
-    let right_handed = ATTACK.replace(r#"["RW", "RB"]"#, "[]");
-    for (m, attack) in moves.iter().flat_map(|m| attacks.map(|a| (m, a))) {
-        for (mut floor, _) in circulating_with(&right_handed) {
+    // 1 歩で打つように書けば、足が合うのを待てずに、床から打つ人も出る。
+    let (defense, attack, _) = read();
+    let short = MOVES.replace(r#""carry": 3, "shoot""#, r#""carry": 1, "shoot""#);
+    let short = moves::cast_all(&moves::parse(&short).unwrap(), &attack).unwrap();
+    let short = Floor::new(vec![defense, attack], short).unwrap();
+    let attacks = [("3-3", floor()), ("2-4", short)];
+    for (m, (attack, fresh)) in moves
+        .iter()
+        .flat_map(|m| attacks.iter().map(move |a| (m, a)))
+    {
+        for (mut floor, _) in circulating_on(fresh.clone()) {
             floor.foresee(&formation_of("attack", attack)).unwrap();
             let dots = floor.foresee(&move_of(&m.name)).unwrap();
             let Some(shot) = dots.shots.first() else {
@@ -1278,6 +1283,72 @@ fn a_marked_shooter_shakes_off_the_marker() {
     assert_eq!(shots, 4);
 }
 
+/// 走り込んでから味方へ出した人は、止まってから、だんだん速くなって戻る。パスを回す間に少し前へ出た人は、歩いて戻る。
+#[test]
+fn a_passer_hurries_back_when_far_from_home() {
+    let mut floor = floor();
+    let around = floor.foresee(&Order::Circulate).unwrap();
+    let ran = floor.foresee(&move_of("すぐ打つ（右バック）")).unwrap();
+    let mut seen = [0; 2];
+    for dots in [&around, &ran] {
+        // 打った後は、攻守が入れ替わって走る。
+        let end = dots.shots.first().map_or(long(dots), |s| s.release);
+        for pass in dots.passes.iter().filter(|p| p.release + 3.0 < end) {
+            let path = &dots.people[&pass.by];
+            let n = |t: f64| (t / dots.every) as usize;
+            let far = |n: usize| from_goal(path[n], dots.goal);
+            let thrown = n(pass.release);
+            let until = n(pass.release + 3.0);
+            let front = (thrown..=until).min_by(|a, b| far(*a).total_cmp(&far(*b)));
+            let front = front.unwrap();
+            let deep = (front..=until).max_by(|a, b| far(*a).total_cmp(&far(*b)));
+            let deep = deep.unwrap();
+            let back = far(deep) - far(front);
+            let paces: Vec<f64> = (front..deep)
+                .map(|n| (far(n + 1) - far(n)) / dots.every)
+                .collect();
+            let top = paces.iter().copied().fold(0.0, f64::max);
+            let at = format!("{}: {:.1} 秒に出した人", dots.title, pass.release);
+            // 試合の一番速いとき（深さの向き）は、4 m より長く戻る人の 4 分の 1 が 2.1 m/秒より遅く、
+            // 5 m より長く戻る人の 4 分の 1 が 3.2 m/秒より速い。ならさずに見るので、上は 0.1 広い。
+            if back > 4.0 {
+                assert!((2.1..3.3).contains(&top), "{at}: {top:.2} m/秒");
+                for two in paces.windows(2) {
+                    let more = (two[1] - two[0]) / dots.every;
+                    assert!(more < 4.0, "{at}: 急に {more:.1} m/秒² で速くなる");
+                }
+                seen[1] += 1;
+            } else if (0.2..0.8).contains(&back) {
+                assert!(top < 1.3, "{at}: {top:.2} m/秒");
+                seen[0] += 1;
+            }
+        }
+    }
+    assert!(seen.iter().all(|n| *n > 0), "{seen:?}");
+}
+
+/// 戻っている途中で次のパスを出された人は、その場で急に止まらず、勢いを止めてから受けに入る。
+#[test]
+fn a_passer_called_on_the_way_back_brakes_first() {
+    let mut floor = floor();
+    let dots = floor.foresee(&move_of("ユーゴ（左バックに預ける）"));
+    let dots = dots.unwrap();
+    let end = dots.shots[0].release;
+    let mut seen = 0;
+    for pass in dots.passes.iter().filter(|p| p.catch < end) {
+        let path = &dots.people[&pass.to];
+        let far = |n: usize| from_goal(path[n], dots.goal);
+        let back = |n: usize| (far(n + 1) - far(n)) / dots.every;
+        let thrown = (pass.release / dots.every) as usize;
+        if back(thrown - 1) > 2.0 {
+            let (t, still) = (pass.release, back(thrown + 2));
+            assert!(still > 0.5, "{t:.1} 秒に出された人: {still:.2} m/秒");
+            seen += 1;
+        }
+    }
+    assert!(seen > 0);
+}
+
 /// 跳んで打つ人は、投げる手と反対の足で踏み切る。
 #[test]
 fn a_shooter_waits_for_the_take_off_foot() {
@@ -1607,26 +1678,37 @@ fn a_referee_shows_who_has_the_ball_next() {
 /// スローインへ走る人がゴールラインの後ろの審判の所を通ると、審判は脇へ寄り、通り過ぎたら立つ所へ戻る。
 #[test]
 fn the_goal_line_referee_steps_aside_and_comes_back() {
-    let mut floor = floor();
-    floor.foresee(&formation_of("defense", "6-0")).unwrap();
-    let dots = floor.foresee(&round_of("ユーゴ（右バックに預ける）"));
-    let dots = dots.unwrap();
-    let shot = &dots.shots[0];
-    assert_eq!(After::of(shot), After::ThrowIn);
-    let picked = shot.restart.as_ref().unwrap();
-    let throw = dots.passes.iter().find(|p| p.release > picked.at).unwrap();
-    let [from, to] = [picked.at, throw.release].map(|t| (t / dots.every) as usize);
-    let runner = &dots.people[&picked.by];
-    let deep = |n: usize| seen_from(dots.referees[n][from], dots.goal)[0];
-    let referee = &dots.referees[usize::from(deep(1) < deep(0))];
-    let stood = referee[from];
-    let moved = |n: usize| between(referee[n], stood);
-    let nearest = (from..to).map(|n| between(referee[n], runner[n]));
-    let nearest = nearest.fold(f64::MAX, f64::min);
-    let most = (from..to).map(moved).fold(0.0, f64::max);
-    assert!((0.7..1.5).contains(&nearest), "{nearest:.2} m");
-    assert!((0.3..1.2).contains(&most), "{most:.2} m");
-    assert!(moved(to) < 0.05, "{:.2} m", moved(to));
+    let (.., moves) = read();
+    let mut seen = 0;
+    for m in &moves {
+        let dots = floor().foresee(&round_of(&m.name)).unwrap();
+        let Some(picked) = &dots.shots[0].restart else {
+            continue;
+        };
+        let Some(throw) = dots.passes.iter().find(|p| p.release > picked.at) else {
+            continue;
+        };
+        let [from, to] = [picked.at, throw.release].map(|t| (t / dots.every) as usize);
+        let runner = &dots.people[&picked.by];
+        let deep = |n: usize| seen_from(dots.referees[n][from], dots.goal)[0];
+        let referee = &dots.referees[usize::from(deep(1) < deep(0))];
+        let stood = referee[from];
+        let passes_by = (from..to).any(|n| between(stood, runner[n]) < 0.5);
+        let behind = seen_from([picked.point[0], picked.point[1]], dots.goal)[0] < 0.0;
+        if After::of(&dots.shots[0]) != After::ThrowIn || !behind || !passes_by {
+            continue;
+        }
+        let what = &dots.title;
+        let moved = |n: usize| between(referee[n], stood);
+        let nearest = (from..to).map(|n| between(referee[n], runner[n]));
+        let nearest = nearest.fold(f64::MAX, f64::min);
+        let most = (from..to).map(moved).fold(0.0, f64::max);
+        assert!((0.7..1.5).contains(&nearest), "{what}: {nearest:.2} m");
+        assert!((0.3..1.2).contains(&most), "{what}: {most:.2} m");
+        assert!(moved(to) < 0.05, "{what}: {:.2} m", moved(to));
+        seen += 1;
+    }
+    assert!(seen > 0);
 }
 
 /// 審判は、選手の体の中へ入らず、コートの外へも出ていかない。
