@@ -1,12 +1,13 @@
 //! プレーから場面を取り出して裁く。決まりは docs/play.md の「場面を取り出して裁く」。
 
 use serde::Serialize;
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 use crate::court::Point;
 use crate::engine::judge_until_stop;
-use crate::play::{Body, Contact, Kind, Play, Target, Throw};
-use crate::pose::{Motion, heel};
+use crate::play::{Contact, Kind, Play, Target, Throw};
+use crate::pose::{Motion, heels};
 use crate::ruling::Outcome;
 use crate::scene::{Event, Fault, Feet, Person, Phase, Scene, State};
 
@@ -32,7 +33,11 @@ pub struct Judged {
 }
 
 pub fn judge(play: &Play) -> Result<Judged, String> {
-    let mut events = events(play);
+    judge_events(play, events(play))
+}
+
+/// `play` から取り出してある出来事を裁く。出来事は判断によらないので、判断を足して裁き直すときに使い回せる。
+pub fn judge_events(play: &Play, mut events: Vec<TimedEvent>) -> Result<Judged, String> {
     let scene = Scene {
         state: start(play)?,
         events: events.iter().map(|e| e.event.clone()).collect(),
@@ -50,8 +55,9 @@ pub fn start(play: &Play) -> Result<State, String> {
     if !positions.players.is_empty() || positions.ball.is_some() {
         return Err("プレーの state に、選手とボールの位置は書かない（足から出す）".to_string());
     }
-    for (who, body) in &play.people {
-        let points = on_floor(body, 0.0);
+    let floor = Floor::new(play);
+    for who in play.people.keys() {
+        let points = floor.feet(*who, 0.0);
         if !points.is_empty() {
             positions.players.insert(*who, points);
         }
@@ -62,8 +68,9 @@ pub fn start(play: &Play) -> Result<State, String> {
 /// 起きた順の出来事。止まった後のものも含む。
 pub fn events(play: &Play) -> Vec<TimedEvent> {
     let mut found: Vec<(f64, Event)> = Vec::new();
-    for (who, body) in &play.people {
-        steps(*who, body, play.duration, &mut found);
+    let floor = Floor::new(play);
+    for who in play.people.keys() {
+        floor.steps(*who, &mut found);
     }
     // 受ける前から持っている人は、プレーの始まりから数える。
     let mut held_since: BTreeMap<Person, f64> = BTreeMap::new();
@@ -87,7 +94,7 @@ pub fn events(play: &Play) -> Vec<TimedEvent> {
                     (Some(Again::OnWhistle), None) => continue,
                     (Some(Again::By(thrower)), None) if *by != thrower => continue,
                     (_, None) => {
-                        found.extend(places(play, at).into_iter().map(|e| (at, e)));
+                        found.extend(floor.places(at).map(|e| (at, e)));
                         false
                     }
                 };
@@ -97,11 +104,11 @@ pub fn events(play: &Play) -> Vec<TimedEvent> {
             }
             Kind::Whistle { .. } => {
                 whistled = Some(at);
-                found.extend(places(play, at).into_iter().map(|e| (at, e)));
+                found.extend(floor.places(at).map(|e| (at, e)));
                 found.push((at, Event::Whistle));
             }
             Kind::Catch { by, .. }
-                if touched && play.state.is_goalkeeper(*by) && in_own_area(play, *by, at) =>
+                if touched && play.state.is_goalkeeper(*by) && floor.in_own_area(*by, at) =>
             {
                 found.push((at, Event::GoalkeeperControls { by: *by }));
                 (stopped, whistled) = (Some(Again::AtOnce), None);
@@ -180,24 +187,81 @@ enum Again {
     By(Person),
 }
 
-/// 床に着いている足が、全部、自分のゴールエリアの中か。
-fn in_own_area(play: &Play, who: Person, at: f64) -> bool {
-    let own = play.state.positions.end(who.team);
-    let feet = on_floor(&play.people[&who], at);
-    feet.iter().all(|p| own.in_goal_area(*p))
+/// 時刻ごとの、足とボールの所。何度も聞くので、時刻によらないものは先に出しておく。
+struct Floor<'a> {
+    play: &'a Play,
+    /// 足ごとの、つま先とかかと。`Body::feet` と同じ順。
+    soles: BTreeMap<Person, Vec<[Point; 2]>>,
+    /// 作るのに時間がかかるので、要るときに 1 回だけ作る。
+    motion: OnceCell<Motion<'a>>,
 }
 
-/// スローのときの、全員の足とボールの所。止まった時に、位置は忘れられているため。
-fn places(play: &Play, at: f64) -> Vec<Event> {
-    let people = play.people.iter().map(|(who, body)| Event::Move {
-        by: *who,
-        to: on_floor(body, at),
-    });
-    let ball = Motion::new(play).at(at).ball;
-    let ball = ball.map(|[x, y, _]| Event::BallAt {
-        at: Point(millis(x), millis(y)),
-    });
-    people.chain(ball).collect()
+impl<'a> Floor<'a> {
+    fn new(play: &'a Play) -> Self {
+        let soles = play.people.iter().map(|(who, body)| {
+            let toes = body.feet.iter().map(|c| Point(c.toe[0], c.toe[1]));
+            let heels = heels(body).into_iter();
+            let heels = heels.map(|[x, y]| Point(millis(x), millis(y)));
+            (*who, toes.zip(heels).map(<[Point; 2]>::from).collect())
+        });
+        Floor {
+            play,
+            soles: soles.collect(),
+            motion: OnceCell::new(),
+        }
+    }
+
+    /// 着いている足の、つま先とかかと。
+    fn feet(&self, who: Person, at: f64) -> Vec<Point> {
+        let feet = self.play.people[&who].feet.iter().zip(&self.soles[&who]);
+        let down = feet.filter(|(c, _)| down(c, at));
+        down.flat_map(|(_, sole)| *sole).collect()
+    }
+
+    /// 床に着いている足が、全部、自分のゴールエリアの中か。
+    fn in_own_area(&self, who: Person, at: f64) -> bool {
+        let own = self.play.state.positions.end(who.team);
+        self.feet(who, at).iter().all(|p| own.in_goal_area(*p))
+    }
+
+    /// スローのときの、全員の足とボールの所。止まった時に、位置は忘れられているため。
+    fn places(&self, at: f64) -> impl Iterator<Item = Event> {
+        let people = self.play.people.keys().map(move |who| Event::Move {
+            by: *who,
+            to: self.feet(*who, at),
+        });
+        let motion = self.motion.get_or_init(|| Motion::new(self.play));
+        let ball = motion.ball_at(at).map(|[x, y, _]| Event::BallAt {
+            at: Point(millis(x), millis(y)),
+        });
+        people.chain(ball)
+    }
+
+    /// 足が着く・離れるたびに、着いている所を渡す。着いたなら、1 歩も渡す。
+    fn steps(&self, by: Person, found: &mut Vec<(f64, Event)>) {
+        let feet = &self.play.people[&by].feet;
+        let mut times: Vec<f64> = feet.iter().flat_map(|c| [c.down, c.up]).collect();
+        times.sort_by(f64::total_cmp);
+        times.dedup();
+        // 終わりの時刻に離れるのは、跳んだのではなく、データがそこで終わるから。
+        let end = self.play.duration;
+        for at in times.into_iter().filter(|t| *t > 0.0 && *t < end) {
+            let to = self.feet(by, at);
+            found.push((at, Event::Move { by, to }));
+            match feet.iter().filter(|c| c.down == at).count() {
+                0 => {}
+                1 => found.push((at, Event::Foot { by, dragged: false })),
+                // 両足が同時に着いたら、合わせて 1 歩（7:3）。
+                _ => found.push((
+                    at,
+                    Event::Land {
+                        by,
+                        feet: Feet::Both,
+                    },
+                )),
+            }
+        }
+    }
 }
 
 /// 出来事として渡す時刻。
@@ -215,44 +279,8 @@ fn happens(kind: &Kind) -> f64 {
     }
 }
 
-/// 足が着く・離れるたびに、着いている所を渡す。着いたなら、1 歩も渡す。
-fn steps(by: Person, body: &Body, end: f64, found: &mut Vec<(f64, Event)>) {
-    let mut times: Vec<f64> = body.feet.iter().flat_map(|c| [c.down, c.up]).collect();
-    times.sort_by(f64::total_cmp);
-    times.dedup();
-    // 終わりの時刻に離れるのは、跳んだのではなく、データがそこで終わるから。
-    for at in times.into_iter().filter(|t| *t > 0.0 && *t < end) {
-        let to = on_floor(body, at);
-        found.push((at, Event::Move { by, to }));
-        match body.feet.iter().filter(|c| c.down == at).count() {
-            0 => {}
-            1 => found.push((at, Event::Foot { by, dragged: false })),
-            // 両足が同時に着いたら、合わせて 1 歩（7:3）。
-            _ => found.push((
-                at,
-                Event::Land {
-                    by,
-                    feet: Feet::Both,
-                },
-            )),
-        }
-    }
-}
-
 fn down(c: &Contact, at: f64) -> bool {
     c.down <= at && at < c.up
-}
-
-/// 着いている足の、つま先とかかと。
-fn on_floor(body: &Body, at: f64) -> Vec<Point> {
-    body.feet
-        .iter()
-        .filter(|c| down(c, at))
-        .flat_map(|c| {
-            let [x, y] = heel(body, c);
-            [Point(c.toe[0], c.toe[1]), Point(millis(x), millis(y))]
-        })
-        .collect()
 }
 
 /// 計算で出した数の、小数の端数を落とす（mm とミリ秒まで）。
