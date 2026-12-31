@@ -152,27 +152,30 @@ fn a_button_works_from_the_frame_on_screen() {
 fn a_shot_can_be_aimed_while_the_ball_is_in_hand() {
     let asks = MOVES.map(|name| (name, move_by(name, Team::White)));
     for (name, ask) in asks.into_iter().chain([("必ず打つ", must_shoot())]) {
+        let mut stream = stream();
+        let before = stream.more(&[], 3.0).unwrap();
+        stream.back(60);
+        let first = stream.more(&[ask], PART).unwrap();
+        let mut frames = before.frames[..60].to_vec();
+        let mut shown = before.shown[..60].to_vec();
+        frames.extend(first.frames);
+        shown.extend(first.shown);
+        let start = loop {
+            let start = shown.iter().position(|now| now.aiming.is_some());
+            if let Some(start) = start
+                && shown.last().unwrap().aiming.is_none()
+            {
+                break start;
+            }
+            assert!(shown.len() as f64 / RATE < 90.0, "{name}: 狙えない");
+            let part = stream.more(&[], PART).unwrap();
+            frames.extend(part.frames);
+            shown.extend(part.shown);
+        };
         for n in 0.. {
-            let mut stream = stream();
-            let before = stream.more(&[], 3.0).unwrap();
-            stream.back(60);
-            let first = stream.more(std::slice::from_ref(&ask), PART).unwrap();
-            let mut frames = before.frames[..60].to_vec();
-            let mut shown = before.shown[..60].to_vec();
-            frames.extend(first.frames);
-            shown.extend(first.shown);
-            let from = loop {
-                let start = shown.iter().position(|now| now.aiming.is_some());
-                if let Some(start) = start
-                    && shown.last().unwrap().aiming.is_none()
-                {
-                    break start + n;
-                }
-                assert!(shown.len() as f64 / RATE < 90.0, "{name}: 狙えない");
-                let part = stream.more(&[], PART).unwrap();
-                frames.extend(part.frames);
-                shown.extend(part.shown);
-            };
+            let from = start + n;
+            let (mut stream, mut frames, mut shown) =
+                (stream.clone(), frames.clone(), shown.clone());
             if shown[from].aiming.is_none() {
                 assert!(n >= 8, "{name}: 選べるのが {n} コマしかない");
                 break;

@@ -2,7 +2,7 @@
 
 use handball4agents::play::{self, Play, Side};
 use handball4agents::play_scene::{self, Judged};
-use handball4agents::pose::{Motion, heel};
+use handball4agents::pose::{Motion, heels};
 use handball4agents::ruling::{Outcome, Ruling, Throw};
 use handball4agents::saving;
 use handball4agents::scene::{Event, Feet, Scene, Team};
@@ -344,8 +344,7 @@ fn heels_match_the_playback() {
 fn check_heels(play: &Play) {
     let motion = Motion::new(play);
     for (who, body) in &play.people {
-        for c in &body.feet {
-            let [x, y] = heel(body, c);
+        for (c, [x, y]) in body.feet.iter().zip(heels(body)) {
             // かかとを上げている間はずれるので、一番近いときで比べる。
             let gap = (0..10)
                 .map(|n| {

@@ -14,6 +14,7 @@ use handball4agents::steps::{Dots, Ending, Stop};
 use handball4agents::{formation, moves, play_scene, steps, touch};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 const DEFENSE: &str = include_str!("../formations/defense.json");
 const ATTACK: &str = include_str!("../formations/attack.json");
@@ -79,10 +80,19 @@ fn round_of(name: &str) -> Order {
     order(json!({"do": "move", "name": name, "back": true}))
 }
 
+/// パスを回している図。
+fn passing() -> Floor {
+    static PASSING: LazyLock<Floor> = LazyLock::new(|| {
+        let mut floor = floor();
+        floor.foresee(&Order::Circulate).unwrap();
+        floor
+    });
+    PASSING.clone()
+}
+
 /// 打つ人が狙う所と、キーパーが手を出す側を選んだ図。
 fn facing(aim: &str, guard: &str) -> Floor {
-    let mut floor = floor();
-    floor.foresee(&Order::Circulate).unwrap();
+    let mut floor = passing();
     face(&mut floor, aim, guard);
     floor
 }
@@ -95,10 +105,15 @@ fn face(floor: &mut Floor, aim: &str, guard: &str) {
 
 /// 跳んだ守りに当たった後が、ひととおり出る図と動き。キーパーには、止めないように、ほかの隅へ手を出させる。
 fn blockable(moves: &[moves::CastMove]) -> impl Iterator<Item = (Floor, &moves::CastMove, String)> {
-    circulating().flat_map(move |(mut warm, steps)| {
-        warm.foresee(&formation_of("attack", "2-4")).unwrap();
+    static ALL: LazyLock<Vec<(Floor, u8)>> = LazyLock::new(|| {
+        let lined = circulating().map(|(mut floor, steps, _)| {
+            floor.foresee(&formation_of("attack", "2-4")).unwrap();
+            (floor, steps)
+        });
+        lined.collect()
+    });
+    ALL.iter().flat_map(move |(warm, steps)| {
         moves.iter().flat_map(move |m| {
-            let warm = warm.clone();
             CORNERS.into_iter().map(move |aim| {
                 let mut floor = warm.clone();
                 let guard = if aim == "far_low" {
@@ -113,13 +128,25 @@ fn blockable(moves: &[moves::CastMove]) -> impl Iterator<Item = (Floor, &moves::
     })
 }
 
+/// `blockable` のうち、最初のシュートの後がスローインになるもの。
+static THROWN_IN: LazyLock<Vec<(Dots, String)>> = LazyLock::new(|| {
+    let (.., moves) = read();
+    let all = blockable(&moves).map(|(mut floor, m, how)| {
+        let dots = floor.foresee(&move_of(&m.name)).unwrap();
+        let at = format!("{}・{how}", dots.title);
+        (dots, at)
+    });
+    let thrown_in = |s: &steps::Shot| After::of(s) == After::ThrowIn;
+    all.filter(|(dots, _)| dots.shots.first().is_some_and(thrown_in))
+        .collect()
+});
+
 /// 人が 1 コマ（0.04 秒）で動ける長さ（m）。
 const ONE_FRAME: f64 = 0.4;
 
 #[test]
 fn moves_in_a_row_make_one_unbroken_run() {
-    let mut floor = floor();
-    floor.foresee(&Order::Circulate).unwrap();
+    let mut floor = passing();
     let lap = [
         formation_of("defense", "6-0"),
         order(json!({"do": "aim", "to": "near_high"})),
@@ -167,8 +194,9 @@ fn shown(dots: &Dots, at: &str) -> Play {
 /// つかんで止めたのは、罰則の要らない反則とする。フリースローで近い人は、自分のゴールエリアラインのすぐ外にいる（13:8）。
 fn sticks(dots: &Dots) -> (Play, Vec<TimedEvent>, Vec<Value>) {
     let mut play = shown(dots, &dots.title);
+    let events = play_scene::events(&play);
     loop {
-        let judged = play_scene::judge(&play).unwrap();
+        let judged = play_scene::judge_events(&play, events.clone()).unwrap();
         let outcome = serde_json::to_value(&judged.outcome).unwrap();
         if outcome["status"] == "decided" {
             let rulings = outcome["rulings"].as_array().unwrap().clone();
@@ -320,22 +348,24 @@ fn comes_back(dots: &Dots, at: &str) {
     assert!(back || long(dots) > 50.0, "{at}: {:.0} 秒", long(dots));
 }
 
-/// 守りの並び・歩数ごとに、パスを回している図。
-fn circulating() -> impl Iterator<Item = (Floor, u8)> {
-    circulating_on(floor())
+/// 守りの並び・歩数ごとに、パスを回している図。歩数と、守りの並びの名前を付ける。
+fn circulating() -> impl Iterator<Item = (Floor, u8, String)> {
+    static ALL: LazyLock<Vec<(Floor, u8, String)>> =
+        LazyLock::new(|| circulating_on(floor()).collect());
+    ALL.iter().cloned()
 }
 
-fn circulating_on(fresh: Floor) -> impl Iterator<Item = (Floor, u8)> {
+fn circulating_on(mut floor: Floor) -> impl Iterator<Item = (Floor, u8, String)> {
     let (defense, ..) = read();
     let names: Vec<_> = defense.formations.iter().map(|f| f.name.clone()).collect();
+    floor.foresee(&Order::Circulate).unwrap();
     names.into_iter().flat_map(move |name| {
-        let mut lined = fresh.clone();
-        lined.foresee(&Order::Circulate).unwrap();
+        let mut lined = floor.clone();
         lined.foresee(&formation_of("defense", &name)).unwrap();
         (0..=3).map(move |steps| {
             let mut floor = lined.clone();
             floor.foresee(&Order::Paces { steps }).unwrap();
-            (floor, steps)
+            (floor, steps, name.clone())
         })
     })
 }
@@ -344,7 +374,7 @@ fn circulating_on(fresh: Floor) -> impl Iterator<Item = (Floor, u8)> {
 fn circulation_becomes_sticks_and_is_legal() {
     let (_, attack, _) = read();
     for name in names(&attack) {
-        for (mut floor, _) in circulating() {
+        for (mut floor, ..) in circulating() {
             let dots = floor.foresee(&formation_of("attack", name)).unwrap();
             assert!(
                 dots.title.ends_with(&format!("対 {name}")),
@@ -364,7 +394,7 @@ fn circulation_becomes_sticks_and_is_legal() {
 fn every_move_goes_there_and_back() {
     let (.., moves) = read();
     for m in &moves {
-        for (mut floor, paces) in circulating() {
+        for (mut floor, paces, _) in circulating() {
             let aim = CORNERS[usize::from(paces)];
             floor
                 .order(&order(json!({"do": "aim", "to": aim})))
@@ -453,13 +483,14 @@ fn the_second_nearest_jumps_when_in_reach() {
     let short = MOVES.replace(r#""carry": 3, "shoot""#, r#""carry": 1, "shoot""#);
     let short = moves::cast_all(&moves::parse(&short).unwrap(), &attack).unwrap();
     let short = Floor::new(vec![defense, attack], short).unwrap();
-    let attacks = [("3-3", floor()), ("2-4", short)];
-    for (m, (attack, fresh)) in moves
-        .iter()
-        .flat_map(|m| attacks.iter().map(move |a| (m, a)))
-    {
-        for (mut floor, _) in circulating_on(fresh.clone()) {
+    for (attack, fresh) in [("3-3", floor()), ("2-4", short)] {
+        let lined = circulating_on(fresh).map(|(mut floor, ..)| {
             floor.foresee(&formation_of("attack", attack)).unwrap();
+            floor
+        });
+        let lined: Vec<_> = lined.collect();
+        for (m, warm) in moves.iter().flat_map(|m| lined.iter().map(move |l| (m, l))) {
+            let mut floor = warm.clone();
             let dots = floor.foresee(&move_of(&m.name)).unwrap();
             let Some(shot) = dots.shots.first() else {
                 continue;
@@ -514,12 +545,16 @@ fn a_shot_ends_where_the_ball_goes() {
     let (.., moves) = read();
     let mut blocked = 0;
     for formation in ["6-0", "5-1", "3-2-1"] {
-        for (m, aim, guard) in moves.iter().flat_map(|m| {
-            let aims = CORNERS.into_iter().chain(["wide"]);
-            aims.flat_map(move |aim| CORNERS.map(|guard| (m, aim, guard)))
-        }) {
+        let aims = CORNERS.into_iter().chain(["wide"]);
+        let lined = aims.flat_map(|aim| CORNERS.map(|guard| (aim, guard)));
+        let lined = lined.map(|(aim, guard)| {
             let mut floor = facing(aim, guard);
             floor.foresee(&formation_of("defense", formation)).unwrap();
+            (floor, aim, guard)
+        });
+        for ((warm, aim, guard), m) in lined.flat_map(|l| moves.iter().map(move |m| (l.clone(), m)))
+        {
+            let mut floor = warm;
             let dots = floor.foresee(&move_of(&m.name)).unwrap();
             let at = format!("{}・{aim} を {guard}", dots.title);
             // 何度もつかんで止められて、打てないまま切れることがある。
@@ -702,15 +737,9 @@ fn carried_inside(dots: &Dots, picked: &steps::Restart, at: &str) -> f64 {
 /// 離れるために、ゴールエリアへ入らない。
 #[test]
 fn a_throw_in_is_taken_from_the_line() {
-    let (.., moves) = read();
     let mut taken = [0; 2];
-    for (mut floor, m, how) in blockable(&moves) {
-        let dots = floor.foresee(&move_of(&m.name)).unwrap();
-        let shot = dots.shots.first();
-        let Some(shot) = shot.filter(|s| After::of(s) == After::ThrowIn) else {
-            continue;
-        };
-        let at = format!("{}・{how}", dots.title);
+    for (dots, at) in &*THROWN_IN {
+        let shot = &dots.shots[0];
         let end = shot.off.as_ref().unwrap().end.unwrap();
         let throw = dots.passes.iter().find(|p| p.release > shot.release);
         let throw = throw.unwrap();
@@ -739,16 +768,9 @@ fn a_throw_in_is_taken_from_the_line() {
 /// スローインを放すのが、両足が宙にある瞬間に当たっても、放すのを早めた先で、足が線の上にある。
 #[test]
 fn a_throw_in_from_a_step_still_has_a_foot_on_the_line() {
-    let (.., moves) = read();
     let mut early = 0;
-    for (mut floor, m, how) in blockable(&moves) {
-        let dots = floor.foresee(&move_of(&m.name)).unwrap();
-        let Some(shot) = dots.shots.first() else {
-            continue;
-        };
-        if After::of(shot) != After::ThrowIn {
-            continue;
-        }
+    for (dots, title) in &*THROWN_IN {
+        let shot = &dots.shots[0];
         let n = dots.passes.iter().position(|p| p.release > shot.release);
         let n = n.unwrap();
         for late in (0..8).map(|k| f64::from(k) * 0.02) {
@@ -769,7 +791,7 @@ fn a_throw_in_from_a_step_still_has_a_foot_on_the_line() {
             let feet = play.people[&by].feet.iter();
             let mut down = feet.filter(|c| c.down <= at && at < c.up);
             let on_line = down.any(|c| Point(c.toe[0], c.toe[1]).on_side_line());
-            assert!(on_line, "{}・{how}・{late:.2} 秒遅らせる", dots.title);
+            assert!(on_line, "{title}・{late:.2} 秒遅らせる");
         }
     }
     assert!(early > 0, "宙にある瞬間に当たらない");
@@ -1061,7 +1083,7 @@ fn hand_overs(floor: &mut Floor, name: &str) -> Option<Vec<(f64, Vec<String>)>> 
 fn defenders_stay_out_of_the_holder() {
     let (.., moves) = read();
     for m in &moves {
-        for (mut floor, _) in circulating() {
+        for (mut floor, ..) in circulating() {
             let dots = floor.foresee(&move_of(&m.name)).unwrap();
             let Some(shot) = dots.shots.first() else {
                 continue;
@@ -1147,8 +1169,7 @@ fn near_shot(floor: &Floor, name: &str, later: f64) -> Floor {
 #[test]
 fn the_latest_can_start_right_before_a_shot() {
     let (defense, _, moves) = read();
-    let mut warm = floor();
-    warm.foresee(&Order::Circulate).unwrap();
+    let warm = passing();
     for name in names(&defense) {
         let mut warm = warm.clone();
         warm.foresee(&formation_of("defense", name)).unwrap();
@@ -1172,8 +1193,7 @@ fn the_latest_can_start_right_before_a_shot() {
 /// 打つ直前に別の動きを選んでも、棒人形にできる。
 #[test]
 fn another_move_can_be_chosen_right_before_a_shot() {
-    let mut warm = floor();
-    warm.foresee(&Order::Circulate).unwrap();
+    let warm = passing();
     for name in ["すぐ打つ（センター）", "ユーゴ（右サイドに預ける）"] {
         let mut floor = near_shot(&warm, name, 0.0);
         for _ in 0..(1.1 / TICK) as u32 {
@@ -1186,8 +1206,7 @@ fn another_move_can_be_chosen_right_before_a_shot() {
 /// 守りを離し始めたら、次の動きを選んでも、打ってから始まる。
 #[test]
 fn a_move_chosen_while_shaking_waits_for_the_shot() {
-    let mut floor = floor();
-    floor.foresee(&Order::Circulate).unwrap();
+    let mut floor = passing();
     floor
         .foresee(&formation_of("defense", "マンツーマン"))
         .unwrap();
@@ -1298,8 +1317,7 @@ fn a_marked_shooter_shakes_off_the_marker() {
     let (.., moves) = read();
     let mut shots = 0;
     for m in moves.iter().filter(|m| m.steps.len() == 1) {
-        let mut floor = floor();
-        floor.foresee(&Order::Circulate).unwrap();
+        let mut floor = passing();
         floor
             .foresee(&formation_of("defense", "マンツーマン"))
             .unwrap();
@@ -1411,12 +1429,9 @@ fn a_shooter_waits_for_the_take_off_foot() {
     let (.., moves) = read();
     for name in ["6-0", "5-1", "3-2-1", "3-3", "マンツーマン"] {
         let mut jumped = 0;
-        for m in &moves {
-            for paces in 0..=3 {
-                let mut floor = floor();
-                floor.foresee(&Order::Circulate).unwrap();
-                floor.foresee(&formation_of("defense", name)).unwrap();
-                floor.foresee(&Order::Paces { steps: paces }).unwrap();
+        for (warm, paces, _) in circulating().filter(|(.., wall)| wall == name) {
+            for m in &moves {
+                let mut floor = warm.clone();
                 let dots = floor.foresee(&move_of(&m.name)).unwrap();
                 let at = format!("{}・{paces} 歩", dots.title);
                 let shot = dots.shots.first();
@@ -1498,8 +1513,7 @@ fn defenders_start_after_the_wind_up() {
 #[test]
 fn a_move_asked_for_during_another_is_not_lost() {
     for ticks in (0..300).step_by(10) {
-        let mut floor = floor();
-        floor.foresee(&Order::Circulate).unwrap();
+        let mut floor = passing();
         floor.order(&move_of("すぐ打つ（左バック）")).unwrap();
         for _ in 0..ticks {
             floor.step(TICK);
@@ -1532,8 +1546,7 @@ fn a_frame_of_no_time_changes_nothing() {
 fn a_shooter_whose_move_is_dropped_still_lets_go() {
     let drag = json!({"do": "drag", "side": "attack", "who": "PV", "to": [31.0, 8.0]});
     for ticks in (0..240).step_by(2) {
-        let mut floor = floor();
-        floor.foresee(&Order::Circulate).unwrap();
+        let mut floor = passing();
         floor.order(&move_of("すぐ打つ（左バック）")).unwrap();
         for _ in 0..ticks {
             floor.step(TICK);

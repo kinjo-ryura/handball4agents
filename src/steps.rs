@@ -1005,17 +1005,18 @@ impl Dots {
     /// 走る 1 歩の時間を少しずつ変えて足を合わせる。
     fn walk(&self, whose: Whose, path: &Path, body: &Turning) -> Vec<Step> {
         let who = whose.player();
-        let holds = self.holds();
+        let mut holds = self.holds();
+        holds.retain(|h| Some(h.by) == who);
+        // 競技が止まっている間は、何歩でも進める。
+        let live: Vec<Hold> = holds.iter().copied().filter(|h| !h.dead).collect();
         let mut tempos: Vec<f64> = Vec::new();
         for shot in self.shots_ahead(who) {
             let plant = shot.plant();
-            let hold = holds
-                .iter()
-                .find(|h| Some(h.by) == who && h.to == shot.release);
+            let hold = holds.iter().find(|h| h.to == shot.release);
             let since = hold.map_or(0.0, |h| h.from);
             let cost = |tempo: f64| {
                 let feet = &[&tempos[..], &[tempo]].concat();
-                let feet = self.steps(whose, path, body, feet);
+                let feet = self.steps(whose, path, body, &live, feet, false);
                 let i = feet.iter().position(|c| c.down == plant);
                 let i = i.expect("踏み切る足は、いつも着く");
                 let held = feet[..=i].iter().filter(|c| c.down > since).count();
@@ -1029,17 +1030,36 @@ impl Dots {
                     }
                     + if held > MOST_STEPS { 10.0 } else { 0.0 }
             };
-            let tries = (-20..=20).map(|n| 1.0 + 0.01 * f64::from(n));
-            let tries = tries.map(|tempo| (cost(tempo), tempo));
-            let best = tries.min_by(|a, b| a.0.total_cmp(&b.0));
-            tempos.push(best.expect("1 つは試している").1);
+            let mut tries: Vec<i32> = (-20..=20).collect();
+            tries.sort_by_key(|n| n.abs());
+            let mut best = (f64::MAX, f64::MAX);
+            for tempo in tries.into_iter().map(|n| 1.0 + 0.01 * f64::from(n)) {
+                // 変えた分だけで、これまでの一番を超えるなら、歩かせてみるまでもない。
+                if (tempo - 1.0).abs() > best.0 {
+                    continue;
+                }
+                let tried = (cost(tempo), tempo);
+                if tried < best {
+                    best = tried;
+                }
+            }
+            tempos.push(best.1);
         }
-        self.steps(whose, path, body, &tempos)
+        self.steps(whose, path, body, &live, &tempos, true)
     }
 
     /// 歩く間は交互に出し、止まっている間は、ずれが大きくなったら踏み直す。
     /// `tempos` は、その人のシュートごとの、打つまでの 1 歩の時間に掛ける数。書いた数のシュートまでを合わせる。
-    fn steps(&self, whose: Whose, path: &Path, body: &Turning, tempos: &[f64]) -> Vec<Step> {
+    /// `holds` は、その人が持っていて、歩数を数える間。`to_end` なら終わりまで、でなければ、最後に合わせたシュートを打つまで。
+    fn steps(
+        &self,
+        whose: Whose,
+        path: &Path,
+        body: &Turning,
+        holds: &[Hold],
+        tempos: &[f64],
+        to_end: bool,
+    ) -> Vec<Step> {
         let who = whose.player();
         let end = self.end() + AFTER;
         let shown = self.shown();
@@ -1061,9 +1081,6 @@ impl Dots {
                 })
                 .to_vec()
         });
-        // 競技が止まっている間は、何歩でも進める。
-        let mut holds = self.holds();
-        holds.retain(|h| Some(h.by) == who && !h.dead);
         let pace = |t: f64| length(path.velocity(t));
         // t に着いた足の、次の足が着くまで。横へは速さによらず細かく踏み、後ろへはその間を取る。
         let long = |t: f64, shoots: bool| {
@@ -1088,7 +1105,7 @@ impl Dots {
         let mut block = blocks.next();
         let mut shots = self.shots_ahead(who).zip(tempos);
         let mut shot = shots.next();
-        while next < end {
+        while next < end && (to_end || shot.is_some()) {
             let last = done[done.len() - 1];
             let standing = [Side::Left, Side::Right].map(|side| {
                 let i = done.iter().rposition(|c| c.foot == side);
@@ -1238,11 +1255,8 @@ impl Dots {
                 1 - other
             });
             let used_up = holds.iter().any(|h| {
-                let since = done
-                    .iter()
-                    .filter(|c| h.from < c.down && c.down <= next)
-                    .count();
-                h.from < next && next <= h.to && since >= MOST_STEPS
+                let since = done.iter().filter(|c| h.from < c.down && c.down <= next);
+                h.from < next && next <= h.to && since.count() >= MOST_STEPS
             });
             if aloft.is_none() && (used_up || !(walking || off[foot] > 1.0)) {
                 next += TICK;
@@ -1394,14 +1408,13 @@ impl Path {
     fn at(&self, t: f64) -> Point {
         let p = &self.points;
         let x = t / self.every;
-        let i = (x.floor().max(0.0) as usize).min(p.len() - 2);
-        let s = x - i as f64;
-        // 端の 1 コマのぶれを延ばさないよう、始まる前は少し長く見た速さで延ばす。
-        let few = ((0.1 / self.every).round() as usize).clamp(1, p.len() - 1);
         let (from, to, s) = if x < 0.0 {
+            // 端の 1 コマのぶれを延ばさないよう、始まる前は少し長く見た速さで延ばす。
+            let few = ((0.1 / self.every).round() as usize).clamp(1, p.len() - 1);
             (p[0], p[few], x / few as f64)
         } else {
-            (p[i], p[i + 1], s.min(1.0))
+            let i = (x.floor() as usize).min(p.len() - 2);
+            (p[i], p[i + 1], (x - i as f64).min(1.0))
         };
         std::array::from_fn(|k| from[k] + s * (to[k] - from[k]))
     }
@@ -1466,6 +1479,7 @@ impl Turning {
             })
             .collect();
         let ticks = ((dots.end() + BEFORE + 1.0) / TICK).ceil() as usize;
+        let (holds, turns) = (dots.holds(), dots.turns());
         let (mut chest, mut hips, mut toes) = (Vec::new(), Vec::new(), Vec::new());
         let diving = |t: f64| {
             let saves = dots.saves_by(who);
@@ -1484,23 +1498,30 @@ impl Turning {
                 continue;
             }
             let here = path.at(t);
+            let attacking = dots.attacking(&turns, t);
             let (front, look) = match who {
                 Some(who) => {
-                    let front = dots.front(who, t, here);
-                    (front, dots.look(who, t, front, paths))
+                    let front = dots.front(who, attacking, here);
+                    (front, dots.look(who, t, front, paths, &holds))
                 }
-                None => dots.watch(t, here, paths),
+                None => dots.watch(t, attacking, here, paths),
             };
             let v = path.pace(t);
-            let most = 180.0 + smooth(length(v) / 2.0) * (RUNNING_LOOK - 180.0);
+            let fast = length(v);
+            let most = 180.0 + smooth(fast / 2.0) * (RUNNING_LOOK - 180.0);
             let look = look.clamp(-most, most);
             let sign = signs.iter().find(|(from, to, _)| *from < t && t < *to);
             let look = sign.map_or(look, |(.., chest)| wrap(chest - front));
             // 1、2 歩だけ動くときは、体を回さない。
             let turn = wrap(towards([0.0; 2], v) - front - look);
             let run = look + turn;
+            let running = along(&TURNED_TO_RUN, fast);
             // 後ろへは、全力で走り出すのでなければ、前を向いたまま下がる。
-            let back = smooth((turn.abs() - 90.0) / 40.0) * (1.0 - smooth(path.coming(t) - 3.0));
+            let back = if running > 0.0 && turn.abs() > 90.0 {
+                smooth((turn.abs() - 90.0) / 40.0) * (1.0 - smooth(path.coming(t) - 3.0))
+            } else {
+                0.0
+            };
             // 投げる間と、審判が腕で指す間は、走っていても、胸だけはその方を向く。
             let aiming = dots
                 .passes
@@ -1510,7 +1531,7 @@ impl Turning {
                 .chain(dots.shots_by(who).map(|s| s.release))
                 .any(|release| release - 0.35 < t && t < release + 0.1)
                 || sign.is_some();
-            let on = along(&TURNED_TO_RUN, length(v)) * (1.0 - back);
+            let on = running * (1.0 - back);
             let twisted = if aiming { 0.0 } else { on };
             let stand = (1.0 - TOES_TO_GOAL) * look;
             for (track, still, on) in [
@@ -1593,9 +1614,9 @@ fn over_shoulder(deg: f64, side: f64) -> f64 {
 impl Dots {
     /// 正面。攻めなら攻めるゴールの方、守りなら守るゴールの逆。
     /// 向きは、正面から何度かで足し引きするので、背中の側を回らない。
-    fn front(&self, who: Person, t: f64, here: Point) -> f64 {
+    fn front(&self, who: Person, attacking: Team, here: Point) -> f64 {
         // キーパーは守るゴールに近すぎて、その逆が正面にならない。
-        if who.team == self.attacking(t) || who.id == KEEPER {
+        if who.team == attacking || who.id == KEEPER {
             towards(here, self.goal_of(who.team))
         } else {
             towards(here, self.goal_of(who.team.other())) + 180.0
@@ -1603,8 +1624,14 @@ impl Dots {
     }
 
     /// 審判の正面と、そこから何度かで、見る方。攻めているゴールの前を正面にして、いつもボールを見る。
-    fn watch(&self, t: f64, here: Point, paths: &BTreeMap<Person, Path>) -> (f64, f64) {
-        let [x, y] = self.goal_of(self.attacking(t));
+    fn watch(
+        &self,
+        t: f64,
+        attacking: Team,
+        here: Point,
+        paths: &BTreeMap<Person, Path>,
+    ) -> (f64, f64) {
+        let [x, y] = self.goal_of(attacking);
         let front = towards(here, [x + WATCHED.copysign(LENGTH / 2.0 - x), y]);
         let to = |point: Point| wrap(towards(here, point) - front);
         // 真後ろのものは、コートの内側の肩から見る。
@@ -1621,7 +1648,7 @@ impl Dots {
         here: Point,
         paths: &BTreeMap<Person, Path>,
     ) -> f64 {
-        let (front, look) = self.watch(t, here, paths);
+        let (front, look) = self.watch(t, self.attacking(&self.turns(), t), here, paths);
         let inside = wrap(towards(here, [here[0], WIDTH / 2.0]) - way);
         way + over_shoulder(wrap(front + look - way), inside).clamp(-most, most)
     }
@@ -1688,10 +1715,10 @@ impl Dots {
         all.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(n, _)| n)
     }
 
-    /// `t` に攻めているチーム。
-    fn attacking(&self, t: f64) -> Team {
-        let turns = self.turns().into_iter().filter(|turn| t >= *turn).count();
-        if turns.is_multiple_of(2) {
+    /// `t` に攻めているチーム。`turns` は、攻守が入れ替わった時刻。
+    fn attacking(&self, turns: &[f64], t: f64) -> Team {
+        let turned = turns.iter().filter(|turn| t >= **turn).count();
+        if turned.is_multiple_of(2) {
             self.attack
         } else {
             self.attack.other()
@@ -1709,11 +1736,17 @@ impl Dots {
     }
 
     /// 見る方。正面（front）から何度か。
-    fn look(&self, who: Person, t: f64, front: f64, paths: &BTreeMap<Person, Path>) -> f64 {
+    fn look(
+        &self,
+        who: Person,
+        t: f64,
+        front: f64,
+        paths: &BTreeMap<Person, Path>,
+        holds: &[Hold],
+    ) -> f64 {
         let here = paths[&who].at(t);
         let to = |point: Point| wrap(towards(here, point) - front);
         let person = |p: Person| to(paths[&p].at(t));
-        let holds = self.holds();
         let mine = holds.iter().find(|h| h.by == who && t < h.to);
         // 次に出す相手は、投げ始めるまでに回りきれるように選ぶ。長く持つなら、選ぶまでは正面を見る。
         let next =
@@ -1728,20 +1761,25 @@ impl Dots {
         let over = |deg: f64| over_shoulder(deg, soon);
         // 持つ人は、出した人（拾ったなら、手が届く前にボールの見えていた方）から、次に出す相手へ回る。次が無ければ、正面へ。
         if let Some(h) = mine {
-            let (was, from) = match h.passer {
-                Some(by) => (person(by), h.from + TURN_FROM),
-                None if self.fouls.iter().any(|f| f.on == who && f.at == h.from) => (0.0, h.from),
-                None if h.from > 0.0 => {
+            let fouled = self.fouls.iter().any(|f| f.on == who && f.at == h.from);
+            let from = match h.passer {
+                Some(_) => h.from + TURN_FROM,
+                None if fouled || h.from > 0.0 => h.from,
+                None => return aim,
+            };
+            let was = || match h.passer {
+                Some(by) => person(by),
+                None if fouled => 0.0,
+                None => {
                     let before = h.from - SEEN_COMING;
                     let ball = self.scoop(who, h.from, paths);
                     let ball = ball.or_else(|| self.ball(before, paths));
                     let seen = |ball| wrap(towards(paths[&who].at(before), ball) - front);
-                    (ball.map_or(0.0, seen), h.from)
+                    ball.map_or(0.0, seen)
                 }
-                None => return aim,
             };
             if t >= from {
-                let was = over(was);
+                let was = over(was());
                 return was + smooth((t - from) / TURN_TIME) * (aim - was);
             }
         }

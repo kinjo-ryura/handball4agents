@@ -19,3 +19,5 @@ serde_json = "1"
 # 最適化しないと、点の動きのテスト（tests/dots.rs）が何分もかかる。
 [profile.dev]
 opt-level = 1
+# 組み立てを速くするため。落ちた所の行番号は出る。
+debug = "line-tables-only"

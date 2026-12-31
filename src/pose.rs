@@ -887,10 +887,14 @@ fn toe_deg(facing: &Track, c: &Contact) -> f64 {
     c.deg.unwrap_or_else(|| facing.at(c.down)[0])
 }
 
-/// 着いている足の、かかとの所。
-pub fn heel(body: &Body, c: &Contact) -> [f64; 2] {
-    let d = heading(toe_deg(&facing(body), c));
-    [c.toe[0] - d[0] * FOOT_LENGTH, c.toe[1] - d[1] * FOOT_LENGTH]
+/// 着いている足ごとの、かかとの所。`Body::feet` と同じ順。
+pub fn heels(body: &Body) -> Vec<[f64; 2]> {
+    let facing = facing(body);
+    let heel = |c: &Contact| {
+        let d = heading(toe_deg(&facing, c));
+        [c.toe[0] - d[0] * FOOT_LENGTH, c.toe[1] - d[1] * FOOT_LENGTH]
+    };
+    body.feet.iter().map(heel).collect()
 }
 
 /// 人とボールのおおよその所。体の形を決める前に、ボールまでの長さを知るために使う。

@@ -211,10 +211,14 @@ pub const GUARD: f64 = 1.0;
 pub fn guard_spot(rival: Point, depth: f64) -> Point {
     let [x, y] = rival;
     let far = length(rival);
-    // 線の上で、ゴールからの距離が d になる所（0 がゴールの中央、1 が相手）。
-    let reach = |d: f64| {
+    // 線の上で、ゴールからの距離が d になる所（0 がゴールの中央、1 が相手）を、low と high の間に狭めていく。
+    // 比べる相手を越えないと分かったら（`known`）、そこで止める。
+    let reach = |d: f64, known: &dyn Fn(f64, f64) -> bool| {
         let (mut low, mut high) = (0.0, 1.0);
         for _ in 0..25 {
+            if known(low, high) {
+                break;
+            }
             let mid = (low + high) / 2.0;
             if out([x * mid, y * mid]) < d {
                 low = mid;
@@ -224,7 +228,9 @@ pub fn guard_spot(rival: Point, depth: f64) -> Point {
         }
         high
     };
-    let s = (1.0 - GUARD / far).max(reach(GOAL_AREA)).min(reach(depth));
+    let s = 1.0 - GUARD / far;
+    let s = s.max(reach(GOAL_AREA, &|_, high| high <= s));
+    let s = s.min(reach(depth, &|low, _| low >= s));
     let back = (1.0 - s) * far;
     let round = (GUARD * GUARD - back * back).max(0.0).sqrt();
     let aside = if x < 0.0 { -round } else { round };
