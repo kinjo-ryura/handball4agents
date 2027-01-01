@@ -19,15 +19,15 @@ use crate::saving::{self, Form};
 use crate::scene::{Person, Phase, Team};
 
 // 身長に対する比。
-const THIGH: f64 = 0.245;
-const SHANK: f64 = 0.246;
-const TRUNK: f64 = 0.288;
-const HEAD: f64 = 0.115;
-const HALF_HIPS: f64 = 0.05;
-const HALF_SHOULDERS: f64 = 0.11;
-const UPPER_ARM: f64 = 0.186;
+pub(crate) const THIGH: f64 = 0.245;
+pub(crate) const SHANK: f64 = 0.246;
+pub(crate) const TRUNK: f64 = 0.288;
+pub(crate) const HEAD: f64 = 0.115;
+pub(crate) const HALF_HIPS: f64 = 0.05;
+pub(crate) const HALF_SHOULDERS: f64 = 0.11;
+pub(crate) const UPPER_ARM: f64 = 0.186;
 /// 肘から、握ったボールの中心まで。
-const FOREARM: f64 = 0.216;
+pub(crate) const FOREARM: f64 = 0.216;
 const ARM: f64 = UPPER_ARM + FOREARM;
 /// 腕を伸ばして、手が届く長さ。
 const REACHING_ARM: f64 = 0.98 * ARM;
@@ -36,8 +36,8 @@ const REACHING_ARM: f64 = 0.98 * ARM;
 const ELBOW_SIDE: Point3 = [-0.4, 0.5, -1.0];
 /// 手が、動作の無い間の形から動作へ移る長さと、戻る長さ（秒）。
 const FADE: f64 = 0.3;
-const ANKLE_HEIGHT: f64 = 0.07;
-const TOE_TO_ANKLE: f64 = 0.22;
+pub(crate) const ANKLE_HEIGHT: f64 = 0.07;
+pub(crate) const TOE_TO_ANKLE: f64 = 0.22;
 /// かかとから着いた足の裏が、床に着き切るまで（秒。仮の値）。
 const ROLL: f64 = 0.08;
 
@@ -344,7 +344,7 @@ struct Stance {
 
 /// 動作の無い間の姿。手は、使う時が近いほど上げておく。手の値は、肩から見た（前、外、上。腕の長さに対する比）。
 /// 前傾はラジアン。
-mod waiting {
+pub(crate) mod waiting {
     use super::{Point3, Stance};
 
     /// 床に立つ腰の高さ（身長に対する比）。
@@ -360,7 +360,7 @@ mod waiting {
         (0.5, [0.44, 0.07, -0.50]),
         (0.3, [0.65, -0.04, 0.10]),
     ];
-    pub const GUARDING: Stance = Stance {
+    pub(super) const GUARDING: Stance = Stance {
         within: [4.5, 6.0],
         only_still: false,
         hips: HIPS,
@@ -373,7 +373,7 @@ mod waiting {
 }
 
 /// 歩くか走る人の腰と腕。長さは身長に対する比、角度は度。
-mod going {
+pub(crate) mod going {
     use super::Point3;
 
     /// 歩く腰の上下の幅。速さ（m/秒）に比例する（実測）。
@@ -1116,7 +1116,7 @@ impl Stride {
 
 /// 足が着く時に、股関節から足首までを伸ばせる長さと、そのときに落とせる腰の高さ（身長に対する比）。
 const REACHING: f64 = 0.99 * (THIGH + SHANK);
-const LOWEST: f64 = 0.42;
+pub(crate) const LOWEST: f64 = 0.42;
 
 /// ある時刻の腰の真ん中と、骨盤の向き。
 struct Seat {
@@ -3013,7 +3013,7 @@ impl Figure {
     }
 }
 
-fn fast(velocity: Point3) -> f64 {
+pub(crate) fn fast(velocity: Point3) -> f64 {
     let [walk, run] = waiting::RUN;
     smooth((length(velocity) - walk) / (run - walk))
 }
@@ -3048,7 +3048,7 @@ fn leg_length(bend: f64) -> f64 {
 }
 
 /// 腿の、真下から前への角度と、膝の曲がり（度）から、股関節から見た足首（前、右、上。身長に対する比）を出す。
-fn leg_shape(thigh: f64, knee: f64) -> Point3 {
+pub(crate) fn leg_shape(thigh: f64, knee: f64) -> Point3 {
     let (hs, hc) = thigh.to_radians().sin_cos();
     let (ks, kc) = (thigh - knee).to_radians().sin_cos();
     [THIGH * hs + SHANK * ks, 0.0, -THIGH * hc - SHANK * kc]
@@ -3067,7 +3067,7 @@ fn ankle_on(c: &Contact, way: Point3, pitch: f64) -> Point3 {
 }
 
 /// 足首から `forward` だけ前の足の裏を床に着けて、かかとを `pitch` だけ上げたときの、その点から見た足首（前、上）。
-fn ankle_from(forward: f64, pitch: f64) -> [f64; 2] {
+pub(crate) fn ankle_from(forward: f64, pitch: f64) -> [f64; 2] {
     let (s, k) = pitch.sin_cos();
     [
         ANKLE_HEIGHT * s - forward * k,
@@ -3129,7 +3129,7 @@ fn blend(rest: Point3, tracks: &[Track], t: f64) -> Point3 {
 }
 
 /// 骨 2 本の間の関節（膝・肘）。bend の側へ曲げる。
-fn bent(from: Point3, to: Point3, upper: f64, lower: f64, bend: Point3) -> Point3 {
+pub(crate) fn bent(from: Point3, to: Point3, upper: f64, lower: f64, bend: Point3) -> Point3 {
     let gap = sub(to, from);
     let d = length(gap).clamp((upper - lower).abs() + 1e-6, upper + lower);
     let way = unit(gap);
@@ -3193,11 +3193,11 @@ fn side_of(deg: f64, v: Point3) -> Side {
 }
 
 /// −180〜180 度。
-fn wrap(deg: f64) -> f64 {
+pub(crate) fn wrap(deg: f64) -> f64 {
     (deg + 540.0).rem_euclid(360.0) - 180.0
 }
 
-fn smooth(x: f64) -> f64 {
+pub(crate) fn smooth(x: f64) -> f64 {
     let x = x.clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
 }
@@ -3206,7 +3206,7 @@ pub(crate) fn add(a: Point3, b: Point3) -> Point3 {
     std::array::from_fn(|i| a[i] + b[i])
 }
 
-fn sub(a: Point3, b: Point3) -> Point3 {
+pub(crate) fn sub(a: Point3, b: Point3) -> Point3 {
     std::array::from_fn(|i| a[i] - b[i])
 }
 
@@ -3214,15 +3214,15 @@ pub(crate) fn scale(a: Point3, k: f64) -> Point3 {
     a.map(|x| x * k)
 }
 
-fn dot(a: Point3, b: Point3) -> f64 {
+pub(crate) fn dot(a: Point3, b: Point3) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-fn length(a: Point3) -> f64 {
+pub(crate) fn length(a: Point3) -> f64 {
     dot(a, a).sqrt()
 }
 
-fn unit(a: Point3) -> Point3 {
+pub(crate) fn unit(a: Point3) -> Point3 {
     let l = length(a);
     if l < 1e-9 {
         [0.0; 3]
@@ -3231,6 +3231,6 @@ fn unit(a: Point3) -> Point3 {
     }
 }
 
-fn lerp(a: Point3, b: Point3, s: f64) -> Point3 {
+pub(crate) fn lerp(a: Point3, b: Point3, s: f64) -> Point3 {
     add(scale(a, 1.0 - s), scale(b, s))
 }
