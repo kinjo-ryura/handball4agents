@@ -5,6 +5,7 @@
 
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::iter::successors;
 
 use crate::catch_net;
 use crate::court::End;
@@ -28,6 +29,8 @@ const UPPER_ARM: f64 = 0.186;
 /// 肘から、握ったボールの中心まで。
 const FOREARM: f64 = 0.216;
 const ARM: f64 = UPPER_ARM + FOREARM;
+/// 腕を伸ばして、手が届く長さ。
+const REACHING_ARM: f64 = 0.98 * ARM;
 
 /// ふだんの肘の側（前、外、上）。
 const ELBOW_SIDE: Point3 = [-0.4, 0.5, -1.0];
@@ -816,6 +819,22 @@ struct Saving {
 impl Saving {
     fn form(&self) -> &'static Form {
         Form::of(self.point)
+    }
+
+    /// `side` へ手を出す人の、胴の傾き（前、右）。
+    fn lean(&self, side: Side) -> Point3 {
+        let [forward, aside] = self.form().lean;
+        [forward, side.sign() * aside, 0.0]
+    }
+
+    /// 踏み出した足が着く時刻。
+    fn landed(&self) -> f64 {
+        self.step.unwrap_or(self.reach)
+    }
+
+    /// 腰が沈み切る時刻。
+    fn sunk(&self) -> f64 {
+        (self.landed() + 0.2).min(self.hold())
     }
 
     /// 止めた形を解き始める時刻。
@@ -1746,15 +1765,17 @@ impl Figure {
                 until,
             })
         });
-        let saved = self.saving.iter().filter_map(|s| {
-            Some(Taken {
+        let saved = self.saving.iter().map(|s| {
+            let hips = self.floor.at(s.start);
+            let (_, glide) = self.lunges(s, hips);
+            Taken {
                 from: Passing {
                     at: s.start,
-                    hips: self.stood(s.start)?,
-                    velocity: [0.0; 3],
+                    hips,
+                    velocity: scale(glide, s.form().gliding(0.0)),
                 },
                 until: s.hold() + s.form().rise,
-            })
+            }
         });
         jumps.chain(braked).chain(saved).collect()
     }
@@ -1958,30 +1979,19 @@ impl Figure {
         }
     }
 
-    /// 時刻 `t` までに着いた両足の、真ん中。
-    fn stood(&self, t: f64) -> Option<Point3> {
-        let [left, right] = SIDES.map(|side| {
-            let mut stood = self.feet.iter();
-            stood.rfind(|c| c.foot == side && c.down <= t)
-        });
-        Some(self.between(&[left?, right?]))
-    }
-
-    /// 両足の真ん中から、踏み出した足が着く所の手前へ腰を移す。放す前はほとんど動かない。
+    /// 今いる所から、踏み出した足が着く所の手前へ腰を移す。放す前はほとんど動かない。
     fn shift_to_save(&self, s: &Saving, floor: &mut Track, level: &mut Track) {
         let h = self.height;
-        let Some(from) = self.stood(s.start) else {
-            return;
-        };
+        let from = self.floor.at(s.start);
         let form = s.form();
-        let step = self.feet.iter().find(|c| s.step == Some(c.down));
-        let rest = step.map_or(from, |c| {
-            let (chest, side) = (self.chest(s.reach), c.foot.sign());
-            let foot = side * turn_back(chest, sub(self.middle(c), from))[1];
-            add(from, turn(chest, [0.0, side * form.shifted(foot), 0.0]))
-        });
-        let to = lerp(from, rest, form.moved(saving::REACH));
-        let way = unit(sub(to, from));
+        let (aside, glide) = self.lunges(s, from);
+        let gone = |after: f64, moved: Point3| {
+            let on = scale(glide, form.glided(after));
+            add(from, add(moved, on))
+        };
+        let rest = add(from, add(aside, glide));
+        let to = gone(saving::REACH, scale(aside, form.moved(saving::REACH)));
+        let way = unit(aside);
         let end = s.hold();
         // 立ったら、足の所から出した腰へ戻る。
         let back = end + form.rise;
@@ -1990,24 +2000,58 @@ impl Figure {
         }
         for (after, moved, speed) in keeping::SHIFT {
             if s.start + after < s.reach - 0.05 {
-                let p = add(from, scale(way, *moved));
-                floor.push_moving(s.start + after, p, scale(way, *speed));
+                let p = gone(*after, scale(way, *moved));
+                let on = scale(glide, form.gliding(*after));
+                floor.push_moving(s.start + after, p, add(scale(way, *speed), on));
             }
         }
-        let landed = s.step.unwrap_or(s.reach);
-        if landed > s.reach {
+        if s.landed() > s.reach {
             floor.push(s.reach, to);
         }
-        floor.push_moving(landed, rest, [0.0; 3]);
+        floor.push_moving(s.landed(), rest, [0.0; 3]);
         floor.push(end, rest);
-        let [low, sunk] = form.hips.map(|hips| [hips * h, 0.0, 0.0]);
+        let up = self.stretch(s, to);
+        let [low, sunk] = form.hips.map(|hips| [hips * h + up, 0.0, 0.0]);
         floor.push(back, self.floor.at(back));
         let stands = [waiting::HIPS * h, 1.0, 0.0];
         level.push(s.start, stands);
         level.push(back, stands);
         level.push(s.reach, low);
-        level.push((landed + 0.2).min(end), sunk);
+        level.push(s.sunk(), sunk);
         level.push(end, sunk);
+    }
+
+    /// 胴を傾けても手が届かない高い球へ、脚を伸ばして腰を上げる分（m）。立った高さより上へは伸ばさない。
+    fn stretch(&self, s: &Saving, [x, y, _]: Point3) -> f64 {
+        let (h, chest) = (self.height, self.chest(s.reach));
+        let low = s.form().hips[0] * h;
+        if s.point[2] < low + TRUNK * h {
+            return 0.0;
+        }
+        let side = side_of(chest, sub(s.point, [x, y, 0.0]));
+        let bending = self.bending(side, [x, y, low], chest, s.lean(side), s.point);
+        let short = bending.filter_map(|(_, [x, y, z])| {
+            let left = (REACHING_ARM * h).powi(2) - x * x - y * y;
+            (left >= 0.0).then(|| z - left.sqrt())
+        });
+        // ちょうどの高さだと、計算の丸めで、傾けても届かないことになる。
+        let short = short.fold(f64::MAX, f64::min) + 1e-6;
+        short.clamp(0.0, waiting::HIPS * h - low)
+    }
+
+    /// `from` から止めに行く人の腰が、横へ動く分と、それまでの勢いで前へ進む分。どちらも、踏み出した足が着く所から決まる。
+    fn lunges(&self, s: &Saving, from: Point3) -> (Point3, Point3) {
+        let Some(c) = self.feet.iter().find(|c| s.step == Some(c.down)) else {
+            return ([0.0; 3], [0.0; 3]);
+        };
+        let (form, chest, side) = (s.form(), self.chest(s.reach), c.foot.sign());
+        let [front, aside, _] = turn_back(chest, sub(self.middle(c), from));
+        let aside = side * form.shifted(side * aside);
+        let glide = (front - form.out[0]).max(0.0);
+        (
+            turn(chest, [0.0, aside, 0.0]),
+            turn(chest, [glide, 0.0, 0.0]),
+        )
     }
 
     fn velocity(&self, t: f64) -> Point3 {
@@ -2137,16 +2181,33 @@ impl Figure {
 
     /// 手が目標に届くまで、胴を目標の方へ傾ける。
     fn reach(&self, side: Side, t: f64, from: Point3, target: Point3) -> Point3 {
-        let mut tilt = from;
-        for _ in 0..60 {
-            let gap = sub(target, self.shoulder(side, t, tilt));
-            if length(gap) <= 0.98 * ARM * self.height {
-                break;
-            }
-            let local = turn_back(self.chest(t), [gap[0], gap[1], 0.0]);
-            tilt = add(tilt, scale(unit(local), 0.01));
-        }
-        tilt
+        let mut last = from;
+        let mut bending = self.bending(side, self.hips(t), self.chest(t), from, target);
+        let reached = bending.find(|(tilt, gap)| {
+            last = *tilt;
+            length(*gap) <= REACHING_ARM * self.height
+        });
+        reached.map_or(last, |(tilt, _)| tilt)
+    }
+
+    /// 腰が `hips` にある人が、胴を `from` から `target` の方へ傾けていくときの、傾きと、肩から `target` まで。
+    fn bending(
+        &self,
+        side: Side,
+        hips: Point3,
+        chest: f64,
+        from: Point3,
+        target: Point3,
+    ) -> impl Iterator<Item = (Point3, Point3)> {
+        let bent = move |tilt: Point3| {
+            let shoulder = self.shoulder_on(side, self.neck(hips, chest, tilt), chest, tilt);
+            (tilt, sub(target, shoulder))
+        };
+        let more = move |(tilt, gap): &(Point3, Point3)| {
+            let local = turn_back(chest, [gap[0], gap[1], 0.0]);
+            Some(bent(add(*tilt, scale(unit(local), 0.01))))
+        };
+        successors(Some(bent(from)), more).take(61)
     }
 
     /// `upright` は、立ったまま受ける時刻と、ボールの所。
@@ -2198,9 +2259,7 @@ impl Figure {
         }
         for s in &self.saving {
             let side = self.near_hand(s.reach, s.point);
-            let [forward, aside] = s.form().lean;
-            let lean = [forward, side.sign() * aside, 0.0];
-            let bent = self.reach(side, s.reach, lean, s.point);
+            let bent = self.reach(side, s.reach, s.lean(side), s.point);
             tilt.push(s.start + keeping::TRUNK_FROM * (s.reach - s.start), ready);
             tilt.push(s.reach, bent);
             tilt.push(s.hold(), bent);
@@ -2250,7 +2309,7 @@ impl Figure {
             bend(*at, bent);
             // 肩がボールの真上に来ても届かなければ、届くまで腰を落とす。
             let gap = sub(*point, self.shoulder(side, *at, bent));
-            let arm = 0.98 * ARM * self.height;
+            let arm = REACHING_ARM * self.height;
             let down = (arm * arm - gap[0].powi(2) - gap[1].powi(2)).max(0.0);
             let short = -gap[2] - down.sqrt();
             for k in self.level.0.iter_mut().filter(|k| k.at == *at) {
@@ -2262,12 +2321,7 @@ impl Figure {
     }
 
     fn near_hand(&self, t: f64, target: Point3) -> Side {
-        let local = turn_back(self.chest(t), sub(target, self.hips(t)));
-        if local[1] < 0.0 {
-            Side::Left
-        } else {
-            Side::Right
-        }
+        side_of(self.chest(t), sub(target, self.hips(t)))
     }
 
     fn seat(&self, t: f64) -> Seat {
@@ -2764,14 +2818,16 @@ impl Figure {
                     // 手は、放す頃に出始める。
                     let from = s.start + keeping::HAND_FROM * (s.reach - s.start);
                     let back = s.back();
-                    for (side, point) in [(near, s.point), (near.other(), far)] {
-                        let to = self.hand_at(side, s.reach, point);
-                        arms[index(side)].extend([
-                            (from, self.rest(side, from)),
-                            (s.reach, to),
-                            (s.hold(), to),
-                            (back, self.rest(side, back)),
-                        ]);
+                    let far = self.hand_at(near.other(), s.reach, far);
+                    // 球を待つ手は、腰が沈んでも、球の来る所に残す。
+                    let waits = [s.reach, s.landed(), s.sunk(), s.hold()];
+                    let waits = waits.map(|at| at.max(s.reach));
+                    let waits = waits.map(|at| (at, self.hand_at(near, at, s.point)));
+                    arms[index(near)].extend(waits);
+                    arms[index(near.other())].extend([(s.reach, far), (s.hold(), far)]);
+                    for side in SIDES {
+                        let rests = [from, back].map(|at| (at, self.rest(side, at)));
+                        arms[index(side)].extend(rests);
                     }
                 }
                 _ => {}
@@ -3106,6 +3162,15 @@ pub(crate) fn turn(deg: f64, v: Point3) -> Point3 {
 fn turn_back(deg: f64, v: Point3) -> Point3 {
     let d = heading(deg);
     [d[0] * v[0] + d[1] * v[1], d[1] * v[0] - d[0] * v[1], v[2]]
+}
+
+/// 胸が `deg` を向く人から見て、`v` がどちら側か。
+fn side_of(deg: f64, v: Point3) -> Side {
+    if turn_back(deg, v)[1] < 0.0 {
+        Side::Left
+    } else {
+        Side::Right
+    }
 }
 
 /// −180〜180 度。

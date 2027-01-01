@@ -70,8 +70,11 @@ impl Solo {
 
     /// `from` から `to` までの間に、ボールが体に当たったか。`ball` は、その時刻のボールの所。
     pub fn touch(&self, ball: impl Fn(f64) -> Point3, from: f64, to: f64) -> Option<Touch> {
-        let motion = Motion::new(&self.play);
         let ticks = ((to - from) / TICK).ceil() as u32;
+        if ticks == 0 {
+            return None;
+        }
+        let motion = Motion::new(&self.play);
         (1..=ticks).find_map(|n| {
             let at = from + (to - from) * f64::from(n) / f64::from(ticks);
             let (body, point) = (&motion.at(BEFORE + at).people[&self.who], ball(at));

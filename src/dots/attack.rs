@@ -1556,7 +1556,7 @@ fn amid(p: Point, home: Point, foes: impl Iterator<Item = f64> + Clone) -> Point
 }
 
 /// `p` から見たゴールの中央が、守り `foe` の体の陰になるか。
-fn shaded(p: Point, foe: Point) -> bool {
+pub fn shaded(p: Point, foe: Point) -> bool {
     let [front, aside] = from_line(p, foe);
     between(p, foe) < SHADE || front > 0.0 && aside.abs() < SHADE
 }

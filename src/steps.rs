@@ -9,7 +9,7 @@ use crate::blocking;
 use crate::court::{self, End, LENGTH, LINE_WIDTH, WIDTH};
 use crate::gait::{PASS_OPEN, QUICK, SHOT_SWING, SLOW, along, beat, in_air, jump, moving, tread};
 use crate::play::{FOOT_LENGTH, FORMAT, Side, Sign, Signal};
-use crate::saving::{self, Dive, Form};
+use crate::saving::{self, Cue, Dive, Form};
 use crate::scene::{BodyPart, Id, Person, Team};
 
 type Point = [f64; 2];
@@ -303,6 +303,8 @@ pub enum Stop {
 #[serde(deny_unknown_fields)]
 pub struct Save {
     pub by: Person,
+    #[serde(default, skip_serializing_if = "Cue::is_open")]
+    pub sees: Cue,
     /// 手を出す所。
     pub reach: [f64; 3],
 }
@@ -574,6 +576,12 @@ impl Dots {
             && (save.by.team == s.by.team || !self.people.contains_key(&save.by))
         {
             return Err(format!("{} は、守っているキーパーではない", save.by));
+        }
+        if let Some(save) = &s.save
+            && save.sees == Cue::Plant
+            && s.leap.is_none()
+        {
+            return Err("踏み切る足（plant）を見て止めに行けるのは、跳んで打つ人だけ".to_string());
         }
         self.check_block(s.block, s.by, s.leap)?;
         if let Ending::Touch { by, .. } = s.result
@@ -940,7 +948,11 @@ impl Dots {
             };
             if let Some(save) = &s.save {
                 let id = format!("save{n}");
-                let start = json!({"sees": format!("shot{n}.open"), "after": saving::AFTER});
+                let sees = match save.sees {
+                    Cue::Open => "open",
+                    Cue::Plant => "plant",
+                };
+                let start = json!({"sees": format!("shot{n}.{sees}"), "after": save.sees.after()});
                 let reach = format!("{id}.start+{}", saving::REACH);
                 saves.push(json!({
                     "id": id, "type": "save", "by": save.by, "start": start, "reach": reach, "reach_point": save.reach,
@@ -1086,7 +1098,8 @@ impl Dots {
     fn saves_by(&self, who: Option<Person>) -> impl Iterator<Item = (f64, [f64; 3])> {
         self.shots.iter().filter_map(move |s| {
             let save = s.save.filter(|save| Some(save.by) == who)?;
-            Some((saving::start(s.release), save.reach))
+            let takeoff = s.leap.map_or(s.release, |leap| leap.takeoff);
+            Some((save.sees.start(s.release, takeoff), save.reach))
         })
     }
 
@@ -1261,12 +1274,46 @@ impl Dots {
                 next = last;
                 continue;
             }
+            // `down` に着いて、`when` の時の体の下へ寄せた足。もう体の下にあれば無い。
+            let under =
+                |foot: Side, t: f64| body.place_under(path, foot, [t, t], beat(pace(t)), REACH);
+            let gather = |was: &mut Step, down: f64, when: f64| {
+                let (toe, deg) = under(was.foot, when);
+                if between(toe, was.toe) < 2.0 * OFF && wrap(deg - was.deg).abs() < TWISTED {
+                    return None;
+                }
+                let up = (down - IN_AIR).max(was.down + 0.05).max(down - 0.25);
+                was.up = was.reached(up, |t| body.reach(t), path);
+                Some(Step {
+                    foot: was.foot,
+                    toe,
+                    deg,
+                    down,
+                    up: f64::MAX,
+                    next: None,
+                    fixed: was.up,
+                })
+            };
             if let Some((start, reach)) = save
                 && next > start
             {
                 save = saves.next();
+                // 動きながら止めに行くなら、次の足を早めて、体の下に両足を着いた所から動き出す。
+                let behind = usize::from(last.foot == Side::Left);
+                if start - last.down > IN_AIR {
+                    let gathered = gather(&mut done[standing[behind]], start, start);
+                    done.extend(gathered);
+                }
                 let (from, deg) = (path.at(start), body.chest(start));
-                let dive = Dive { from, deg, reach };
+                let (v, front) = (path.velocity(start), heading(deg));
+                let speed = v[0] * front[0] + v[1] * front[1];
+                let glide = Form::of(reach).glide(speed);
+                let dive = Dive {
+                    from,
+                    deg,
+                    glide,
+                    reach,
+                };
                 for (side, fall) in dive.feet() {
                     let was = done.iter_mut().rfind(|c| c.foot == side);
                     let was = was.expect("両足とも、始めから着いている");
@@ -1297,30 +1344,18 @@ impl Dots {
             {
                 block = blocks.next();
                 let takeoff = raise + blocking::TAKEOFF;
-                let under =
-                    |foot: Side, t: f64| body.place_under(path, foot, [t, t], beat(pace(t)), REACH);
                 // 両足で踏み切れるように、体の下から離れている足だけを、古い方から素早く寄せる。
                 let other = usize::from(last.foot == Side::Left);
                 let first = next.clamp(raise - GATHER, raise);
                 for (i, down) in [(other, first), (1 - other, raise + GATHER)] {
                     let was = &mut done[standing[i]];
-                    let (toe, deg) = under(was.foot, takeoff);
-                    if between(toe, was.toe) < 2.0 * OFF && wrap(deg - was.deg).abs() < TWISTED {
-                        was.up = takeoff;
-                        continue;
+                    match gather(was, down, takeoff) {
+                        Some(step) => done.push(Step {
+                            up: takeoff,
+                            ..step
+                        }),
+                        None => was.up = takeoff,
                     }
-                    let up = (down - IN_AIR).max(was.down + 0.05).max(down - 0.25);
-                    was.up = was.reached(up, |t| body.reach(t), path);
-                    let (foot, fixed) = (was.foot, was.up);
-                    done.push(Step {
-                        foot,
-                        toe,
-                        deg,
-                        down,
-                        up: takeoff,
-                        next: None,
-                        fixed,
-                    });
                 }
                 let landing = raise + blocking::landing();
                 for foot in [Side::Left, Side::Right] {

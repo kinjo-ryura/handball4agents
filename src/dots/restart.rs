@@ -152,7 +152,8 @@ impl Fall {
     /// 拾えるようになる時刻。
     fn ready(&self) -> f64 {
         match self {
-            Fall::Roll(_) => 0.0,
+            Fall::Roll([from, to]) if from == to => 0.0,
+            Fall::Roll(_) => ROLL,
             Fall::Off {
                 path, until, rest, ..
             } => until + rest.map_or(0.0, |_| drop_time(path.at(*until)[2])),
