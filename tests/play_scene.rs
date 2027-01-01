@@ -140,6 +140,22 @@ fn a_step_shot_with_one_more_step_is_too_many() {
     assert_eq!(judged.events.last().unwrap().at, 1.79);
 }
 
+/// 切り返しの足も 1 歩に数える。受けるのが 1 歩早いだけで、4 歩になる。
+#[test]
+fn a_feint_fits_in_three_steps() {
+    for name in ["in-feint", "out-feint"] {
+        let judged = play_scene::judge(&changed(name, &[])).unwrap();
+        let ruling = only_ruling(&judged);
+        assert_eq!(ruling.goal, Some(Team::White), "{name}");
+        assert!(ruling.articles.contains(&"9:1"), "{name}");
+
+        let early = changed(name, &[(r#""at": 0.88"#, r#""at": 0.50"#)]);
+        let judged = play_scene::judge(&keeps_ball(early)).unwrap();
+        let ruling = only_ruling(&judged);
+        assert!(ruling.articles.contains(&"7:3"), "{name}: {ruling:?}");
+    }
+}
+
 #[test]
 fn a_step_shot_from_the_line_is_entering() {
     // 前の足のつま先だけがラインにかかる。

@@ -1,0 +1,78 @@
+{
+  "format": 1,
+  "title": "左からのインフェイント（右利き・左へ見せて右へ抜く・3 歩）",
+  "state": {
+    "period": "second_half",
+    "remaining_seconds": 900,
+    "ball": {"possession": "white"}
+  },
+  "people": {
+    "white:9": {
+      "height": 1.85,
+      "throwing_hand": "right",
+      "feet": [
+        {"foot": "right", "toe": [26.67, 12.18], "down": 0.23, "up": 0.47},
+        {"foot": "left", "toe": [27.56, 12.87], "down": 0.59, "up": 0.83},
+        {"foot": "right", "toe": [28.60, 13.30], "down": "feint.show", "up": "feint.show+0.20"},
+        {"foot": "left", "toe": [29.29, 14.43], "down": "feint.cut", "up": "feint.cut+0.26"},
+        {"foot": "right", "toe": [30.30, 13.31], "down": "feint.cut+0.39", "up": "feint.cut+0.59"},
+        {"foot": "left", "toe": [32.08, 13.16], "down": "feint.cut+0.79", "up": "feint.cut+1.05"},
+        {"foot": "left", "toe": [34.02, 12.99], "down": "feint.cut+1.70", "up": "feint.cut+1.97"},
+        {"foot": "right", "toe": [35.00, 12.81], "down": "feint.cut+2.00", "up": 3.70}
+      ],
+      "facing": [
+        {"at": 0.23, "deg": 10},
+        {"at": "feint.cut", "deg": 5},
+        {"at": "feint.cut+0.40", "deg": -25},
+        {"at": "shot.landing", "deg": -12}
+      ]
+    },
+    "black:5": {
+      "height": 1.92,
+      "feet": [
+        {"foot": "left", "toe": [30.65, 13.30], "down": 0.00, "up": "bite.start+0.31"},
+        {"foot": "right", "toe": [30.65, 13.90], "down": 0.00, "up": "bite.start+0.09"},
+        {"foot": "right", "toe": [30.55, 14.42], "down": "bite.start+0.27", "up": "back.start+0.38"},
+        {"foot": "left", "toe": [30.60, 13.85], "down": "bite.start+0.48", "up": "back.start+0.36"},
+        {"foot": "left", "toe": [31.15, 13.45], "down": "back.start+0.60", "up": "back.start+0.88"},
+        {"foot": "right", "toe": [32.00, 13.35], "down": "back.start+0.86", "up": 3.70},
+        {"foot": "left", "toe": [32.40, 12.85], "down": "back.start+1.16", "up": 3.70}
+      ],
+      "facing": [
+        {"at": "back.start", "deg": 180},
+        {"at": "back.start+0.60", "deg": 270},
+        {"at": "back.start+1.00", "deg": 335}
+      ]
+    },
+    "black:1": {
+      "height": 1.92,
+      "feet": [
+        {"foot": "left",  "toe": [38.62, 9.98], "down": 0.00, "up": "save.start+0.59"},
+        {"foot": "right", "toe": [38.96, 10.92], "down": 0.00, "up": "save.start+0.34"},
+        {"foot": "right", "toe": [39.03, 11.08], "down": "save.start+0.59", "up": 3.70},
+        {"foot": "left",  "toe": [38.68, 10.25], "down": "save.start+0.9", "up": 3.70}
+      ],
+      "facing": [{"at": 0.00, "deg": 159}]
+    }
+  },
+  "actions": [
+    {"id": "catch", "type": "catch", "by": "white:9", "at": 0.88, "point": [28.55, 13.10, 1.25]},
+    {"id": "feint", "type": "feint", "by": "white:9", "show": 0.95, "cut": "feint.show+0.42"},
+    {"id": "bite", "type": "react", "by": "black:5", "start": {"sees": "feint.show", "after": 0.20}},
+    {"id": "back", "type": "react", "by": "black:5", "start": {"sees": "feint.cut", "after": 0.20}},
+    {
+      "id": "shot", "type": "throw", "by": "white:9", "to": "goal", "aim": [40.00, 9.00, 0.50],
+      "swing": 2.67, "release": 2.81,
+      "draw_path": "circle",
+      "jump_height": 0.40,
+      "release_pose": {"arm_up": 35, "trunk_forward": 15, "trunk_side": 20}
+    },
+    {
+      "id": "save", "type": "save", "by": "black:1",
+      "start": {"sees": "shot.open", "after": 0.21}, "reach": "save.start+0.49",
+      "reach_point": [38.95, 11.58, 1.60]
+    },
+    {"id": "goal", "type": "ball_in_goal", "goal": "black", "at": 3.07}
+  ],
+  "ball_from": {"at": 0.38, "point": [26.50, 9.00, 1.60]}
+}

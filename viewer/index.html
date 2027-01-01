@@ -60,6 +60,12 @@ const VIEWS = {
 if (Object.values(data.actions).some((a) => a.kind === 'save')) {
   VIEWS['キーパーを正面から'] = { yaw: 170, pitch: 8, far: 5, at: [20 + 18.9 * toward, 10 + 0.7 * toward, 1.0] };
 }
+// フェイントは横への動きなので、切り返す所から放す所までを、真後ろから見る。
+const cut = data.marks.find(([name]) => name.endsWith('.cut'));
+if (cut) {
+  const [cx, cy] = frameNear(cut[1]).people[data.actions[cut[0].split('.')[0]].by].hips;
+  VIEWS['フェイントを後ろから'] = { yaw: 180, pitch: 14, far: 9, at: [(cx + sx) / 2, (cy + sy) / 2, 0.9] };
+}
 const focalOf = (width, height) => Math.min(width * 1.5, height * 1.9);
 // パスがあれば、出す人とシュートする人の真ん中を、広く見る。
 if (passes.length) {
@@ -90,7 +96,7 @@ const followed = [...(isShot ? new Set([shooter, ...throwers]) : throwers)];
 const state = { t: 0, playing: true, speed: isShot && !goesOn ? 0.25 : 0.5, follow: undefined, view: '斜め後ろから' };
 let cam;
 const look = (name) => { state.view = name; cam = structuredClone(VIEWS[name]); };
-look(passes.length ? 'パスから広く' : state.view);
+look(passes.length ? 'パスから広く' : cut ? 'フェイントを後ろから' : state.view);
 // 並びの図の中では、次の動きに替わっても、カメラと速さを引き継ぐ。入れ物は viewer/formation.html が渡す。
 const kept = window.frameElement?.kept;
 if (kept?.cam) {
@@ -106,14 +112,14 @@ if (kept?.cam) {
 }
 
 const NAMES = { plant: '踏み込み', takeoff: '踏み切り', landing: '着地', draw: '腕を引き始める', open: '開き切る', swing: '振り出し',
-  release: '放す', grab: 'つかむ', raise: '守る人が腕を上げる', lower: '守る人が腕を下ろす', start: 'キーパーの動き出し', reach: 'キーパーが伸び切る' };
+  release: '放す', grab: 'つかむ', raise: '守る人が腕を上げる', lower: '守る人が腕を下ろす', show: '抜くと見せる', cut: '切り返す', start: 'キーパーの動き出し', 'react.start': '守る人が動き出す', reach: 'キーパーが伸び切る' };
 const colored = (who) => who.replace('white:', '白').replace('black:', '黒');
 // 名前は、攻守が入れ替わるたびに、攻めるときと守るときで入れ替わる。
 const called = (who, t) => data.names[who]?.[data.turns.filter((turn) => turn <= t).length % 2] ?? colored(who);
 const label = ([name, t]) => {
   const [id, mark] = name.split('.');
   const { by, kind } = data.actions[id];
-  const what = NAMES[mark] ?? ({ catch: '受ける', pick_up: '拾う', goal: 'ゴール', touch: '当たる', out: '外れる', whistle: '笛', foul: 'つかんで止め、笛' }[kind] ?? id);
+  const what = NAMES[`${kind}.${mark}`] ?? NAMES[mark] ?? ({ catch: '受ける', pick_up: '拾う', goal: 'ゴール', touch: '当たる', out: '外れる', whistle: '笛', foul: 'つかんで止め、笛' }[kind] ?? id);
   // 投げる人が 2 人以上いるときだけ、誰の目印かを付ける。
   return releases.length > 1 && by ? `${called(by, t)} ${what}` : what;
 };

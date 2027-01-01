@@ -28,6 +28,11 @@ fn step_shot() -> (String, Play) {
     written("step-shot")
 }
 
+/// 左へ見せて右へ抜くインフェイントと、右へ見せて左へ抜くアウトフェイント。右が負。
+fn feints() -> [(Play, f64); 2] {
+    [("in-feint", 1.0), ("out-feint", -1.0)].map(|(name, shown)| (written(name).1, shown))
+}
+
 /// ユーゴの最後のパスからシュートまで。
 fn pass_and_shot() -> (String, Play) {
     written("yugo-pass-shot")
@@ -70,23 +75,22 @@ fn a_play_becomes_one_page() {
 #[test]
 fn times_can_follow_a_mark() {
     let (text, play) = jump_shot();
-    let at = |play: &Play, name: &str| play.marks.iter().find(|m| m.0 == name).unwrap().1;
-    assert_eq!(at(&play, "shot.takeoff"), 2.10);
-    assert_eq!(at(&play, "shot.plant"), 1.84);
-    assert_eq!(at(&play, "shot.landing"), 2.75);
-    assert!((at(&play, "block.lower") - at(&play, "block.raise") - 0.66).abs() < 1e-9);
+    assert_eq!(mark(&play, "shot.takeoff"), 2.10);
+    assert_eq!(mark(&play, "shot.plant"), 1.84);
+    assert_eq!(mark(&play, "shot.landing"), 2.75);
+    assert!((mark(&play, "block.lower") - mark(&play, "block.raise") - 0.66).abs() < 1e-9);
 
     let later = play::parse(&text.replace("\"release\": 2.51", "\"release\": 2.60")).unwrap();
-    let raise = at(&later, "block.raise");
-    assert_eq!(raise, at(&play, "block.raise"));
+    let raise = mark(&later, "block.raise");
+    assert_eq!(raise, mark(&play, "block.raise"));
     // 踏み切る足が遅れて着けば、守りも遅れて跳ぶ。
     let from = "\"down\": 1.84, \"up\": 2.10";
     assert!(text.contains(from));
     let later = play::parse(&text.replace(from, "\"down\": 1.90, \"up\": 2.10")).unwrap();
-    assert!((at(&later, "block.raise") - raise - 0.06).abs() < 1e-9);
+    assert!((mark(&later, "block.raise") - raise - 0.06).abs() < 1e-9);
 
     let implied = play::parse(&text.replace("\"draw\": 1.70, ", "")).unwrap();
-    assert!((at(&implied, "shot.draw") - 1.70).abs() < 1e-9);
+    assert!((mark(&implied, "shot.draw") - 1.70).abs() < 1e-9);
 }
 
 const GOAL: &str = r#""ball_in_goal", "goal": "black", "at": 2.85"#;
@@ -497,6 +501,226 @@ fn the_step_shot_brakes_on_the_front_foot() {
     assert!((speed(0.0) - 1.2).abs() < 0.4, "{:.1} m/秒", speed(0.0));
 }
 
+fn mark(play: &Play, name: &str) -> f64 {
+    play.marks.iter().find(|m| m.0 == name).unwrap().1
+}
+
+/// 踏み出した足を着き、膝を曲げて沈み、伸ばして逆へ押し出す。膝の角度は、女子選手の切り返しの実測。
+#[test]
+fn the_feint_pushes_off_the_shown_foot() {
+    for (play, shown) in feints() {
+        let who = "white:9".parse().unwrap();
+        let motion = Motion::new(&play);
+        let at = |t: f64| motion.at(t).people[&who].clone();
+        let (show, cut) = (mark(&play, "feint.show"), mark(&play, "feint.cut"));
+        let foot = play.people[&who].feet.iter().find(|c| c.down == cut);
+        let foot = foot.unwrap();
+        let side = usize::from(foot.foot == Side::Right);
+        let knee = |t: f64| {
+            let j = at(t);
+            bend(j.hip[side], j.knee[side], j.ankle[side])
+        };
+        let (landed, left) = (knee(cut + 0.001), knee(foot.up - 0.001));
+        let on_floor = (1..20).map(|n| cut + (foot.up - cut) * f64::from(n) / 20.0);
+        let deepest = on_floor.map(knee).fold(0.0, f64::max);
+        assert!((landed - 24.0).abs() < 8.0, "着いた膝が {landed:.0} 度");
+        assert!((deepest - 63.0).abs() < 8.0, "沈んだ膝が {deepest:.0} 度");
+        assert!(left < 20.0, "離れる膝が {left:.0} 度");
+        let hips = |t: f64| at(t).hips;
+        assert!(hips(cut)[2] - hips((cut + foot.up) / 2.0)[2] > 0.08);
+
+        // 腰は、見せた側へ動いてから、逆へ抜ける。
+        let aside = |from: f64, to: f64| shown * (hips(to)[1] - hips(from)[1]);
+        assert!(aside(show, cut) > 0.4, "{:.2}", aside(show, cut));
+        assert!(aside(foot.up, mark(&play, "shot.plant")) < -0.2);
+        // 床は、体重の 1.5 倍より強くは、横へ押し返さない（仮の値）。
+        for who in ["white:9", "black:5"] {
+            let who = who.parse().unwrap();
+            let hips = |t: f64| motion.at(t).people[&who].hips;
+            for n in 0..=(20.0 * (mark(&play, "shot.takeoff") - show)) as u32 {
+                let t = show + f64::from(n) / 20.0;
+                let (a, b, c) = (hips(t - 0.05), hips(t), hips(t + 0.05));
+                let push = |k: usize| (a[k] - 2.0 * b[k] + c[k]) / 0.05_f64.powi(2);
+                let push = push(0).hypot(push(1));
+                assert!(push < 15.0, "{who} が {t:.2} 秒に {push:.0} m/秒²");
+            }
+        }
+    }
+}
+
+/// 沈んで切り返す間も、逆の足は、次に着くまで床に触れない。
+#[test]
+fn the_other_foot_clears_the_floor_while_cutting() {
+    for (play, _) in feints() {
+        let who = "white:9".parse().unwrap();
+        let motion = Motion::new(&play);
+        let feet = &play.people[&who].feet;
+        let cut = mark(&play, "feint.cut");
+        let next = feet.iter().find(|c| c.down > cut).unwrap();
+        let before = feet.iter().rfind(|c| c.foot == next.foot && c.down < cut);
+        let (from, to) = (before.unwrap().up, next.down);
+        let side = usize::from(next.foot == Side::Right);
+        for n in 2..=8 {
+            let t = from + (to - from) * f64::from(n) / 10.0;
+            let ankle = motion.at(t).people[&who].ankle[side][2];
+            assert!(ankle > 0.09, "{t:.2} 秒に足首が {ankle:.2} m");
+        }
+    }
+}
+
+/// 守りは、見た後にだけ動き、見せた側へ寄せられて、抜かれる。
+#[test]
+fn the_defender_follows_what_was_shown() {
+    for (play, shown) in feints() {
+        let motion = Motion::new(&play);
+        let hips = |who: &str, t: f64| motion.at(t).people[&who.parse().unwrap()].hips;
+        let (bite, back) = (mark(&play, "bite.start"), mark(&play, "back.start"));
+        assert!((bite - mark(&play, "feint.show") - 0.20).abs() < 1e-9);
+        assert!((back - mark(&play, "feint.cut") - 0.20).abs() < 1e-9);
+        let still = distance(hips("black:5", 0.5), hips("black:5", bite));
+        assert!(still < 0.02, "見る前に {still:.2} m 動いた");
+        let bitten = shown * (hips("black:5", back)[1] - hips("black:5", bite)[1]);
+        assert!(bitten > 0.25, "つられたのが {bitten:.2} m");
+        // 横に並んだとき、2 人の間は体 1 つ分より空いている。
+        let passed = (0..200)
+            .map(|n| back + f64::from(n) / 100.0)
+            .find(|t| hips("white:9", *t)[0] > hips("black:5", *t)[0])
+            .unwrap();
+        assert!(passed < mark(&play, "shot.takeoff"));
+        let gap = shown * (hips("black:5", passed)[1] - hips("white:9", passed)[1]);
+        assert!(gap > 0.4, "並んだときの間が {gap:.2} m");
+    }
+}
+
+/// 足の運びが変わっても、ほかの動きとつながっても、腰は飛んだり、床まで落ちたりしない。
+#[test]
+fn the_pushed_hips_join_what_comes_next() {
+    let react = r#"{"id": "gk", "type": "react", "by": "black:1", "start": {"sees": "feint.show", "after": 0.20}}"#;
+    let feint = r#"{"id": "feint", "type": "feint", "by": "white:9", "show": 0.94, "cut": 1.24}"#;
+    let add = |action: &str| format!("\"actions\": [\n    {action},");
+    let actions = "\"actions\": [";
+    for (why, name, who, changes, fastest) in [
+        (
+            "止まり切る前に、次を見て動き出す",
+            "in-feint",
+            "black:5",
+            vec![
+                ("back.start+0.38", "back.start+0.45".to_owned()),
+                ("back.start+0.36", "back.start+0.43".to_owned()),
+            ],
+            2.5,
+        ),
+        (
+            "見せてから、床から打つ",
+            "step-shot",
+            "white:9",
+            vec![(actions, add(feint))],
+            6.5,
+        ),
+        (
+            "キーパーが見て動き、止めに出る",
+            "in-feint",
+            "black:1",
+            vec![(actions, add(react))],
+            2.5,
+        ),
+        (
+            "切り返す足が遠い",
+            "in-feint",
+            "white:9",
+            vec![("[29.29, 14.43]", "[29.29, 14.73]".to_owned())],
+            5.0,
+        ),
+        (
+            "切り返す足が着いてから、前の足が離れる",
+            "in-feint",
+            "white:9",
+            vec![("feint.show+0.20", "feint.cut+0.08".to_owned())],
+            5.0,
+        ),
+    ] {
+        let (mut text, _) = written(name);
+        for (from, to) in changes {
+            assert!(text.contains(from), "{why}");
+            text = text.replace(from, &to);
+        }
+        let play = play::parse(&text).unwrap();
+        let motion = Motion::new(&play);
+        let hips = |n: u32| motion.at(f64::from(n) / 50.0).people[&who.parse().unwrap()].hips;
+        for n in 0..(50.0 * play.duration) as u32 {
+            let (a, b) = (hips(n), hips(n + 1));
+            let speed = (b[0] - a[0]).hypot(b[1] - a[1]) * 50.0;
+            let t = f64::from(n) / 50.0;
+            assert!(speed < fastest, "{why}: {t:.2} 秒に {speed:.1} m/秒");
+            assert!(a[2] > 0.55, "{why}: {t:.2} 秒に腰が {:.2} m", a[2]);
+        }
+    }
+}
+
+/// 止まって待っていた人は、見て足を上げるまで、その場にいる。
+#[test]
+fn a_waiting_defender_stays_until_the_cue() {
+    let (text, _) = written("in-feint");
+    let (from, to) = (r#""black:5": {"#, r#""black:1": {"#);
+    let (head, rest) = text.split_once(from).unwrap();
+    let (_, tail) = rest.split_once(to).unwrap();
+    let waits = r#""height": 1.92, "feet": [
+        {"foot": "left", "toe": [30.65, 13.30], "down": 0.00, "up": 1.95},
+        {"foot": "right", "toe": [30.65, 13.90], "down": 0.00, "up": 0.20},
+        {"foot": "right", "toe": [30.55, 14.30], "down": 0.40, "up": "back.start"},
+        {"foot": "right", "toe": [30.90, 13.90], "down": 1.85, "up": 2.20},
+        {"foot": "left", "toe": [31.15, 13.15], "down": 2.15, "up": 3.70},
+        {"foot": "right", "toe": [31.30, 13.70], "down": 2.45, "up": 3.70}
+      ], "facing": [{"at": 0.00, "deg": 180}]},"#;
+    let text = format!("{head}{from}{waits}{to}{tail}");
+    let bite = r#"{"id": "bite", "type": "react", "by": "black:5", "start": {"sees": "feint.show", "after": 0.20}},"#;
+    assert!(text.contains(bite));
+    let play = play::parse(&text.replace(bite, "")).unwrap();
+    let motion = Motion::new(&play);
+    let hips = |t: f64| motion.at(t).people[&"black:5".parse().unwrap()].hips;
+    let cue = mark(&play, "back.start");
+    let early = distance(hips(0.6), hips(cue));
+    assert!(early < 0.03, "見る前に {early:.2} m 動いた");
+    assert!(hips(2.6)[1] < hips(cue)[1] - 0.2);
+}
+
+/// 見せた後の傾きが、投げる動きに割り込まない。
+#[test]
+fn a_feint_leaves_the_throw_alone() {
+    let (text, plain) = written("step-shot");
+    let feint = r#"{"id": "feint", "type": "feint", "by": "white:9", "show": 0.94, "cut": 1.24}"#;
+    let actions = "\"actions\": [";
+    let text = text.replace(actions, &format!("{actions}{feint},"));
+    let shown = play::parse(&text).unwrap();
+    let trunk = |play: &Play, t: f64| {
+        let j = Motion::new(play).at(t).people[&"white:9".parse().unwrap()].clone();
+        std::array::from_fn(|i| j.neck[i] - j.hips[i])
+    };
+    for t in [1.3, 1.4, 1.6, 2.0] {
+        let apart = distance(trunk(&plain, t), trunk(&shown, t));
+        assert!(apart < 0.03, "{t:.1} 秒に {apart:.2} m");
+    }
+}
+
+#[test]
+fn a_feint_turns_on_a_landing_foot() {
+    let (text, _) = written("in-feint");
+    let cut = r#""cut": "feint.show+0.42""#;
+    assert!(text.contains(cut));
+    // 足の時刻は cut から書いてあるので、足のほうを先に止めておく。
+    let fixed = text.replace(
+        r#""down": "feint.cut", "up": "feint.cut+0.26""#,
+        r#""down": 1.37, "up": 1.63"#,
+    );
+    for (to, why) in [
+        (r#""cut": "feint.show+0.40""#, "足が着く時刻"),
+        (r#""cut": "feint.show-0.10""#, "show の後"),
+    ] {
+        let e = play::parse(&fixed.replace(cut, to)).unwrap_err();
+        assert!(e.contains(why), "{to}: {e}");
+    }
+}
+
 /// 沈む → 腕を上げながら押し出す → 離れる → 伸び切る → 膝を曲げて着地。角度はバレーボールの実測。
 #[test]
 fn the_block_goes_up_like_the_measured_one() {
@@ -554,7 +778,6 @@ fn add(a: Point3, b: Point3, c: Point3) -> Point3 {
 #[test]
 fn the_goalkeeper_moves_on_what_was_seen() {
     let (text, play) = jump_shot();
-    let mark = |play: &Play, name: &str| play.marks.iter().find(|m| m.0 == name).unwrap().1;
     let early = |play: &Play| mark(play, "shot.release") - mark(play, "save.start");
     assert!((early(&play) - 0.19).abs() < 1e-9);
 
@@ -826,6 +1049,7 @@ fn the_ball_goes_where_it_was_aimed_unless_written() {
 #[test]
 fn bones_keep_their_length() {
     shots().iter().for_each(check_bones);
+    feints().iter().for_each(|(play, _)| check_bones(play));
     check_bones(&pass_and_shot().1);
 }
 
@@ -855,6 +1079,7 @@ fn check_bones(play: &Play) {
 #[test]
 fn nothing_jumps_or_sinks() {
     shots().iter().for_each(check_speed);
+    feints().iter().for_each(|(play, _)| check_speed(play));
     check_speed(&pass_and_shot().1);
 }
 
