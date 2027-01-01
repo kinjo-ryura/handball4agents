@@ -70,7 +70,8 @@ impl Linkage {
 }
 
 /// ジャンプシュートの、ふだんの連動。放す時刻を 0 とした秒と、角度（度）。
-/// 腰・胸・前傾・脚・腕の `up` 以外は、トップ選手 14 人の平均の曲線を読み取った値。
+/// 腰・胸・前傾・腕の `up` 以外は、トップ選手 14 人の平均の曲線を読み取った値。
+/// 脚は、骨盤からではなく真下からの角度で、放す前後は試合の映像から推定した 23 本に合わせた値。
 mod usual {
     /// 腰の向き。投げる向きが 0、投げる手の側へ開くと負。
     pub const PELVIS: &[(f64, [f64; 3])] = &[
@@ -106,25 +107,28 @@ mod usual {
         (0.00, [36.0, 1.0, 0.0]),
         (0.07, [43.0, 0.8, 0.0]),
     ];
-    /// 踏み切った脚の、股関節と膝の曲がり。
+    /// 踏み切った脚の、腿の向き（真下から前へ）と、膝の曲がり。
     pub const TAKEOFF_LEG: &[(f64, [f64; 3])] = &[
-        (-0.30, [5.0, 27.0, 0.0]),
-        (-0.20, [-5.0, 43.0, 0.0]),
-        (-0.16, [2.0, 40.0, 0.0]),
-        (-0.10, [35.0, 28.0, 0.0]),
-        (-0.02, [60.0, 22.0, 0.0]),
-        (0.07, [52.0, 14.0, 0.0]),
+        (-0.30, [-9.0, 27.0, 0.0]),
+        (-0.20, [-12.0, 43.0, 0.0]),
+        (-0.16, [-4.0, 40.0, 0.0]),
+        (-0.10, [12.0, 32.0, 0.0]),
+        (-0.02, [24.0, 32.0, 0.0]),
+        (0.07, [28.0, 40.0, 0.0]),
     ];
-    /// 反対の脚の、股関節と膝の曲がり。
+    /// 反対の脚の、腿の向きと、膝の曲がりと、外への開き。
     pub const FREE_LEG: &[(f64, [f64; 3])] = &[
-        (-0.40, [67.0, 120.0, 0.0]),
-        (-0.32, [77.0, 131.0, 0.0]),
-        (-0.20, [50.0, 103.0, 0.0]),
-        (-0.10, [3.0, 37.0, 0.0]),
-        (-0.06, [-2.0, 19.0, 0.0]),
-        (0.01, [7.0, 30.0, 0.0]),
-        (0.07, [17.0, 25.0, 0.0]),
+        (-0.40, [55.0, 120.0, 25.0]),
+        (-0.32, [65.0, 125.0, 25.0]),
+        (-0.20, [45.0, 95.0, 35.0]),
+        (-0.10, [0.0, 37.0, 40.0]),
+        (-0.06, [-8.0, 30.0, 32.0]),
+        (0.01, [0.0, 43.0, 16.0]),
+        (0.07, [12.0, 50.0, 10.0]),
     ];
+    /// 宙にある足の、つま先の下がり（度）。
+    pub const TAKEOFF_FOOT: f64 = 25.0;
+    pub const FREE_FOOT: f64 = 40.0;
     /// 上腕の上がり（`arm_up` に対する割合。仮の値）と、両肩の線より前へ。
     pub const UPPER_ARM: &[(f64, [f64; 3])] = &[
         (-0.40, [0.15, -18.0, 0.0]),
@@ -207,7 +211,7 @@ mod standing {
         (0.00, [28.0, 0.0, 0.0]),
         (0.07, [20.0, 0.0, 0.0]),
     ];
-    /// 後ろの脚の、股関節と膝の曲がり。
+    /// 後ろの脚の、股関節と膝の曲がり。股関節は骨盤からの角度のままで、真下からとして使うと腿が前へ出すぎる。
     pub const BACK_LEG: &[(f64, [f64; 3])] = &[
         (-0.40, [37.0, 50.0, 0.0]),
         (-0.30, [36.0, 55.0, 0.0]),
@@ -1097,13 +1101,11 @@ impl Stride {
             (self.aside, &aside),
         ];
         let ways = ways.iter().filter(|(share, _)| *share >= 1e-3);
-        let [forward, right, up] = ways.fold([0.0; 3], |off, (share, shape)| {
+        let foot = ways.fold([0.0; 3], |off, (share, shape)| {
             let line = lerp(shape(0.0), shape(1.0), s);
             add(off, scale(sub(shape(s), line), *share))
         });
-        // 膝を曲げた脚は、脚の線に沿って縮む。真上へ上げると、横へ開いた脚が、開いたまま跳ね上がる。
-        let (out, down) = aslant.sin_cos();
-        [forward, right - up * out, up * down]
+        open_leg(foot, aslant)
     }
 
     /// かかとの上がり（ラジアン）。
@@ -2454,22 +2456,22 @@ impl Figure {
                     None => s.plant <= b && a < s.release + 0.07,
                 });
                 let out = 0.05 * self.height * side.sign();
-                let (mut track, mut stride) = (Track::default(), None);
+                let (mut track, mut stride, mut hang) = (Track::default(), None, None);
                 let (seat_off, seat_on) = (self.seat(a), self.seat(b));
                 let (leaving, left) = self.planted(from, a, &seat_off);
                 let (landing, lands) = self.planted(to, b, &seat_on);
                 let (off, on) = (seat_off.local(leaving), seat_on.local(landing));
                 track.push(a, off);
                 track.push(b, on);
-                // 股関節と膝の曲がりから、腰から見た足首を出す。
+                // 腿の向きと膝の曲がりから、腰から見た足首を出す。
                 let mut bend = |table: &[(f64, Point3)], beat: Beat, takeoff: f64| {
                     let table = Track::from_table(table);
                     let [first, last] = table.span();
                     let (first, last) = (beat.time(first).max(takeoff), beat.time(last));
                     let shape = |t: f64| {
-                        let [hip, knee, _] = table.at(beat.table(t));
-                        let [forward, _, up] = scale(leg_shape(hip, knee), self.height);
-                        [forward, out, up]
+                        let [thigh, knee, open] = table.at(beat.table(t));
+                        let [forward, _, up] = scale(leg_shape(thigh, knee), self.height);
+                        open_leg([forward, out, up], side.sign() * open.to_radians())
                     };
                     // 走りながら投げる人の足は、表より後ろで離れるので、そこから寄せていく。
                     // 所だけを寄せると、途中の脚が短くなって膝が曲がりすぎるので、脚の長さも合わせる。
@@ -2491,9 +2493,11 @@ impl Figure {
                 match (throw, takeoff) {
                     (Some(s), Some(takeoff)) if (a - takeoff).abs() < 1e-6 => {
                         bend(usual::TAKEOFF_LEG, Beat::new(s), takeoff);
+                        hang = Some(usual::TAKEOFF_FOOT.to_radians());
                     }
                     (Some(s), Some(takeoff)) if a < takeoff && takeoff < b => {
                         bend(usual::FREE_LEG, Beat::new(s), takeoff);
+                        hang = Some(usual::FREE_FOOT.to_radians());
                         track.push((a + takeoff) / 2.0, [-0.15 * k, out, -0.62 * k]);
                     }
                     (Some(s), None) if s.plant < b && a < s.release + 0.07 => {
@@ -2552,11 +2556,12 @@ impl Figure {
                 let mut pitch = Track::default();
                 for n in 0..=10 {
                     let s = f64::from(n) / 10.0;
-                    let own = match &stride {
-                        Some(stride) => left + smooth(5.0 * s) * (stride.pitch(s) - left),
+                    let own = match (&stride, hang) {
+                        (Some(stride), _) => left + smooth(5.0 * s) * (stride.pitch(s) - left),
+                        (None, Some(hang)) => left + smooth(3.0 * s) * (hang - left),
                         // かかとで着いていた足は、つま先で押さずに離れる。
-                        None if left < 0.0 => left * (1.0 - smooth(5.0 * s)),
-                        None => 0.9 * (1.0 - s) * (1.0 - s * s),
+                        (None, None) if left < 0.0 => left * (1.0 - smooth(5.0 * s)),
+                        (None, None) => 0.9 * (1.0 - s) * (1.0 - s * s),
                     };
                     let own = own + smooth(5.0 * s - 4.0) * (lands - own);
                     pitch.push(a + s * (b - a), [own, 0.0, 0.0]);
@@ -3052,6 +3057,13 @@ pub(crate) fn leg_shape(thigh: f64, knee: f64) -> Point3 {
     let (hs, hc) = thigh.to_radians().sin_cos();
     let (ks, kc) = (thigh - knee).to_radians().sin_cos();
     [THIGH * hs + SHANK * ks, 0.0, -THIGH * hc - SHANK * kc]
+}
+
+/// 脚を `aslant`（ラジアン）だけ右へ開いたときの足首。膝を曲げた脚は、脚の線に沿って縮む。
+/// 真上へ上げると、横へ開いた脚が、開いたまま跳ね上がる。
+fn open_leg([forward, right, up]: Point3, aslant: f64) -> Point3 {
+    let (out, down) = aslant.sin_cos();
+    [forward, right - up * out, up * down]
 }
 
 /// つま先（向きは `way`）を床に残して、かかとを `pitch` だけ上げたときの足首。負なら、かかとを残してつま先を上げる。

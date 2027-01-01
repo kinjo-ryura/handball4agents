@@ -476,6 +476,29 @@ fn bend(a: Point3, b: Point3, c: Point3) -> f64 {
     (dot / distance(a, b) / distance(b, c)).acos().to_degrees()
 }
 
+/// 放すとき、踏み切った脚は下へ垂れ、反対の脚は膝を曲げて後ろの外に残る。値は、試合の映像から推定した 22 本の 25〜75%。
+#[test]
+fn the_legs_hang_when_the_jumper_releases() {
+    let (_, play) = jump_shot();
+    let frame = Motion::new(&play).at(2.51);
+    let j = &frame.people[&"white:9".parse().unwrap()];
+    let right = [j.hip[1][0] - j.hip[0][0], j.hip[1][1] - j.hip[0][1]];
+    let wide = right[0].hypot(right[1]);
+    let foot = |i: usize| {
+        let d = [0, 1].map(|k| j.ankle[i][k] - j.hip[i][k]);
+        let ahead = (d[1] * right[0] - d[0] * right[1]) / wide;
+        let aside = (d[0] * right[0] + d[1] * right[1]) / wide;
+        (ahead, aside, bend(j.hip[i], j.knee[i], j.ankle[i]))
+    };
+    let (ahead, _, knee) = foot(0);
+    assert!((-0.02..0.15).contains(&ahead), "{ahead:.2} m");
+    assert!((29.0..42.0).contains(&knee), "{knee:.0} 度");
+    let (ahead, aside, knee) = foot(1);
+    assert!((-0.43..-0.11).contains(&ahead), "{ahead:.2} m");
+    assert!((0.09..0.31).contains(&aside), "{aside:.2} m");
+    assert!((33.0..62.0).contains(&knee), "{knee:.0} 度");
+}
+
 /// 前の足を残したまま、実測の膝の曲がりで受け止めて打つ。
 #[test]
 fn the_step_shot_brakes_on_the_front_foot() {
