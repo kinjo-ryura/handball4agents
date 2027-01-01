@@ -92,8 +92,8 @@ const pans = data.frames.map((f, i) => (goesOn && i > turned * data.fps ? middle
 // シュートだけなら、その 1 人を見る。パスを回すだけなら、投げた人から選ぶ。
 const isShot = shot?.kind === 'shot';
 const throwers = new Set(releases.filter((r) => !isShot || r.at > over).map((r) => r.by));
-const followed = [...(isShot ? new Set([shooter, ...throwers]) : throwers)];
-const state = { t: 0, playing: true, speed: isShot && !goesOn ? 0.25 : 0.5, follow: undefined, view: '斜め後ろから' };
+const followed = data.follow ? [data.follow] : [...(isShot ? new Set([shooter, ...throwers]) : throwers)];
+const state = { t: 0, playing: true, speed: isShot && !goesOn ? 0.25 : 0.5, follow: data.follow, view: '斜め後ろから' };
 let cam;
 const look = (name) => { state.view = name; cam = structuredClone(VIEWS[name]); };
 look(passes.length ? 'パスから広く' : cut ? 'フェイントを後ろから' : state.view);
@@ -146,7 +146,7 @@ const toggle = () => { if (!state.playing && state.t >= end) state.t = 0; state.
 $('play').onclick = toggle;
 // 両チームから選ぶときは、色も書く。攻めるときの名前で呼ぶ。
 const both = new Set(followed.map((who) => who.split(':')[0])).size > 1;
-const thrower = (who) => (both ? colored(who).slice(0, 1) : '') + called(who, releases.find((r) => r.by === who).at);
+const thrower = (who) => (both ? colored(who).slice(0, 1) : '') + called(who, releases.find((r) => r.by === who)?.at ?? 0);
 const nameOf = (who) => (isShot && who === shooter ? '打つ人' : thrower(who));
 const chase = choice($('items'), '追う人');
 chase.b.hidden = !followed.length;
