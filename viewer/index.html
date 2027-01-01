@@ -198,7 +198,9 @@ function frameAt(t) {
   const between = (j, to) => Object.fromEntries(Object.entries(j).map(([k, v]) => [k, mix(v, to[k], s)]));
   const people = Object.fromEntries(Object.entries(a.people).map(([who, j]) => [who, between(j, b.people[who])]));
   const referees = a.referees.map((j, n) => between(j, b.referees[n]));
-  return { people, referees, ball: a.ball && b.ball ? mix(a.ball, b.ball, s) : a.ball };
+  const balls = (f) => f.balls ?? [f.ball];
+  const thrown = balls(a).map((ball, n) => ball && balls(b)[n] ? mix(ball, balls(b)[n], s) : ball);
+  return { people, referees, balls: thrown.filter(Boolean) };
 }
 
 let project, size;
@@ -351,9 +353,9 @@ function tick(now) {
   for (const j of [...Object.values(f.people), ...f.referees]) shadow(j.hips, 0.25);
   const parts = Object.entries(f.people).flatMap(([who, j]) => person(COLORS[who.split(':')[0]], j));
   parts.push(...f.referees.flatMap((j) => person(COLORS.referee, j)));
-  if (f.ball) {
-    shadow(f.ball, 0.09);
-    parts.push({ deep: project(f.ball).deep, draw() { disc(f.ball, 0.095, '#f2c200', '#7a5c00'); } });
+  for (const ball of f.balls) {
+    shadow(ball, 0.09);
+    parts.push({ deep: project(ball).deep, draw() { disc(ball, 0.095, '#f2c200', '#7a5c00'); } });
   }
   parts.sort((a, b) => b.deep - a.deep).forEach((p) => p.draw());
   ctx.fillStyle = '#1c2733';

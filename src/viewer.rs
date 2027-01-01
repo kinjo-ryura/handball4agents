@@ -9,7 +9,7 @@ use crate::court::{End, LENGTH};
 use crate::formation::Formations;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::moves::CastMove;
-use crate::play::{Kind, Play, Target, Throw};
+use crate::play::{Kind, Play, Point3, Target, Throw};
 use crate::pose::{Joints, Motion};
 use crate::scene::Team;
 
@@ -88,9 +88,20 @@ pub fn html(play: &Play) -> String {
     embed(PAGE, SLOT, &data)
 }
 
-/// ボールも相手も無い人の動きを、プレーと同じページで見る。`marks` は、時刻のボタンにする名前と時刻。
+/// 1 人だけの動きの、1 コマ。
+#[derive(Debug, Clone)]
+pub struct Alone {
+    pub body: Joints,
+    pub ball: Option<Point3>,
+}
+
+/// 相手のいない人の動きを、プレーと同じページで見る。`marks` は、時刻のボタンにする名前と時刻。
 /// `people` は名前とコマの並びで、最初の人を追う。
-pub fn alone_html(title: &str, marks: &[(&str, f64)], people: &[(&str, Vec<Joints>)]) -> String {
+pub fn alone_html<Name: AsRef<str>>(
+    title: &str,
+    marks: &[(&str, f64)],
+    people: &[(Name, Vec<Alone>)],
+) -> String {
     let who = |n: usize| format!("white:{}", n + 1);
     let actions: BTreeMap<_, _> = marks
         .iter()
@@ -103,7 +114,7 @@ pub fn alone_html(title: &str, marks: &[(&str, f64)], people: &[(&str, Vec<Joint
     let names: BTreeMap<_, _> = people
         .iter()
         .enumerate()
-        .map(|(n, (name, _))| (who(n), [name, name]))
+        .map(|(n, (name, _))| (who(n), [name.as_ref(); 2]))
         .collect();
     let count = people.iter().map(|(_, f)| f.len()).min().unwrap_or(0);
     let frames: Vec<_> = (0..count)
@@ -111,9 +122,10 @@ pub fn alone_html(title: &str, marks: &[(&str, f64)], people: &[(&str, Vec<Joint
             let here: BTreeMap<_, _> = people
                 .iter()
                 .enumerate()
-                .map(|(n, (_, frames))| (who(n), &frames[at]))
+                .map(|(n, (_, frames))| (who(n), &frames[at].body))
                 .collect();
-            serde_json::json!({ "people": here, "referees": [], "ball": null })
+            let balls: Vec<_> = people.iter().map(|(_, frames)| frames[at].ball).collect();
+            serde_json::json!({ "people": here, "referees": [], "balls": balls })
         })
         .collect();
     let mut data = serde_json::json!({
