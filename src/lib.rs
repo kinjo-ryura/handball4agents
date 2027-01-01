@@ -11,7 +11,7 @@ mod engine;
 pub mod formation;
 pub mod gait;
 pub mod moves;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "page"))]
 mod page;
 pub mod play;
 pub mod play_scene;

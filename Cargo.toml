@@ -12,6 +12,11 @@ name = "handball4agents"
 name = "hb4"
 path = "src/main.rs"
 
+[features]
+default = ["page"]
+# 並びの図のページから呼ぶ入口。判定だけを wasm にして使うときは外すと、3 分の 1 の大きさになる。
+page = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
