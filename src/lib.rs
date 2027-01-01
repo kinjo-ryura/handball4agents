@@ -8,6 +8,7 @@ pub mod catch_net;
 pub mod court;
 pub mod dots;
 mod engine;
+pub mod footing;
 pub mod formation;
 pub mod gait;
 pub mod moves;

@@ -10,12 +10,12 @@ use crate::formation::Formations;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::moves::CastMove;
 use crate::play::{Kind, Play, Target, Throw};
-use crate::pose::Motion;
+use crate::pose::{Joints, Motion};
 use crate::scene::Team;
 
 const PAGE: &str = include_str!("../viewer/index.html");
 const SLOT: &str = "__PLAY__";
-const FRAMES_PER_SECOND: f64 = 100.0;
+pub const FRAMES_PER_SECOND: f64 = 100.0;
 
 pub fn html(play: &Play) -> String {
     let motion = Motion::new(play);
@@ -82,6 +82,50 @@ pub fn html(play: &Play) -> String {
         "whistles": whistles,
         "names": names,
         "fps": FRAMES_PER_SECOND,
+        "frames": frames,
+    });
+    to_millimetres(&mut data);
+    embed(PAGE, SLOT, &data)
+}
+
+/// ボールも相手も無い人の動きを、プレーと同じページで見る。`marks` は、時刻のボタンにする名前と時刻。
+/// `people` は名前とコマの並びで、最初の人を追う。
+pub fn alone_html(title: &str, marks: &[(&str, f64)], people: &[(&str, Vec<Joints>)]) -> String {
+    let who = |n: usize| format!("white:{}", n + 1);
+    let actions: BTreeMap<_, _> = marks
+        .iter()
+        .map(|(name, _)| (name, serde_json::json!({ "by": who(0), "kind": "alone" })))
+        .collect();
+    let marks: Vec<_> = marks
+        .iter()
+        .map(|(name, at)| (format!("{name}.at"), at))
+        .collect();
+    let names: BTreeMap<_, _> = people
+        .iter()
+        .enumerate()
+        .map(|(n, (name, _))| (who(n), [name, name]))
+        .collect();
+    let count = people.iter().map(|(_, f)| f.len()).min().unwrap_or(0);
+    let frames: Vec<_> = (0..count)
+        .map(|at| {
+            let here: BTreeMap<_, _> = people
+                .iter()
+                .enumerate()
+                .map(|(n, (_, frames))| (who(n), &frames[at]))
+                .collect();
+            serde_json::json!({ "people": here, "referees": [], "ball": null })
+        })
+        .collect();
+    let mut data = serde_json::json!({
+        "title": title,
+        "goal": LENGTH,
+        "actions": actions,
+        "marks": marks,
+        "turns": [],
+        "whistles": [],
+        "names": names,
+        "fps": FRAMES_PER_SECOND,
+        "follow": who(0),
         "frames": frames,
     });
     to_millimetres(&mut data);
