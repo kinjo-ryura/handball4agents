@@ -1159,22 +1159,64 @@ fn a_written_block_moves_like_the_one_on_the_floor() {
     }
 }
 
+/// 踏み出した足が手より先に着いても、手が伸び切るのは `reach`。
+#[test]
+fn an_early_step_does_not_hurry_the_hand() {
+    let (text, _) = jump_shot();
+    let early = text
+        .replace(r#""up": "save.start+0.34""#, r#""up": "save.start+0.1""#)
+        .replace(
+            r#""down": "save.start+0.59""#,
+            r#""down": "save.start+0.25""#,
+        );
+    let gap = |text: &str| {
+        let play = play::parse(text).unwrap();
+        let save = play.actions.iter().find_map(|a| match a.kind {
+            Kind::Save {
+                by,
+                reach,
+                reach_point,
+                ..
+            } => Some((by, reach, reach_point)),
+            _ => None,
+        });
+        let (by, reach, point) = save.unwrap();
+        let hands = Motion::new(&play).at(reach - 0.15).people[&by].hand;
+        hands
+            .map(|h| distance(h, point))
+            .into_iter()
+            .fold(f64::MAX, f64::min)
+    };
+    assert!(early != text);
+    assert!(
+        gap(&early) > 0.5 * gap(&text),
+        "{:.2} と {:.2} m",
+        gap(&early),
+        gap(&text)
+    );
+}
+
 /// 滑り込むキーパーは、腰から離れすぎた足だけを引き寄せる。近い球では腰が動かないので、足も動かない。
 #[test]
 fn only_a_foot_left_behind_is_drawn_in() {
-    let drawn = |aside: f64| {
+    let drawn = |aside: f64, glide: f64| {
         let dive = Dive {
+            glide,
             from: [0.0, 0.0],
             deg: 0.0,
             reach: [0.0, aside, 0.4],
         };
         let trailing = Form::of(dive.reach).feet[1].to;
         let stood = [0.13, -saving::STANCE];
-        let ([_, y], _) = dive.lands(trailing, (stood, 0.0)).unwrap();
-        y - stood[1]
+        let ([x, y], _) = dive.lands(trailing, (stood, 0.0)).unwrap();
+        [x - stood[0], y - stood[1]]
     };
-    assert_eq!(drawn(0.5), 0.0);
-    assert!((drawn(1.5) - 0.22).abs() < 0.01, "{:.3} m", drawn(1.5));
+    for drifting in [0.0, 0.01] {
+        assert_eq!(drawn(0.5, drifting), [0.0; 2]);
+    }
+    assert!((drawn(0.5, 0.4)[0] - 0.4).abs() < 1e-9);
+    let [_, y] = drawn(1.5, 0.0);
+    assert!((y - 0.22).abs() < 0.01, "{y:.3} m");
 }
 
 /// 同じ所へ手を出しても、近くから上の隅へ打たれると、手が着く前に入る。
@@ -1191,6 +1233,7 @@ fn a_close_shot_beats_the_same_hand() {
         // キーパーの真横を通る所。
         let reach = ball((far - 0.7) / far * time - start);
         let dive = Dive {
+            glide: 0.0,
             from: [0.7, 10.0],
             deg: 0.0,
             reach,

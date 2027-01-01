@@ -137,8 +137,8 @@ enum Ball {
 struct Flown {
     by: Person,
     shot: attack::Shot,
-    /// 止めに行った人と、手を出す所。
-    save: Option<(Person, Point3)>,
+    /// 手を出す所は、`shot` と同じゴールから見た所。
+    save: Option<steps::Save>,
     /// 跳んで手を出す人。
     block: Option<Person>,
     /// 棒人形で、攻めているゴール。
@@ -608,7 +608,7 @@ impl Floor {
             keeper: self.keepers[0],
             support: self.keepers[1],
         };
-        let saved = self.keepers[0].stops(shot, &met);
+        let saved = self.keepers[0].stops(&met);
         let off = Loose::new(met, saved, &chasers);
         if let Some(shot) = self.attack.as_mut().and_then(|a| a.shot.as_mut()) {
             shot.off = Some(off);
@@ -619,12 +619,16 @@ impl Floor {
     fn keep(&mut self, dt: f64, v: [Point; PEOPLE]) {
         let Some(attack) = &self.attack else { return };
         if self.keepers[0].save.is_none() || attack.shot.is_none() {
-            let to = keeper::in_goal(self.ball(attack));
-            self.keepers[0].go(to, dt);
+            let (ball, foes) = (self.ball(attack), &self.defense.squad.shown);
+            let live = self.restart.is_none();
+            let holder = live.then(|| (attack.holder, attack.squad.shown[attack.holder]));
+            self.keepers[0].guard(ball, holder, foes, dt);
         }
         self.deflect(dt, v);
-        if let Some(shot) = self.attack.as_mut().and_then(|a| a.shot.as_mut()) {
-            self.keepers[0].face(shot, self.guard, dt);
+        let ball = self.attack.as_ref().map(|attack| self.ball(attack));
+        if let (Some(ball), Some(shot)) = (ball, self.attack.as_mut().and_then(|a| a.shot.as_mut()))
+        {
+            self.keepers[0].face(shot, ball, self.guard, dt);
             shot.end();
         }
         if self.restart.is_none() {
@@ -868,9 +872,11 @@ impl Floor {
             (None, Some(s)) => Ball::Shot(Box::new(Flown {
                 by: holder,
                 shot: s.clone(),
-                save: self.keepers[0]
-                    .save
-                    .map(|save| (person(self.attacker.other(), 0), save.reach)),
+                save: self.keepers[0].save.map(|save| steps::Save {
+                    by: person(self.attacker.other(), 0),
+                    sees: save.sees,
+                    reach: save.reach,
+                }),
                 block: s.block.map(|block| foe(block.by)),
                 end,
             })),
@@ -1174,7 +1180,7 @@ impl Flown {
                     How::Goal => Ending::Goal,
                     How::Out => Ending::Out,
                     How::Save(with) | How::Block(with) => Ending::Touch {
-                        by: self.save.expect("止めに行った人に当たった").0,
+                        by: self.save.expect("止めに行った人に当たった").by,
                         point: court(ended.point),
                         with,
                     },
@@ -1221,9 +1227,9 @@ impl Flown {
                 takeoff,
                 landing: takeoff + landing,
             }),
-            save: self.save.map(|(by, reach)| steps::Save {
-                by,
-                reach: court(reach),
+            save: self.save.map(|save| steps::Save {
+                reach: court(save.reach),
+                ..save
             }),
             block: self.block,
             off,

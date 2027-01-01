@@ -97,6 +97,11 @@ fn facing(aim: &str, guard: &str) -> Floor {
     floor
 }
 
+fn half(mut all: Vec<f64>) -> f64 {
+    all.sort_by(f64::total_cmp);
+    all[all.len() / 2]
+}
+
 fn face(floor: &mut Floor, aim: &str, guard: &str) {
     for (what, to) in [("aim", aim), ("guard", guard)] {
         floor.order(&order(json!({"do": what, "to": to}))).unwrap();
@@ -612,10 +617,11 @@ fn a_shot_ends_where_the_ball_goes() {
                     assert_eq!(given["goal"], json!(shot.by.team), "{at}");
                 }
                 Ending::Touch { .. } => {
-                    assert_eq!(aim, guard, "{at}");
-                    // ポストへ落とされた直後は、キーパーがまだ横へ動きながら手を出すので、もっとずれる。
+                    // 近くから打たれると、前へ出たキーパーは、手を出した所と違っても体に当てる。
                     let pivot = shot.by.id == Id::Player(number(&"PV".into()));
-                    let most = if pivot { 0.12 } else { SLIP };
+                    assert!(pivot || aim == guard, "{at}");
+                    // ポストへ落とされた直後は、キーパーがまだ横へ動きながら手を出すので、もっとずれる。
+                    let most = if pivot { 0.10 } else { SLIP };
                     assert!(met < most && nearest > -SLIP, "{at}: {met:.2} m");
                     assert_eq!(given["restart"]["throw"], stopped, "{at}");
                 }
@@ -628,6 +634,64 @@ fn a_shot_ends_where_the_ball_goes() {
         }
     }
     assert!(blocked > 0);
+}
+
+/// キーパーは、守りの前から打つ人には下がって待ち、守りの裏で受けたポストには、打たれるまでに前へ出る。
+/// 前へ出ても、同じ隅へ打たれれば止めて、ボールを拾う。マンツーマンでは、遠くへ走り込んだポストに間に合わないことがある。
+#[test]
+fn the_keeper_comes_out_to_a_shooter_up_close() {
+    let (defense, _, moves) = read();
+    let feed = order(json!({"do": "feed", "to": "PV"}));
+    let (mut back, mut pivot) = (Vec::new(), Vec::new());
+    for (name, corner) in names(&defense)
+        .into_iter()
+        .flat_map(|n| CORNERS.map(|c| (n, c)))
+    {
+        let mut warm = facing(corner, corner);
+        warm.foresee(&formation_of("defense", name)).unwrap();
+        for (m, fed) in moves.iter().flat_map(|m| [(m, false), (m, true)]) {
+            let mut floor = warm.clone();
+            if fed {
+                floor.order(&feed).unwrap();
+            }
+            let dots = floor.foresee(&move_of(&m.name)).unwrap();
+            let at = format!("{}・{corner}", dots.title);
+            let Some(shot) = dots.shots.first().filter(|s| s.restart.is_some()) else {
+                assert!(!dots.fouls.is_empty(), "{at}");
+                continue;
+            };
+            let keeper = Person {
+                team: shot.by.team.other(),
+                id: Id::Player(1),
+            };
+            let out = |t: f64| {
+                let track = &dots.people[&keeper];
+                between(track[(t / dots.every) as usize], dots.goal)
+            };
+            let depths = [shot.release - 1.5, shot.release].map(out);
+            if shot.by.id == Id::Player(number(&"PV".into())) {
+                let stopped = matches!(shot.result, Ending::Touch { by, .. } if by == keeper);
+                assert!(stopped || name == "マンツーマン", "{at}");
+                let picked = shot.restart.as_ref().unwrap().at - shot.ends;
+                assert!(picked > 0.3, "{at}: {picked:.2} 秒で拾う");
+                pivot.push(depths);
+            } else {
+                back.push(depths);
+            }
+        }
+    }
+    let half = |all: &[[f64; 2]], i: usize| half(all.iter().map(|d| d[i]).collect());
+    assert!(pivot.len() > 50 && back.len() > 50);
+    let (early, late) = (half(&back, 0), half(&back, 1));
+    assert!(
+        early < 1.1 && late < 1.1,
+        "バックに {early:.2} → {late:.2} m"
+    );
+    let (early, late) = (half(&pivot, 0), half(&pivot, 1));
+    assert!(
+        early < 1.1 && late > 1.4,
+        "ポストに {early:.2} → {late:.2} m"
+    );
 }
 
 /// 止めに動くキーパーと、動き出す時刻と、手を出す所。
@@ -701,10 +765,6 @@ fn the_keeper_waits_low_on_wide_feet() {
             }
         }
     }
-    let half = |mut all: Vec<f64>| {
-        all.sort_by(f64::total_cmp);
-        all[all.len() / 2]
-    };
     let saves = wide.len();
     let (wide, stood) = (half(wide), half(stood));
     assert!((0.75..1.05).contains(&wide), "足首の間が {wide:.2} m");

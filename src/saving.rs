@@ -2,11 +2,47 @@
 
 use std::array::from_fn;
 
-use crate::gait::SHOT_SWING;
+use serde::{Deserialize, Serialize};
+
+use crate::blocking;
+use crate::gait::{SHOT_SWING, jump};
 use crate::play::{Contact, FOOT_LENGTH, Kind, Point3, Side};
 use crate::pose::{turn, usual_open};
 use crate::scene::{Id, Person, Team};
 use crate::touch::{Solo, Touch};
+
+/// 打つ人の、何を見て動き出すか。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cue {
+    /// 腰と胸を開き切るところ。
+    #[default]
+    Open,
+    /// 踏み切る足が着くところ。近くで跳ぶ人には、投げ始めるのを待つと間に合わない。
+    Plant,
+}
+
+impl Cue {
+    pub fn is_open(&self) -> bool {
+        *self == Cue::Open
+    }
+
+    /// それを見てから、動き出すまで（秒）。踏み切る足を見るのは、跳んで手を出す守りと同じ。
+    pub fn after(self) -> f64 {
+        match self {
+            Cue::Open => AFTER,
+            Cue::Plant => blocking::AFTER,
+        }
+    }
+
+    /// 動き出す時刻。`takeoff` は、跳ぶ人が踏み切る時刻。
+    pub fn start(self, release: f64, takeoff: f64) -> f64 {
+        match self {
+            Cue::Open => start(release),
+            Cue::Plant => takeoff - jump::PLANT_TO_TAKEOFF + self.after(),
+        }
+    }
+}
 
 /// 打つ人が腰と胸を開き切るのを見てから、動き出すまで（秒）。
 pub const AFTER: f64 = 0.21;
@@ -148,6 +184,23 @@ impl Form {
         let left = 1.0 - on(REACH, self.feet[0].down);
         share * on(PUSHED, REACH).powi(2) + (1.0 - share) * (1.0 - left * left)
     }
+
+    /// 前へ `speed`（m/秒）で動きながら止めに行く人が、踏み出した足が着いて止まるまでに、前へ進む長さ。
+    pub fn glide(&self, speed: f64) -> f64 {
+        speed.max(0.0) * self.feet[0].down / 2.0
+    }
+
+    /// 動き出して `t` 秒で、そのうちのどれだけを進んだか（0〜1）。
+    pub fn glided(&self, t: f64) -> f64 {
+        let left = 1.0 - (t / self.feet[0].down).clamp(0.0, 1.0);
+        1.0 - left * left
+    }
+
+    /// そのときに、進む長さの何倍の速さ（1 秒あたり）で動いているか。
+    pub fn gliding(&self, t: f64) -> f64 {
+        let down = self.feet[0].down;
+        2.0 * (1.0 - (t / down).clamp(0.0, 1.0)) / down
+    }
 }
 
 /// 打たれるのに構えているときの、体の真ん中から足までの横の長さ（m）。見えている足（src/steps.rs）も、これを使う。
@@ -157,6 +210,8 @@ pub const STANCE: f64 = 0.46;
 pub const WITHIN: [f64; 2] = [8.0, 13.0];
 /// 踏み出す足は、球が横を通る所までの長さの、何倍の所に着くか。脚が届く所まで（仮の値）。
 const BEYOND: f64 = 1.5;
+/// 遠い足は、動かす長さがこれより短ければ、着いたままにする（m。仮の値）。
+const STAYS: f64 = 0.05;
 
 /// 放す時刻から、キーパーが動き出す時刻。
 pub fn start(release: f64) -> f64 {
@@ -169,6 +224,8 @@ pub struct Dive {
     /// 動き出すときの、腰の所と胸の向き（度）。
     pub from: [f64; 2],
     pub deg: f64,
+    /// 前へ動いていた勢いで、胸の向きへ進む長さ（m）。
+    pub glide: f64,
     /// 手を出す所。
     pub reach: Point3,
 }
@@ -213,7 +270,7 @@ impl Dive {
 
     /// 踏み出した足が着いて、腰が落ち着く所。
     pub fn rest(&self) -> [f64; 2] {
-        self.beside(0.0, self.form().shifted(self.foot()))
+        self.beside(self.glide, self.form().shifted(self.foot()))
     }
 
     /// 着く順の、どちらの足か。
@@ -229,7 +286,7 @@ impl Dive {
         let form = self.form();
         let (middle, deg) = match to {
             Landing::Out => (
-                self.beside(form.out[0], self.foot()),
+                self.beside(self.glide + form.out[0], self.foot()),
                 was - self.side().sign() * form.toe_out,
             ),
             Landing::Trailing(off) => {
@@ -237,7 +294,12 @@ impl Dive {
                 let middle = toe(stood, was + 180.0);
                 let aside = (0..2).map(|i| (middle[i] - self.from[i]) * near[i]);
                 let left = form.shifted(self.foot()) - off - aside.sum::<f64>();
-                return Some((from_fn(|i| stood[i] + left.max(0.0) * near[i]), was));
+                let on = turn(self.deg, [self.glide, 0.0, 0.0]);
+                let [x, y] = from_fn(|i| left.max(0.0) * near[i] + on[i]);
+                if x.hypot(y) < STAYS {
+                    return Some((stood, was));
+                }
+                return Some(([stood[0] + x, stood[1] + y], was));
             }
             Landing::Under => return None,
         };
