@@ -27,6 +27,7 @@ use crate::gait::jump;
 use crate::moves::{CastMove, MOST_STEPS};
 use crate::play::Point3;
 use crate::rebound::Line;
+use crate::saving::Cue;
 use crate::scene::{Id, Person, Team};
 use crate::steps::{self, Blocked, Dots, Ending, Foul, Leap, Pass, Shot};
 pub use attack::Aim;
@@ -139,6 +140,7 @@ struct Flown {
     shot: attack::Shot,
     /// 手を出す所は、`shot` と同じゴールから見た所。
     save: Option<steps::Save>,
+    again: Option<steps::Save>,
     /// 跳んで手を出す人。
     block: Option<Person>,
     /// 棒人形で、攻めているゴール。
@@ -432,8 +434,10 @@ impl Floor {
                 let attack = self.attack_mut()?;
                 attack.feed = Some(attack.squad.index(to)?);
             }
-            Order::Guard { to: Aim::Wide } => {
-                return Err("キーパーは、枠の外へは手を出しません".into());
+            Order::Guard {
+                to: Aim::Wide | Aim::Lob,
+            } => {
+                return Err("キーパーが手を出す側は、4 つの隅から選びます".into());
             }
             Order::Guard { to } => self.guard = *to,
             Order::Move {
@@ -618,7 +622,9 @@ impl Floor {
     /// キーパーを動かす。打つ人が投げ始めるまでは、ボールを追う。
     fn keep(&mut self, dt: f64, v: [Point; PEOPLE]) {
         let Some(attack) = &self.attack else { return };
-        if self.keepers[0].save.is_none() || attack.shot.is_none() {
+        if let Some(shot) = attack.shot.as_ref().filter(|shot| shot.lobbed()) {
+            self.keepers[0].drop_back(shot, dt);
+        } else if self.keepers[0].save.is_none() || attack.shot.is_none() {
             let (ball, foes) = (self.ball(attack), &self.defense.squad.shown);
             let live = self.restart.is_none();
             let holder = live.then(|| (attack.holder, attack.squad.shown[attack.holder]));
@@ -869,17 +875,25 @@ impl Floor {
                 Stage::ToCentre(_) | Stage::ToThrower(_) | Stage::Thrown(_) => Ball::Flying(holder),
                 Stage::Taken => Ball::Held(holder),
             },
-            (None, Some(s)) => Ball::Shot(Box::new(Flown {
-                by: holder,
-                shot: s.clone(),
-                save: self.keepers[0].save.map(|save| steps::Save {
-                    by: person(self.attacker.other(), 0),
-                    sees: save.sees,
-                    reach: save.reach,
-                }),
-                block: s.block.map(|block| foe(block.by)),
-                end,
-            })),
+            (None, Some(s)) => {
+                let keeper = &self.keepers[0];
+                let [missed, save] = [keeper.missed, keeper.save].map(|save| {
+                    save.map(|save| steps::Save {
+                        by: person(self.attacker.other(), 0),
+                        sees: save.sees,
+                        after: (save.sees == Cue::Release).then_some(save.start - s.release),
+                        reach: save.reach,
+                    })
+                });
+                Ball::Shot(Box::new(Flown {
+                    by: holder,
+                    shot: s.clone(),
+                    save: missed.or(save),
+                    again: missed.and(save),
+                    block: s.block.map(|block| foe(block.by)),
+                    end,
+                }))
+            }
             (None, None) if attack.flying.is_some() => Ball::Flying(holder),
             (None, None) => Ball::Held(holder),
         };
@@ -1166,6 +1180,10 @@ impl Flown {
             let [x, y] = on_court(self.end, [x, y]);
             [x, y, z]
         };
+        let placed = |save: steps::Save| steps::Save {
+            reach: court(save.reach),
+            ..save
+        };
         let (ends, result) = match (&s.off, &s.ended) {
             (Some(Loose { met, .. }), _) => {
                 let result = Ending::Touch {
@@ -1227,10 +1245,8 @@ impl Flown {
                 takeoff,
                 landing: takeoff + landing,
             }),
-            save: self.save.map(|save| steps::Save {
-                reach: court(save.reach),
-                ..save
-            }),
+            save: self.save.map(placed),
+            again: self.again.map(placed),
             block: self.block,
             off,
             restart: None,

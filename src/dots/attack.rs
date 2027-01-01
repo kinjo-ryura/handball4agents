@@ -20,8 +20,9 @@ use crate::court::{GOAL_AREA, HALF_GOAL};
 use crate::formation::{Formations, PEOPLE};
 use crate::gait::{CADENCE, PASS_OPEN, beat, jump, stride};
 use crate::moves::{self, MOST_STEPS};
-use crate::play::{BALL_RADIUS, Point3, Side};
+use crate::play::{BALL_RADIUS, GRAVITY, Point3, Side};
 use crate::pose::fly;
+use crate::saving::Cue;
 use crate::scene::BodyPart;
 use crate::steps::{FRONT_FOOT, HEIGHT, IN_AIR};
 
@@ -76,6 +77,8 @@ const JUMP_HALT: f64 = 0.4;
 const FLOOR_HALT: f64 = 1.1;
 /// シュートの速さ（m/秒。守りの前で跳ぶ大学生の実験の値）。
 const SHOT: f64 = 23.0;
+/// 山なりに打つボールが、手を離れるときの上向きの角度（度）。
+const LOFT: f64 = 45.0;
 /// 狙う所の、ゴールの中央から横への長さと、高さ（m）。枠の外は、柱の脇を外れる（仮の値）。
 const ASIDE: f64 = 1.0;
 const WIDE: f64 = 1.9;
@@ -100,6 +103,8 @@ pub enum Aim {
     RightHigh,
     /// 遠い側の柱の脇。
     Wide,
+    /// キーパーの頭の上を、山なりに越して、ゴールの中央へ。
+    Lob,
 }
 
 impl Aim {
@@ -115,6 +120,7 @@ impl Aim {
             Aim::RightLow => (ASIDE, LOW),
             Aim::RightHigh => (ASIDE, HIGH),
             Aim::Wide => (far * WIDE, LOW),
+            Aim::Lob => (0.0, HIGH),
         };
         [x, 0.0, high]
     }
@@ -274,6 +280,8 @@ pub struct Shot {
     /// 放す所と、狙う所。
     pub from: Point3,
     pub aim: Point3,
+    /// 山なりに打つか。
+    pub lob: bool,
     pub release: f64,
     /// 床からなら無い。
     pub landing: Option<f64>,
@@ -1443,6 +1451,7 @@ impl RunUp {
 impl Shot {
     fn new(from: Point, v: Point, jumps: bool, aim: Aim, hand: Side) -> Self {
         let far = if from[0] > 0.0 { -1.0 } else { 1.0 };
+        let lob = aim == Aim::Lob;
         let aim = aim.on_line(far);
         let (release, landing, halt, [front, aside, high]) = if jumps {
             let landing = jump::TAKEOFF_TO_LANDING;
@@ -1457,15 +1466,24 @@ impl Shot {
         let way = heading(body, to);
         let right = [-way[1], way[0]];
         let hand = ahead(ahead(body, way, front), right, hand.sign() * aside);
+        let long = between(hand, to);
+        let flight = if lob {
+            // 始めの向きが `LOFT` になる時間。落ちる分は、上げた分と、放す所と狙う所の高さの差を足したもの。
+            let falls = long * LOFT.to_radians().tan() + high - aim[2];
+            (2.0 * falls / GRAVITY).sqrt()
+        } else {
+            long / SHOT
+        };
         Shot {
             t: 0.0,
             v,
             far,
             from: [hand[0], hand[1], high],
             aim,
+            lob,
             release,
             landing,
-            arrives: release + between(hand, to) / SHOT,
+            arrives: release + flight,
             halt,
             block: None,
             off: None,
@@ -1502,8 +1520,39 @@ impl Shot {
     pub fn ball(&self, t: f64) -> Point3 {
         match &self.off {
             Some(off) if t > off.met.at => off.met.path.at(t - off.met.at),
-            _ => self.towards(self.aim, t),
+            _ => {
+                let gone = (t - self.release) / self.flight();
+                fly(self.from, self.aim, self.flight(), gone.clamp(0.0, 1.0))
+            }
         }
+    }
+
+    /// 放してから、ゴールラインに着くまで（秒）。
+    pub fn flight(&self) -> f64 {
+        self.arrives - self.release
+    }
+
+    /// ゴールラインから `y` の所を通るのは、飛ぶ時間のどれだけが過ぎたときか（0〜1）。
+    pub fn gone(&self, y: f64) -> f64 {
+        (self.from[1] - y) / self.from[1]
+    }
+
+    /// 山なりに上がったのを、キーパーが見分けた後か。
+    pub fn lobbed(&self) -> bool {
+        self.lob && self.off.is_none() && self.t >= Cue::Release.start(self.release, 0.0)
+    }
+
+    /// ふつうの速さで `to` へ打ったときの、飛ぶ時間。
+    pub fn usual_flight(&self, to: Point3) -> f64 {
+        between([self.from[0], self.from[1]], [to[0], to[1]]) / SHOT
+    }
+
+    /// 山なりのボールが、`high` の高さまで下りてくる時刻。
+    pub fn comes_down(&self, high: f64) -> f64 {
+        let total = self.flight();
+        let up = (self.aim[2] - self.from[2]) / total + GRAVITY / 2.0 * total;
+        let root = up * up + 2.0 * GRAVITY * (self.from[2] - high);
+        self.release + (up + root.max(0.0).sqrt()) / GRAVITY
     }
 
     /// 今、踏み切ったところか。
@@ -1534,13 +1583,6 @@ impl Shot {
                 how,
             }),
         };
-    }
-
-    /// 同じ速さで `to` へ打ったときの、ボールの所。
-    pub fn towards(&self, to: Point3, t: f64) -> Point3 {
-        let total = self.arrives - self.release;
-        let gone = ((t - self.release) / total).clamp(0.0, 1.0);
-        fly(self.from, to, total, gone)
     }
 }
 

@@ -21,6 +21,8 @@ pub enum Cue {
     Open,
     /// 踏み切る足が着くところ。近くで跳ぶ人には、投げ始めるのを待つと間に合わない。
     Plant,
+    /// ボールが手を離れて、山なりに上がるところ。
+    Release,
 }
 
 impl Cue {
@@ -31,17 +33,23 @@ impl Cue {
     /// それを見てから、動き出すまで（秒）。踏み切る足を見るのは、跳んで手を出す守りと同じ。
     pub fn after(self) -> f64 {
         match self {
-            Cue::Open => AFTER,
+            Cue::Open | Cue::Release => AFTER,
             Cue::Plant => blocking::AFTER,
         }
     }
 
-    /// 動き出す時刻。`takeoff` は、跳ぶ人が踏み切る時刻。
-    pub fn start(self, release: f64, takeoff: f64) -> f64 {
+    /// それが起きる時刻。`takeoff` は、跳ぶ人が踏み切る時刻。
+    pub fn seen(self, release: f64, takeoff: f64) -> f64 {
         match self {
-            Cue::Open => start(release),
-            Cue::Plant => takeoff - jump::PLANT_TO_TAKEOFF + self.after(),
+            Cue::Open => usual_open(release - SHOT_SWING, release),
+            Cue::Plant => takeoff - jump::PLANT_TO_TAKEOFF,
+            Cue::Release => release,
         }
+    }
+
+    /// 動き出す時刻。
+    pub fn start(self, release: f64, takeoff: f64) -> f64 {
+        self.seen(release, takeoff) + self.after()
     }
 }
 
@@ -230,11 +238,6 @@ const BEYOND: f64 = 1.5;
 const STAYS: f64 = 0.05;
 /// 前へ動きながら踏み替える足が、宙にある長さ（秒。仮の値）。
 const QUICKLY: f64 = 0.15;
-
-/// 放す時刻から、キーパーが動き出す時刻。
-pub fn start(release: f64) -> f64 {
-    usual_open(release - SHOT_SWING, release) + AFTER
-}
 
 /// 1 回止めに行く動き。所はコートの座標で、時刻は動き出してからの秒数。
 #[derive(Debug, Clone, Copy)]

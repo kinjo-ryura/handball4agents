@@ -17,7 +17,7 @@ const USAGE: &str = "\
         hb4 formation 守りの並び.json [攻めの並び.json [攻めの動き.json]] （並びを切り替え、動きを再生して見る HTML を出す）
 
 終了コード: 0 = 判定できた / 3 = 判断が足りない（question に答えて渡し直す）/ 1 = 場面が読めないか、成り立たない
-ボタン: defense=5-1（守りの並び）・attack=2-4（攻めの並び）・steps=2（受けてから進む歩数）・aim=near_high（打つ人が狙う所。far_low・far_high・near_low・near_high・left_low・left_high・right_low・right_high・wide）・feed=PV（次に打つ人が、打たずに、跳んで宙から出す相手）・guard=far_low（キーパーが手を出す側。wide のほかは同じ）・move=すぐ打つ（センター）（決まった動き）・round=すぐ打つ（センター）（守っていた側も同じ動きで返す）・whole（ここから後のボタンを、間を飛ばさずに 1 本で出す）
+ボタン: defense=5-1（守りの並び）・attack=2-4（攻めの並び）・steps=2（受けてから進む歩数）・aim=near_high（打つ人が狙う所。far_low・far_high・near_low・near_high・left_low・left_high・right_low・right_high・wide・lob（キーパーの頭の上を、山なりに越す））・feed=PV（次に打つ人が、打たずに、跳んで宙から出す相手）・guard=far_low（キーパーが手を出す側。wide と lob のほかは同じ）・move=すぐ打つ（センター）（決まった動き）・round=すぐ打つ（センター）（守っていた側も同じ動きで返す）・whole（ここから後のボタンを、間を飛ばさずに 1 本で出す）
 場面の書き方と、使える出来事・状態・判断は docs/scene.md。プレーの書き方は docs/play.md、並びの書き方は docs/formation.md。";
 
 fn main() -> ExitCode {

@@ -8,7 +8,7 @@ use handball4agents::gait::jump;
 use handball4agents::play::{self, Kind, Play, Point3, Sign, Target};
 use handball4agents::play_scene::TimedEvent;
 use handball4agents::pose::{Joints, Motion};
-use handball4agents::saving::{self, Form};
+use handball4agents::saving::{self, Cue, Form};
 use handball4agents::scene::{Event, Id, Person, Team};
 use handball4agents::steps::{Dots, Ending, Stop};
 use handball4agents::{formation, moves, play_scene, steps, touch};
@@ -550,8 +550,10 @@ fn a_shot_ends_where_the_ball_goes() {
     let (.., moves) = read();
     let mut blocked = 0;
     for formation in ["6-0", "5-1", "3-2-1"] {
-        let aims = CORNERS.into_iter().chain(["wide"]);
-        let lined = aims.flat_map(|aim| CORNERS.map(|guard| (aim, guard)));
+        let aims = CORNERS.into_iter().chain(["wide", "lob"]);
+        // 山なりのボールには、どの隅へ手を出すかは効かない。
+        let guards = |aim| &CORNERS[..if aim == "lob" { 1 } else { CORNERS.len() }];
+        let lined = aims.flat_map(|aim| guards(aim).iter().map(move |guard| (aim, *guard)));
         let lined = lined.map(|(aim, guard)| {
             let mut floor = facing(aim, guard);
             floor.foresee(&formation_of("defense", formation)).unwrap();
@@ -621,9 +623,9 @@ fn a_shot_ends_where_the_ball_goes() {
                     // 遠くからでも、左右が合っていれば、体のすぐ脇を通る球は当たる。
                     let pivot = shot.by.id == Id::Player(number(&"PV".into()));
                     let side = |corner: &str| corner.starts_with("far");
-                    assert!(pivot || side(aim) == side(guard), "{at}");
-                    // ポストへ落とされた直後は、キーパーがまだ横へ動きながら手を出すので、もっとずれる。
-                    let most = if pivot { 0.10 } else { SLIP };
+                    assert!(pivot || aim == "lob" || side(aim) == side(guard), "{at}");
+                    // ポストへ落とされた直後と、山なりのボールには、キーパーがまだ動きながら手を出すので、もっとずれる。
+                    let most = if pivot || aim == "lob" { 0.10 } else { SLIP };
                     assert!(met < most && nearest > -SLIP, "{at}: {met:.2} m");
                     assert_eq!(given["restart"]["throw"], stopped, "{at}");
                 }
@@ -694,6 +696,65 @@ fn the_keeper_comes_out_to_a_shooter_up_close() {
     assert!(
         early < 1.1 && late > 1.7 && after > late + 0.3,
         "ポストに {early:.2} → {late:.2} → {after:.2} m"
+    );
+}
+
+/// 山なりのボールは、前へ出たキーパーの頭の上を越えて入る。前へ出ていなければ、下がって、下りてきた所を取れる。
+/// 遠くからなら、必ず取る。近くからなら、もう隅へ動いているので、立て直せたときだけ。
+#[test]
+fn a_lob_beats_only_a_keeper_who_came_out() {
+    let (.., moves) = read();
+    let feed = order(json!({"do": "feed", "to": "PV"}));
+    let (mut over, mut caught, mut again) = (0, 0, 0);
+    for (formation, guard) in ["6-0", "5-1", "3-2-1", "4-2", "3-3"]
+        .into_iter()
+        .flat_map(|f| CORNERS.map(|guard| (f, guard)))
+    {
+        let mut warm = facing("lob", guard);
+        warm.foresee(&formation_of("defense", formation)).unwrap();
+        for (m, fed) in moves.iter().flat_map(|m| [(m, false), (m, true)]) {
+            if !fed && guard != CORNERS[0] {
+                continue;
+            }
+            let mut floor = warm.clone();
+            if fed {
+                floor.order(&feed).unwrap();
+            }
+            let dots = floor.foresee(&move_of(&m.name)).unwrap();
+            let at = format!("{}・キーパーは {guard}", dots.title);
+            let Some(shot) = dots.shots.first().filter(|s| s.restart.is_some()) else {
+                assert!(!dots.fouls.is_empty(), "{at}");
+                continue;
+            };
+            let keeper = Person {
+                team: shot.by.team.other(),
+                id: Id::Player(1),
+            };
+            let out = |t: f64| {
+                let track = &dots.people[&keeper];
+                between(track[(t / dots.every) as usize], dots.goal)
+            };
+            let depth = out(shot.release);
+            let saved = matches!(shot.result, Ending::Touch { by, .. } if by == keeper);
+            let near = shot.by.id == Id::Player(number(&"PV".into()));
+            assert!(near || saved, "{at}: {depth:.2} m 前");
+            assert!(!saved || depth < 1.3, "{at}: {depth:.2} m 前");
+            assert!(!saved || out(shot.ends) < depth, "{at}: 下がらない");
+            assert_eq!(near && saved, saved && shot.again.is_some(), "{at}");
+            let first = if near { Cue::Plant } else { Cue::Release };
+            assert_eq!(shot.save.unwrap().sees, first, "{at}");
+            // 跳んだ守りの手の上を通る。当たると、手を出していないキーパーを、ボールが素通りする。
+            assert!(shot.off.is_none(), "{at}");
+            match (near, saved) {
+                (true, true) => again += 1,
+                (true, false) => over += 1,
+                _ => caught += 1,
+            }
+        }
+    }
+    assert!(
+        over > 100 && caught > 50 && again > 0,
+        "{over} 本が入り、{caught} 本を取り、{again} 本は立て直して取る"
     );
 }
 
@@ -2304,7 +2365,8 @@ fn orders_that_cannot_be_done_are_refused() {
         (order(json!({"do": "pass", "to": "XX"})), "XX"),
         (order(json!({"do": "feed", "to": "XX"})), "XX"),
         (Order::Paces { steps: 4 }, "3 歩まで"),
-        (order(json!({"do": "guard", "to": "wide"})), "枠の外"),
+        (order(json!({"do": "guard", "to": "wide"})), "4 つの隅"),
+        (order(json!({"do": "guard", "to": "lob"})), "4 つの隅"),
     ] {
         let e = full.order(&what).unwrap_err();
         assert!(e.contains(why), "{what:?}: {e}");
