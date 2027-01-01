@@ -292,8 +292,11 @@ impl Restart {
                 ..Restart::falling(fall, [x, LENGTH - REACH], None)
             };
         }
-        let roll = [[x, y], [x, y + REBOUND]].map(flip);
-        Restart::falling(Fall::Roll(roll), beside(roll[1], keeper.settles()), None)
+        // 止めた人は、当たった後も進む。ボールがその分だけ先へ落ちないと、体がボールを通り抜ける。
+        let (hit, rest) = (flip([x, y]), keeper.settles());
+        let stops = [0, 1].map(|i| hit[i] + rest[i] - keeper.at[i]);
+        let roll = [hit, [stops[0], stops[1] - REBOUND]];
+        Restart::falling(Fall::Roll(roll), beside(roll[1], rest), None)
     }
 
     /// 守りが `on` をつかんで止めた。攻めは、もう並びの所へ向かっている。
@@ -408,10 +411,7 @@ impl Restart {
                 }
                 (Some(_), _) => Some(Stage::Taken),
                 (None, Fall::Off { rest: None, .. }) => Some(Stage::Kept),
-                (None, _) => {
-                    let there = keeper.save.is_none() && between(keeper.at, self.stand) < NEAR;
-                    there.then_some(Stage::Kept)
-                }
+                (None, _) => keeper.picks(self.stand).then_some(Stage::Kept),
             },
             Stage::Stopped => {
                 let to = self.runner.expect("投げる人は決まっている");

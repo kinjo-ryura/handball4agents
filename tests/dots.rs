@@ -618,8 +618,10 @@ fn a_shot_ends_where_the_ball_goes() {
                 }
                 Ending::Touch { .. } => {
                     // 近くから打たれると、前へ出たキーパーは、手を出した所と違っても体に当てる。
+                    // 遠くからでも、左右が合っていれば、体のすぐ脇を通る球は当たる。
                     let pivot = shot.by.id == Id::Player(number(&"PV".into()));
-                    assert!(pivot || aim == guard, "{at}");
+                    let side = |corner: &str| corner.starts_with("far");
+                    assert!(pivot || side(aim) == side(guard), "{at}");
                     // ポストへ落とされた直後は、キーパーがまだ横へ動きながら手を出すので、もっとずれる。
                     let most = if pivot { 0.10 } else { SLIP };
                     assert!(met < most && nearest > -SLIP, "{at}: {met:.2} m");
@@ -668,7 +670,7 @@ fn the_keeper_comes_out_to_a_shooter_up_close() {
                 let track = &dots.people[&keeper];
                 between(track[(t / dots.every) as usize], dots.goal)
             };
-            let depths = [shot.release - 1.5, shot.release].map(out);
+            let depths = [-1.5, 0.0, 0.3].map(|after| out(shot.release + after));
             if shot.by.id == Id::Player(number(&"PV".into())) {
                 let stopped = matches!(shot.result, Ending::Touch { by, .. } if by == keeper);
                 assert!(stopped || name == "マンツーマン", "{at}");
@@ -680,17 +682,18 @@ fn the_keeper_comes_out_to_a_shooter_up_close() {
             }
         }
     }
-    let half = |all: &[[f64; 2]], i: usize| half(all.iter().map(|d| d[i]).collect());
+    let half = |all: &[[f64; 3]], i: usize| half(all.iter().map(|d| d[i]).collect());
     assert!(pivot.len() > 50 && back.len() > 50);
     let (early, late) = (half(&back, 0), half(&back, 1));
     assert!(
         early < 1.1 && late < 1.1,
         "バックに {early:.2} → {late:.2} m"
     );
-    let (early, late) = (half(&pivot, 0), half(&pivot, 1));
+    // 打たれた後も、止まらずに前へ進む。
+    let [early, late, after] = [0, 1, 2].map(|i| half(&pivot, i));
     assert!(
-        early < 1.1 && late > 1.4,
-        "ポストに {early:.2} → {late:.2} m"
+        early < 1.1 && late > 1.7 && after > late + 0.3,
+        "ポストに {early:.2} → {late:.2} → {after:.2} m"
     );
 }
 
@@ -801,7 +804,9 @@ fn the_keeper_stands_for_high_balls_and_slides_for_low_ones() {
                 assert!(sat.hips[2] < 0.45, "{at}: 腰が {:.2} m", sat.hips[2]);
                 let legs = [0, 1].map(|i| knee(&sat, i));
                 let [bent, long] = [legs[0].min(legs[1]), legs[0].max(legs[1])];
-                assert!(long > 0.9 && bent < 0.8, "{at}: 脚の伸び {legs:.2?}");
+                // 前へ動きながら滑り込むと、足が着いた後も腰が寄るので、伸ばした膝も少し曲がる。120 度まで。
+                let straight = 60_f64.to_radians().sin();
+                assert!(long > straight && bent < 0.8, "{at}: 脚の伸び {legs:.2?}");
                 let stretched = usize::from(legs[1] > legs[0]);
                 assert!(
                     sat.toe[stretched][2] > sat.heel[stretched][2] + 0.05,

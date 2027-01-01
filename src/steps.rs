@@ -21,7 +21,7 @@ const KEEPER: Id = Id::Player(1);
 /// 規則で、持って進めるのは 3 歩まで（7:3）。
 const MOST_STEPS: usize = 3;
 /// 立っている人が踏み直す、足のずれ（m）と向きのずれ（度）。
-const OFF: f64 = 0.15;
+pub const OFF: f64 = 0.15;
 const TWISTED: f64 = 40.0;
 /// 進む向きへ胸を向ける割合。速いほど、進む向きを向く。
 const TURNED_TO_RUN: [(f64, f64); 4] = [(2.0, 0.0), (2.5, 0.27), (3.5, 0.7), (4.5, 0.95)];
@@ -1298,12 +1298,6 @@ impl Dots {
                 && next > start
             {
                 save = saves.next();
-                // 動きながら止めに行くなら、次の足を早めて、体の下に両足を着いた所から動き出す。
-                let behind = usize::from(last.foot == Side::Left);
-                if start - last.down > IN_AIR {
-                    let gathered = gather(&mut done[standing[behind]], start, start);
-                    done.extend(gathered);
-                }
                 let (from, deg) = (path.at(start), body.chest(start));
                 let (v, front) = (path.velocity(start), heading(deg));
                 let speed = v[0] * front[0] + v[1] * front[1];
@@ -1314,6 +1308,22 @@ impl Dots {
                     glide,
                     reach,
                 };
+                // 動きながら止めに行くなら、次の足を早めて、体の下に両足を着いた所から動き出す。
+                // 前へ動き続けるなら、踏み出す足を、上げるまでの間に体がその上を通る所へ着く。
+                let (was, over, stood) = match dive.passes() {
+                    Some(after) => {
+                        let near = standing[usize::from(dive.side() == Side::Right)];
+                        (near, start + after, done[near].down)
+                    }
+                    None => {
+                        let behind = standing[usize::from(last.foot == Side::Left)];
+                        (behind, start, last.down)
+                    }
+                };
+                if start - stood > IN_AIR {
+                    let gathered = gather(&mut done[was], start, over);
+                    done.extend(gathered);
+                }
                 for (side, fall) in dive.feet() {
                     let was = done.iter_mut().rfind(|c| c.foot == side);
                     let was = was.expect("両足とも、始めから着いている");
@@ -1323,6 +1333,10 @@ impl Dots {
                         continue;
                     }
                     was.up = start + fall.up;
+                    // 前へ動き続けるなら、動き出す前から着いている足は、上げる時まで待つと脚が伸び切る。
+                    if dive.passes().is_some() && was.down <= start {
+                        was.up = was.reached(was.up, |t| body.reach(t), path).max(start);
+                    }
                     let (toe, deg) =
                         to.unwrap_or_else(|| body.place(path, side, down, beat(pace(down))));
                     next = down + QUICK;

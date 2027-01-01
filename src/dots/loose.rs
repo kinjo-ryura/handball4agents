@@ -214,7 +214,7 @@ impl Chase {
     }
 }
 
-/// キーパーが、`t` 秒後までに `stand` へ着くか。止めに行っていたら、伸び切って止まってから拾いに行く。
+/// キーパーが、`t` 秒後までに `stand` へ着くか。止めに行っていたら、止まってから拾いに行く。
 fn comes(mut keeper: Keeper, stand: Point, t: f64) -> bool {
     keeper.rush = seen();
     let mut since = 0.0;
@@ -222,7 +222,7 @@ fn comes(mut keeper: Keeper, stand: Point, t: f64) -> bool {
         keeper.run(stand, CLIMB, TICK);
         since += TICK;
     }
-    keeper.save.is_none() && between(keeper.at, stand) < NEAR
+    keeper.picks(stand)
 }
 
 /// `from` にいる人が、`ball` を拾うときに立つ所。手が届くなら、そのまま。
