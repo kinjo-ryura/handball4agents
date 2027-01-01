@@ -17,6 +17,55 @@ pub(super) struct Offence {
     pub immediate: bool,
 }
 
+/// 段階ごとの、見えたこと。段階の名前で聞くと、知りたい判定そのものを、聞いた人に決めさせることになる。
+type Seen = &'static [(Level, &'static str)];
+
+/// 8:3〜8:6 の材料と例から。
+const FOUL_SEEN: Seen = &[
+    (
+        Level::None,
+        "ボールを取りにいく・前をふさぐなどの守りの中の軽い接触で、主に体をねらったものではない",
+    ),
+    (
+        Level::Progressive,
+        "主に体をねらった（つかむ・押す・ぶつかるなど）。下のどれにも当たらない",
+    ),
+    (
+        Level::Suspension,
+        "相手が危ないのに構わずした。例: 勢いが強い・速く走っている相手にした・長くつかんだ・引き倒した・頭や首に当たった・\
+         胴や投げる腕を強くたたいた・跳んだ相手の足をつかむなどして体勢を崩そうとした・すごい勢いでぶつかった",
+    ),
+    (
+        Level::Disqualification,
+        "けがをさせかねない危なさだった。例: 走る・跳ぶ・投げる途中の相手が、身を守れない崩れ方や落ち方をした・相手が身構えられない所へした・\
+         顔や首への特に激しい接触・相手の体を気に掛けない無謀なやり方",
+    ),
+    (
+        Level::DisqualificationWithReport,
+        "なぐる・蹴るような暴力に近かったか、大けがになりかねない特に危険なやり方だった。または、プレーと関係なく、わざとけがをさせようとした",
+    ),
+];
+
+/// 名前のある行為（`Act`）と比べて選ぶ。
+const CONDUCT_SEEN: Seen = &[
+    (
+        Level::Progressive,
+        "激しくない抗議・言葉や身ぶりで絡む・スローを遅らせる、と同じくらい",
+    ),
+    (
+        Level::Suspension,
+        "大声や激しい身ぶりの抗議・相手のボールになったのに放さない、と同じくらい",
+    ),
+    (
+        Level::Disqualification,
+        "見せつけるようにボールを投げ捨てる・中断中に相手へボールを投げつける・仕返し、と同じくらい",
+    ),
+    (
+        Level::DisqualificationWithReport,
+        "侮辱・脅し、と同じくらい",
+    ),
+];
+
 impl Engine<'_> {
     pub(super) fn foul(&mut self, by: Person, on: Person) -> Handled {
         if by == on {
@@ -25,9 +74,9 @@ impl Engine<'_> {
         self.void_action = self.table_whistle && self.state.stoppage.is_some();
         let level = self.ask_level(
             "severity",
-            "反則はどの段階か（位置・体の部位・動きの激しさ・影響を合わせて決める）",
+            "どんな反則に見えたか（した側の位置・当たった所・勢い・相手への影響を合わせて、一番近いもの）",
             &["8:2", "8:3", "8:4", "8:5", "8:6"],
-            true,
+            FOUL_SEEN,
         )?;
         let article = match level {
             Level::None => "8:2",
@@ -51,18 +100,9 @@ impl Engine<'_> {
         name: &str,
         text: &str,
         articles: &[&'static str],
-        with_none: bool,
+        seen: Seen,
     ) -> Result<Level, Stop> {
-        let mut levels = vec![
-            (Level::Progressive, "段階的な罰則（警告から）"),
-            (Level::Suspension, "すぐに 2 分間退場"),
-            (Level::Disqualification, "失格"),
-            (Level::DisqualificationWithReport, "失格と報告書"),
-        ];
-        if with_none {
-            levels.insert(0, (Level::None, "罰則なし"));
-        }
-        let choices = levels
+        let choices = seen
             .iter()
             .map(|(l, m)| Choice {
                 answer: json!(l),
@@ -132,9 +172,9 @@ impl Engine<'_> {
             Act::Other => {
                 let level = self.ask_level(
                     "severity",
-                    "スポーツマンシップに反する行為の、どの段階か",
+                    "スポーツマンシップに反する行為は、どれと同じくらいに見えたか",
                     &["8:7", "8:8", "8:9", "8:10"],
-                    false,
+                    CONDUCT_SEEN,
                 )?;
                 let article = match level {
                     None | Progressive => "8:7",
