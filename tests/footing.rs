@@ -1,6 +1,7 @@
 //! 足から体を出す試し（src/footing.rs）。
 
-use handball4agents::footing::{Script, Walk, Wish, walk};
+use handball4agents::footing::{Contact, Script, Shot, Walk, Wish, walk};
+use handball4agents::pose::Joints;
 
 const HEIGHT: f64 = 1.85;
 
@@ -13,6 +14,7 @@ fn walked(wishes: &[(f64, f64, f64)], duration: f64) -> Walk {
             .iter()
             .map(|&(at, speed, deg)| Wish { at, speed, deg })
             .collect(),
+        shot: None,
         duration,
     })
 }
@@ -94,8 +96,18 @@ fn apart(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 #[test]
 fn 脚は骨より長く描かれず_足は床に潜らず_腰は落ちない() {
-    let w = story();
-    for t in frames(&w) {
+    whole(&story());
+}
+
+#[test]
+fn 跳んで打つ人も_骨の長さが変わらず_床に潜らない() {
+    for (speed, hand) in [(2.5, 1), (4.5, 1), (4.5, 0), (5.5, 1)] {
+        whole(&shooting(speed, hand));
+    }
+}
+
+fn whole(w: &Walk) {
+    for t in frames(w) {
         let j = w.joints(t);
         assert!(j.hips[2] > 0.35 * HEIGHT, "{t} 秒で腰 {} m", j.hips[2]);
         for side in [0, 1] {
@@ -252,5 +264,232 @@ fn 長く立っていた人のかかとは_動き出すまで床にある() {
         for heel in w.joints(t).heel {
             assert!(heel[2] < 0.01, "{t} 秒でかかと {} m", heel[2]);
         }
+    }
+}
+
+/// `speed` で助走して跳んで打つ。
+fn run_up(speed: f64, hand: usize) -> Script {
+    Script {
+        height: HEIGHT,
+        start: [20.0, 10.0],
+        facing: 0.0,
+        wishes: vec![Wish {
+            at: 0.3,
+            speed,
+            deg: 0.0,
+        }],
+        shot: Some(Shot {
+            at: 2.5,
+            hand,
+            aim: [40.0, 10.0, 0.5],
+        }),
+        duration: 8.0,
+    }
+}
+
+fn shooting(speed: f64, hand: usize) -> Walk {
+    walk(&run_up(speed, hand))
+}
+
+/// 踏み切る足の接地と、次に降りた足の接地。
+fn leapt(w: &Walk) -> [Contact; 2] {
+    w.leap().expect("跳んで降りる")
+}
+
+/// 腰が上がった高さと、宙で進んだ長さ（m）。
+fn jumped(w: &Walk) -> [f64; 2] {
+    let [leap, land] = leapt(w);
+    let (off, down) = (w.sample(leap.up), w.sample(land.down));
+    let high = w.jumped().expect("跳んで降りる");
+    [high, down.at[0] - off.at[0]]
+}
+
+#[test]
+fn 助走が速いほど_高く_遠くへ跳ぶ() {
+    let jumps = [2.5, 3.5, 4.5].map(|speed| jumped(&shooting(speed, 1)));
+    for (slow, fast) in jumps.iter().zip(&jumps[1..]) {
+        assert!(fast[1] > slow[1] + 0.3, "遠さ {} → {} m", slow[1], fast[1]);
+    }
+    // 高さは、4 m/秒 あたりで頭打ちになる。
+    for fast in &jumps[1..] {
+        let slow = jumps[0][0];
+        assert!(fast[0] > slow + 0.1, "高さ {slow} → {} m", fast[0]);
+    }
+}
+
+#[test]
+fn 跳んで打つ人の踏み切りは_実測の近く() {
+    let w = shooting(4.5, 1);
+    let [leap, land] = leapt(&w);
+    let on = leap.up - leap.down;
+    // 実測は 0.26〜0.31 秒。
+    assert!((0.21..0.34).contains(&on), "床に着いている {on} 秒");
+    let air = land.down - leap.up;
+    // 実測は 0.65 秒。
+    assert!((0.55..0.75).contains(&air), "宙にいる {air} 秒");
+    let lost = speed(&w, leap.down) - speed(&w, leap.up);
+    // 実測は 1.4〜2.0 m/秒。
+    assert!((0.7..2.2).contains(&lost), "{lost} m/秒 遅くなる");
+    let [high, _] = jumped(&w);
+    // 実測は 0.40 m。
+    assert!((0.33..0.5).contains(&high), "{high} m 跳ぶ");
+}
+
+#[test]
+fn 受けてから_3_歩までで放す() {
+    for speed in [2.5, 4.5] {
+        let w = shooting(speed, 1);
+        let s = w.throw.expect("跳んで打つ");
+        let steps = w.contacts.iter();
+        let steps = steps.filter(|c| (s.caught..=s.release).contains(&c.down));
+        assert_eq!(steps.count(), 3, "{speed} m/秒");
+        assert!(s.takeoff < s.release && s.release < s.landing);
+    }
+}
+
+#[test]
+fn 投げる手の逆の足で踏み切り_降りたら何歩かで止まる() {
+    for hand in [0, 1] {
+        let w = shooting(4.5, hand);
+        let [leap, land] = leapt(&w);
+        assert_eq!(leap.side, 1 - hand);
+        let after = w.contacts.iter().filter(|c| c.down >= land.down).count();
+        assert!((2..=5).contains(&after), "{after} 歩");
+        assert!(speed(&w, 7.5) < 0.05, "{} m/秒", speed(&w, 7.5));
+    }
+}
+
+#[test]
+fn 降りた後にしたいことがあれば_止まらずに走る() {
+    let back = Wish {
+        at: 4.0,
+        speed: 4.5,
+        deg: 180.0,
+    };
+    let mut script = run_up(4.5, 1);
+    script.wishes.push(back);
+    let w = walk(&script);
+    let v = w.sample(7.5).velocity;
+    assert!(v[0] < -3.5, "{} m/秒", v[0]);
+}
+
+#[test]
+fn 立ったままか_踏み切る前に終わるなら_投げない() {
+    for (speed, duration) in [(0.0, 5.0), (4.5, 2.9)] {
+        let w = walk(&Script {
+            duration,
+            ..run_up(speed, 1)
+        });
+        assert!(w.throw.is_none());
+        assert!(w.ball(duration).is_none());
+        w.joints(duration);
+    }
+}
+
+#[test]
+fn 跳んで打つ間も_関節は飛ばない() {
+    let straight = [(1.3, 1), (2.5, 1), (3.5, 1), (4.5, 1), (4.5, 0), (5.5, 1)];
+    let straight = straight.map(|(speed, hand)| (speed, hand, 10.0));
+    let aside = [(4.5, 1, 6.0), (4.5, 1, 14.0), (3.5, 0, 14.0)];
+    for (speed, hand, lane) in straight.into_iter().chain(aside) {
+        let w = walk(&Script {
+            start: [20.0, lane],
+            ..run_up(speed, hand)
+        });
+        let s = w.throw.expect("跳んで打つ");
+        const STEP: f64 = 0.005;
+        for n in 0..(w.duration() / STEP) as usize {
+            let t = n as f64 * STEP;
+            let (a, b) = (w.sample(t).pelvis, w.sample(t + STEP).pelvis);
+            let v = ((b - a + 540.0).rem_euclid(360.0) - 180.0).abs() / STEP;
+            assert!(
+                v < 1000.0,
+                "{speed} m/秒の {:.3} 秒で、腰が毎秒 {v} 度",
+                t - s.plant
+            );
+            let (a, b) = (w.joints(t), w.joints(t + STEP));
+            let arm = |j: &Joints| [j.hand[hand], j.elbow[hand]];
+            let rest = |j: &Joints| {
+                let (k, h, o) = (j.knee, j.ankle, 1 - hand);
+                let feet = [
+                    k[0], k[1], h[0], h[1], j.toe[0], j.toe[1], j.heel[0], j.heel[1],
+                ];
+                let body = [j.head, j.hips, j.hand[o], j.elbow[o]];
+                feet.into_iter().chain(body).collect::<Vec<_>>()
+            };
+            for (a, b) in arm(&a).into_iter().zip(arm(&b)) {
+                let v = apart(a, b) / STEP;
+                assert!(
+                    v < 30.0,
+                    "{speed} m/秒の {:.3} 秒で、投げる腕が {v} m/秒",
+                    t - s.plant
+                );
+            }
+            for (k, (a, b)) in rest(&a).into_iter().zip(rest(&b)).enumerate() {
+                let v = apart(a, b) / STEP;
+                assert!(
+                    v < 18.0,
+                    "{speed} m/秒の {:.3} 秒で、{k} が {v} m/秒",
+                    t - s.plant
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn 宙の踏み切り足は_つま先が真下へ垂れない() {
+    for speed in [2.5, 3.5, 4.5] {
+        let w = shooting(speed, 1);
+        let s = w.throw.expect("跳んで打つ");
+        let j = w.joints(s.release);
+        let drop = (j.heel[0][2] - j.toe[0][2]) / apart(j.heel[0], j.toe[0]);
+        // 放す時の踏み切り足は、25 度下がっている。
+        assert!(
+            (drop.asin().to_degrees() - 25.0).abs() < 8.0,
+            "{speed} m/秒"
+        );
+    }
+}
+
+#[test]
+fn 降りた後に歩く人も_腰が落ちない() {
+    for speed in [3.0, 3.5, 4.5] {
+        let mut script = run_up(speed, 1);
+        let takeoff = walk(&script).throw.expect("跳んで打つ").takeoff;
+        script.wishes.push(Wish {
+            at: takeoff + 0.1,
+            speed: 1.3,
+            deg: 0.0,
+        });
+        whole(&walk(&script));
+    }
+}
+
+#[test]
+fn 踏み切る前に止まるか_遅すぎる人は_投げずに_ねじれずに立つ() {
+    let plant = shooting(4.5, 1).throw.expect("跳んで打つ").plant;
+    for before in [0.7, 0.5, 0.35, 0.2, 0.1, 0.03] {
+        let mut script = run_up(4.5, 1);
+        script.wishes.push(Wish {
+            at: plant - before,
+            speed: 0.0,
+            deg: 0.0,
+        });
+        let w = walk(&script);
+        assert!(w.throw.is_none(), "踏み切る足が着く {before} 秒前に止まる");
+        assert!(speed(&w, 7.5) < 0.05);
+        let last = w.sample(7.5);
+        assert_eq!(last.pelvis, last.facing);
+        assert!(last.tilt[0].abs() < 0.02, "胴の傾き {}", last.tilt[0]);
+    }
+    let mut script = run_up(0.5, 1);
+    script.wishes[0].deg = 180.0;
+    let w = walk(&script);
+    for c in &w.contacts {
+        // 後ろへ歩く人の足は、体から大きく離れた所に着かない。
+        let body = w.sample(c.down).at;
+        let off = (c.spot[0] - body[0]).hypot(c.spot[1] - body[1]);
+        assert!(off < 0.5, "{} 秒で {off} m", c.down);
     }
 }

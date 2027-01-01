@@ -11,8 +11,8 @@ use crate::catch_net;
 use crate::court::End;
 use crate::gait::moving;
 use crate::play::{
-    BALL_RADIUS, Body, Contact, DrawPath, FOOT_LENGTH, GRAVITY, Kind, Play, Point3, Side, Sign,
-    Signal, Throw,
+    BALL_RADIUS, Body, Contact, DrawPath, FOOT_LENGTH, GRAVITY, Kind, Play, Point3, ReleasePose,
+    Side, Sign, Signal, Throw,
 };
 use crate::running;
 use crate::saving::{self, Form};
@@ -32,6 +32,8 @@ const ARM: f64 = UPPER_ARM + FOREARM;
 /// 腕を伸ばして、手が届く長さ。
 const REACHING_ARM: f64 = 0.98 * ARM;
 
+/// 体の前で、両手でボールを持つ手（肩から。前、外、上。腕の長さに対する比）。
+pub(crate) const HOLD: Point3 = [0.45, -0.21, -0.28];
 /// ふだんの肘の側（前、外、上）。
 const ELBOW_SIDE: Point3 = [-0.4, 0.5, -1.0];
 /// 手が、動作の無い間の形から動作へ移る長さと、戻る長さ（秒）。
@@ -72,7 +74,7 @@ impl Linkage {
 /// ジャンプシュートの、ふだんの連動。放す時刻を 0 とした秒と、角度（度）。
 /// 腰・胸・前傾・腕の `up` 以外は、トップ選手 14 人の平均の曲線を読み取った値。
 /// 脚は、骨盤からではなく真下からの角度で、放す前後は試合の映像から推定した 23 本に合わせた値。
-mod usual {
+pub(crate) mod usual {
     /// 腰の向き。投げる向きが 0、投げる手の側へ開くと負。
     pub const PELVIS: &[(f64, [f64; 3])] = &[
         (-0.40, [-33.0, 0.0, 0.0]),
@@ -485,7 +487,7 @@ pub struct Motion<'a> {
 }
 
 /// ボールが人の手に入ったか、離れた時刻と所。時刻の順。
-struct Ball(Vec<(f64, Point3, Step)>);
+pub(crate) struct Ball(Vec<(f64, Point3, Step)>);
 
 enum Step {
     Free(Point3),
@@ -612,6 +614,19 @@ impl Ball {
         ball
     }
 
+    /// `by` が受けて、投げて、ゴールに入るボール。どれも時刻と所で、順に、パスを放された・受けた・投げた・入った。
+    pub(crate) fn shot(by: Person, keys: [(f64, Point3); 4]) -> Self {
+        let [passed, caught, thrown, goal] = keys;
+        let mut ball = Ball(vec![
+            (passed.0, passed.1, Step::Free(passed.1)),
+            (caught.0, caught.1, Step::Held(by)),
+            (thrown.0, thrown.1, Step::Free(thrown.1)),
+            (goal.0, goal.1, Step::Dropped(goal.1)),
+        ]);
+        ball.catch(goal.0);
+        ball
+    }
+
     /// `goal` にゴールへ入ったボールを、キャッチネットに当てて落とす。転がって入るか、網まで届かないなら、入った所で止まるまま。
     fn catch(&mut self, goal: f64) {
         let steps = &mut self.0;
@@ -638,7 +653,7 @@ impl Ball {
     }
 
     /// 飛んでいる間は放物線、持っている間は `held`。
-    fn at(&self, t: f64, held: impl Fn(Person) -> Point3) -> Option<Point3> {
+    pub(crate) fn at(&self, t: f64, held: impl Fn(Person) -> Point3) -> Option<Point3> {
         let steps = &self.0;
         let i = steps.iter().rposition(|s| s.0 <= t)?;
         match (&steps[i].2, steps.get(i + 1)) {
@@ -695,7 +710,7 @@ struct Key {
 
 /// 目印の間を、行き過ぎないようになめらかにつなぐ。
 #[derive(Clone, Default)]
-struct Track(Vec<Key>);
+pub(crate) struct Track(Vec<Key>);
 
 impl Track {
     fn push(&mut self, at: f64, value: Point3) {
@@ -716,12 +731,21 @@ impl Track {
         });
     }
 
-    fn from_table(table: &[(f64, Point3)]) -> Self {
+    pub(crate) fn from_table(table: &[(f64, Point3)]) -> Self {
         let mut track = Track::default();
         for (at, v) in table {
             track.push(*at, *v);
         }
         track.settled()
+    }
+
+    /// 順の揃っていない時刻と値から作る。
+    pub(crate) fn of(keys: impl IntoIterator<Item = (f64, Point3)>) -> Self {
+        let mut track = Track::default();
+        for (at, v) in keys {
+            track.push(at, v);
+        }
+        track.sorted()
     }
 
     fn span(&self) -> [f64; 2] {
@@ -780,7 +804,7 @@ impl Track {
         })
     }
 
-    fn at(&self, t: f64) -> Point3 {
+    pub(crate) fn at(&self, t: f64) -> Point3 {
         let k = &self.0;
         let next = k.partition_point(|k| k.at <= t);
         if next == 0 {
@@ -2245,11 +2269,9 @@ impl Figure {
             tilt.push(s.draw, [0.10, 0.0, 0.0]);
             let trunk = Linkage::of(s).trunk;
             let last = trunk.iter().find(|k| k.0 == 0.0).map_or(0.0, |k| k.1[0]);
-            for (at, [forward, share, _]) in trunk {
-                // 放すときに、書かれた傾きになるように寄せていく。
-                let own = smooth((at + 0.13) / 0.13) * (pose.trunk_forward - last);
-                let forward = (forward + own).to_radians().tan();
-                let side = -hand.sign() * (share * pose.trunk_side).to_radians().tan();
+            for (at, lean) in trunk {
+                let [forward, aside] = throwing_slope(*at, *lean, last, pose);
+                let side = -hand.sign() * aside;
                 let slope = forward.hypot(side);
                 let way = unit([forward, side, 0.0]);
                 if beat.time(*at) > s.draw + 0.1 {
@@ -2632,54 +2654,9 @@ impl Figure {
         scale(local, 1.0 / (ARM * self.height))
     }
 
-    /// 上腕と前腕の角度から、肩から見た肘と手（前、外、上。腕の長さに対する比）を出す。
-    fn arm(&self, side: Side, t: f64, arm: &Arm) -> (Point3, Point3) {
-        // 右を外に読み替える。
-        let [forward, right, up] =
-            trunk_axes(self.tilt(t)).map(|v| [v[0], v[1] * side.sign(), v[2]]);
-        let out = scale(right, side.sign());
-        let mix = |x: f64, a: Point3, y: f64, b: Point3| add(scale(a, x), scale(b, y));
-        let (rise, flat) = arm.up.to_radians().sin_cos();
-        let (ahead, level) = arm.ahead.to_radians().sin_cos();
-        let upper = mix(flat, mix(level, out, ahead, forward), rise, up);
-        // 前腕が、上腕から体の上の側へ曲がる向きと、体の前へ倒れる向き。
-        let over = mix(-rise, mix(level, out, ahead, forward), flat, up);
-        let front = mix(level, forward, -ahead, out);
-        let (fall, stand) = arm.forearm_forward.to_radians().sin_cos();
-        let (bend, straight) = arm.bend.to_radians().sin_cos();
-        let fore = mix(straight, upper, bend, mix(stand, over, fall, front));
-        let elbow = scale(upper, UPPER_ARM / ARM);
-        (elbow, add(elbow, scale(fore, FOREARM / ARM)))
-    }
-
-    /// 引く間は、手の位置ではなく腕の角度の方をつなぐ。位置をつなぐと、途中で肘が畳まれる。
-    fn draw(&self, side: Side, path: &[(f64, Arm)]) -> Vec<(f64, (Point3, Point3))> {
-        let (mut upper, mut fore) = (Track::default(), Track::default());
-        for (at, a) in path {
-            upper.push(*at, [a.up, a.ahead, 0.0]);
-            fore.push(*at, [a.bend, a.forearm_forward, 0.0]);
-        }
-        let (first, last) = (path[0].0, path[path.len() - 1].0);
-        (0..=30)
-            .map(|n| {
-                let at = first + (last - first) * f64::from(n) / 30.0;
-                let (u, l) = (upper.at(at), fore.at(at));
-                let arm = Arm {
-                    up: u[0],
-                    ahead: u[1],
-                    bend: l[0],
-                    forearm_forward: l[1],
-                };
-                (at, self.arm(side, at, &arm))
-            })
-            .collect()
-    }
-
     fn place_arms(&mut self, play: &Play, who: Option<Person>, hand: Side) {
         let (throwing, other) = (index(hand), index(hand.other()));
         let mut elbow = Track::default();
-        // 体の前で、両手でボールを持つ。
-        let hold = [0.45, -0.21, -0.28];
         let mut own: Vec<(f64, &Kind)> = play
             .actions
             .iter()
@@ -2698,9 +2675,9 @@ impl Figure {
         if handling.is_some_and(|h| Some(h.by) == who && h.phase == Phase::Held)
             && let None | Some((_, Kind::Throw(_))) = own.first()
         {
-            let mut held = vec![(-UNTOLD, hold)];
+            let mut held = vec![(-UNTOLD, HOLD)];
             if own.is_empty() {
-                held.push((UNTOLD, hold));
+                held.push((UNTOLD, HOLD));
             }
             found.push([held.clone(), held]);
         }
@@ -2731,87 +2708,18 @@ impl Figure {
                     }
                     for side in SIDES {
                         arms[index(side)].push((*at, self.hand_at(side, *at, *point)));
-                        arms[index(side)].push((at + 0.18, hold));
+                        arms[index(side)].push((at + 0.18, HOLD));
                         if i + 1 == own.len() {
-                            arms[index(side)].push((at + UNTOLD, hold));
+                            arms[index(side)].push((at + UNTOLD, HOLD));
                         }
                     }
                 }
                 Kind::Throw(s) => {
-                    let pose = &s.release_pose;
-                    let beat = Beat::new(s);
-                    let (upper, fore) = (
-                        Track::from_table(usual::UPPER_ARM),
-                        Track::from_table(Linkage::of(s).forearm),
-                    );
-                    let (at_upper, at_fore) = (upper.at(0.0), fore.at(0.0));
-                    let usual_arm = |t: f64| {
-                        let at = beat.table(t);
-                        let (u, l) = (upper.at(at), fore.at(at));
-                        // 放すときに、書かれた姿勢になるように寄せて、離れていく。
-                        let own = smooth(1.0 - at.abs() / 0.07);
-                        Arm {
-                            up: u[0] * pose.arm_up,
-                            ahead: u[1] + own * (pose.arm_ahead - at_upper[1]),
-                            bend: l[0] + own * (pose.elbow_bend - at_fore[0]),
-                            forearm_forward: l[1] + own * (pose.forearm_forward - at_fore[1]),
-                        }
-                    };
-                    let long = match s.draw_path {
-                        DrawPath::Circle => 0.40,
-                        DrawPath::Straight => 0.25,
-                    };
-                    let set_at = (s.draw + long).min(s.draw + 0.85 * (s.swing - s.draw));
-                    let on_way = |f: f64| s.draw + f * (set_at - s.draw);
-                    let arm = |up, ahead, bend, forearm_forward| Arm {
-                        up,
-                        ahead,
-                        bend,
-                        forearm_forward,
-                    };
-                    let path = match s.draw_path {
-                        // 下へ伸ばし、後ろへ回し、上げながら曲げる。
-                        DrawPath::Circle => vec![
-                            (on_way(0.4), arm(-75.0, -20.0, 40.0, 90.0)),
-                            (on_way(0.7), arm(-30.0, -35.0, 45.0, 85.0)),
-                            (set_at, usual_arm(set_at)),
-                        ],
-                        DrawPath::Straight => vec![
-                            (on_way(0.5), arm(-20.0, -10.0, 105.0, 80.0)),
-                            (set_at, usual_arm(set_at)),
-                        ],
-                    };
-                    let mut moves = self.draw(hand, &path);
-                    let end = beat.time(0.07);
-                    let steps = ((end - set_at) / 0.01).ceil() as u32;
-                    for n in 1..=steps {
-                        let t = set_at + (end - set_at) * f64::from(n) / f64::from(steps);
-                        moves.push((t, self.arm(hand, t, &usual_arm(t))));
-                    }
-                    moves.push((s.release, self.arm(hand, s.release, &usual_arm(s.release))));
-                    elbow.push(s.draw, ELBOW_SIDE);
-                    arms[throwing].push((s.draw, hold));
-                    for (at, (out, hand)) in &moves {
-                        elbow.push(*at, unit(*out));
-                        arms[throwing].push((*at, *hand));
-                    }
-                    elbow.push(s.release + 0.24, ELBOW_SIDE);
-                    arms[throwing].push((s.release + 0.24, [0.42, -0.45, -0.60]));
-                    arms[throwing].push((s.release + 0.55, [0.20, 0.10, -0.75]));
-                    // 逆の手は投げる向きへ伸ばし、胸が回る前に引く。測ったものが無く、仮の値。
-                    arms[other].push((s.draw, hold));
-                    arms[other].push((set_at, [0.42, 0.72, 0.15]));
-                    for (at, v) in [
-                        (-0.22, [0.40, 0.72, 0.20]),
-                        (-0.12, [0.22, 0.50, -0.10]),
-                        (-0.05, [0.12, 0.30, -0.35]),
-                        (0.0, [0.10, 0.22, -0.42]),
-                        (0.24, [-0.10, 0.35, -0.60]),
-                        (0.55, [0.20, 0.10, -0.75]),
-                    ] {
-                        if beat.time(at) > set_at {
-                            arms[other].push((beat.time(at), v));
-                        }
+                    let thrown = throwing_arms(s, hand.sign(), |t| self.tilt(t));
+                    arms[throwing].extend(thrown.throwing);
+                    arms[other].extend(thrown.other);
+                    for (at, v) in thrown.elbow {
+                        elbow.push(at, v);
                     }
                 }
                 Kind::Block { raise, lower, .. } => {
@@ -3061,7 +2969,7 @@ pub(crate) fn leg_shape(thigh: f64, knee: f64) -> Point3 {
 
 /// 脚を `aslant`（ラジアン）だけ右へ開いたときの足首。膝を曲げた脚は、脚の線に沿って縮む。
 /// 真上へ上げると、横へ開いた脚が、開いたまま跳ね上がる。
-fn open_leg([forward, right, up]: Point3, aslant: f64) -> Point3 {
+pub(crate) fn open_leg([forward, right, up]: Point3, aslant: f64) -> Point3 {
     let (out, down) = aslant.sin_cos();
     [forward, right - up * out, up * down]
 }
@@ -3134,7 +3042,7 @@ fn within([first, last]: [f64; 2], t: f64) -> f64 {
 }
 
 /// 動作の無い間の `rest` から、動作の間だけ、その動作の形へ移る。
-fn blend(rest: Point3, tracks: &[Track], t: f64) -> Point3 {
+pub(crate) fn blend(rest: Point3, tracks: &[Track], t: f64) -> Point3 {
     tracks.iter().fold(rest, |rest, track| {
         lerp(rest, track.at(t), within(track.span(), t))
     })
@@ -3149,6 +3057,148 @@ pub(crate) fn bent(from: Point3, to: Point3, upper: f64, lower: f64, bend: Point
     let off = (upper * upper - along * along).max(0.0).sqrt();
     let side = unit(sub(bend, scale(way, dot(bend, way))));
     add(from, add(scale(way, along), scale(side, off)))
+}
+
+/// 投げる間に胴を倒す角度の正接（前と、投げる手の逆の側）。`lean` は連動の表の `at` の値、`last` は放す時の前傾。
+pub(crate) fn throwing_slope(at: f64, lean: Point3, last: f64, pose: &ReleasePose) -> [f64; 2] {
+    let [forward, share, _] = lean;
+    // 放すときに、書かれた傾きになるように寄せていく。
+    let own = smooth((at + 0.13) / 0.13) * (pose.trunk_forward - last);
+    [
+        (forward + own).to_radians().tan(),
+        (share * pose.trunk_side).to_radians().tan(),
+    ]
+}
+
+/// 投げる間の、両手（肩から。前、外、上。腕の長さに対する比）と、投げる腕の肘の側。時刻ごと。
+pub(crate) struct ThrowingArms {
+    pub throwing: Vec<(f64, Point3)>,
+    pub other: Vec<(f64, Point3)>,
+    pub elbow: Vec<(f64, Point3)>,
+}
+
+/// `hand` は投げる手の符号、`tilt` はその時刻の、胸から見た胴の傾き。
+pub(crate) fn throwing_arms(s: &Throw, hand: f64, tilt: impl Fn(f64) -> Point3) -> ThrowingArms {
+    let pose = &s.release_pose;
+    let beat = Beat::new(s);
+    let (upper, fore) = (
+        Track::from_table(usual::UPPER_ARM),
+        Track::from_table(Linkage::of(s).forearm),
+    );
+    let (at_upper, at_fore) = (upper.at(0.0), fore.at(0.0));
+    let usual_arm = |t: f64| {
+        let at = beat.table(t);
+        let (u, l) = (upper.at(at), fore.at(at));
+        // 放すときに、書かれた姿勢になるように寄せて、離れていく。
+        let own = smooth(1.0 - at.abs() / 0.07);
+        Arm {
+            up: u[0] * pose.arm_up,
+            ahead: u[1] + own * (pose.arm_ahead - at_upper[1]),
+            bend: l[0] + own * (pose.elbow_bend - at_fore[0]),
+            forearm_forward: l[1] + own * (pose.forearm_forward - at_fore[1]),
+        }
+    };
+    let long = match s.draw_path {
+        DrawPath::Circle => 0.40,
+        DrawPath::Straight => 0.25,
+    };
+    let set_at = (s.draw + long).min(s.draw + 0.85 * (s.swing - s.draw));
+    let on_way = |f: f64| s.draw + f * (set_at - s.draw);
+    let arm = |up, ahead, bend, forearm_forward| Arm {
+        up,
+        ahead,
+        bend,
+        forearm_forward,
+    };
+    let path = match s.draw_path {
+        // 下へ伸ばし、後ろへ回し、上げながら曲げる。
+        DrawPath::Circle => vec![
+            (on_way(0.4), arm(-75.0, -20.0, 40.0, 90.0)),
+            (on_way(0.7), arm(-30.0, -35.0, 45.0, 85.0)),
+            (set_at, usual_arm(set_at)),
+        ],
+        DrawPath::Straight => vec![
+            (on_way(0.5), arm(-20.0, -10.0, 105.0, 80.0)),
+            (set_at, usual_arm(set_at)),
+        ],
+    };
+    let mut moves = drawing(&path);
+    let end = beat.time(0.07);
+    let steps = ((end - set_at) / 0.01).ceil() as u32;
+    for n in 1..=steps {
+        let t = set_at + (end - set_at) * f64::from(n) / f64::from(steps);
+        moves.push((t, usual_arm(t)));
+    }
+    moves.push((s.release, usual_arm(s.release)));
+    let mut elbow = vec![(s.draw, ELBOW_SIDE)];
+    let mut throwing = vec![(s.draw, HOLD)];
+    for (at, arm) in &moves {
+        let (out, held) = elbow_and_hand(tilt(*at), hand, arm);
+        elbow.push((*at, unit(out)));
+        throwing.push((*at, held));
+    }
+    elbow.push((s.release + 0.24, ELBOW_SIDE));
+    throwing.push((s.release + 0.24, [0.42, -0.45, -0.60]));
+    throwing.push((s.release + 0.55, [0.20, 0.10, -0.75]));
+    // 逆の手は投げる向きへ伸ばし、胸が回る前に引く。測ったものが無く、仮の値。
+    let mut other = vec![(s.draw, HOLD), (set_at, [0.42, 0.72, 0.15])];
+    let keys = [
+        (-0.22, [0.40, 0.72, 0.20]),
+        (-0.12, [0.22, 0.50, -0.10]),
+        (-0.05, [0.12, 0.30, -0.35]),
+        (0.0, [0.10, 0.22, -0.42]),
+        (0.24, [-0.10, 0.35, -0.60]),
+        (0.55, [0.20, 0.10, -0.75]),
+    ];
+    let keys = keys.map(|(at, v)| (beat.time(at), v));
+    other.extend(keys.into_iter().filter(|k| k.0 > set_at));
+    ThrowingArms {
+        throwing,
+        other,
+        elbow,
+    }
+}
+
+/// 引く間は、手の位置ではなく腕の角度の方をつなぐ。位置をつなぐと、途中で肘が畳まれる。
+fn drawing(path: &[(f64, Arm)]) -> Vec<(f64, Arm)> {
+    let (mut upper, mut fore) = (Track::default(), Track::default());
+    for (at, a) in path {
+        upper.push(*at, [a.up, a.ahead, 0.0]);
+        fore.push(*at, [a.bend, a.forearm_forward, 0.0]);
+    }
+    let (first, last) = (path[0].0, path[path.len() - 1].0);
+    (0..=30)
+        .map(|n| {
+            let at = first + (last - first) * f64::from(n) / 30.0;
+            let (u, l) = (upper.at(at), fore.at(at));
+            let arm = Arm {
+                up: u[0],
+                ahead: u[1],
+                bend: l[0],
+                forearm_forward: l[1],
+            };
+            (at, arm)
+        })
+        .collect()
+}
+
+/// 上腕と前腕の角度から、肩から見た肘と手（前、外、上。腕の長さに対する比）を出す。
+fn elbow_and_hand(tilt: Point3, side: f64, arm: &Arm) -> (Point3, Point3) {
+    // 右を外に読み替える。
+    let [forward, right, up] = trunk_axes(tilt).map(|v| [v[0], v[1] * side, v[2]]);
+    let out = scale(right, side);
+    let mix = |x: f64, a: Point3, y: f64, b: Point3| add(scale(a, x), scale(b, y));
+    let (rise, flat) = arm.up.to_radians().sin_cos();
+    let (ahead, level) = arm.ahead.to_radians().sin_cos();
+    let upper = mix(flat, mix(level, out, ahead, forward), rise, up);
+    // 前腕が、上腕から体の上の側へ曲がる向きと、体の前へ倒れる向き。
+    let over = mix(-rise, mix(level, out, ahead, forward), flat, up);
+    let front = mix(level, forward, -ahead, out);
+    let (fall, stand) = arm.forearm_forward.to_radians().sin_cos();
+    let (bend, straight) = arm.bend.to_radians().sin_cos();
+    let fore = mix(straight, upper, bend, mix(stand, over, fall, front));
+    let elbow = scale(upper, UPPER_ARM / ARM);
+    (elbow, add(elbow, scale(fore, FOREARM / ARM)))
 }
 
 /// 投げる腕の角度（度）。意味は `ReleasePose` の同じ項目と同じ。
