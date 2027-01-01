@@ -113,3 +113,28 @@ fn phrases_become_rulings() {
         .collect();
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
+
+/// どの罰則になるかは、聞いた人が知りたい答え。選ばせずに、見えたことで聞く。
+#[test]
+fn level_questions_ask_what_was_seen() {
+    for event in [
+        r#"{"type": "foul", "by": "black:4", "on": "white:7"}"#,
+        r#"{"type": "misconduct", "by": "black:4", "act": "other"}"#,
+    ] {
+        let scene: Scene = serde_json::from_str(&format!(
+            r#"{{"state": {{"ball": {{"possession": "white"}}}}, "events": [{event}]}}"#
+        ))
+        .unwrap();
+        let Outcome::NeedsJudgment { question, .. } = handball4agents::judge(&scene).unwrap()
+        else {
+            panic!("問いが返らない: {event}");
+        };
+        assert_eq!(question.key, "e1.severity");
+        let seen = question.choices.iter().map(|c| c.meaning);
+        for text in seen.chain([question.text.as_str()]) {
+            for name in ["罰則", "警告", "退場", "失格", "段階"] {
+                assert!(!text.contains(name), "{text}");
+            }
+        }
+    }
+}
