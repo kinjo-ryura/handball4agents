@@ -9,8 +9,8 @@ use super::hold::{Hold, REACH};
 use super::jump_pass::JumpPass;
 use super::loose::{CLEAR, Loose, nearest_to_goal, outside};
 use super::place::{
-    BESIDE, GUARD, Point, ahead, between, dot, flip, from_line, heading, is_pivot, is_wide, length,
-    mix, nearest, out, sign, to_court, toward, turn,
+    BESIDE, BODY, GUARD, Point, ahead, apart, between, dot, edge_on, flip, from_line, heading,
+    is_pivot, is_wide, length, mix, nearest, out, sign, to_court, toward, turn,
 };
 use super::screen::{Screen, Shooter};
 use super::squad::{
@@ -757,7 +757,7 @@ impl Attack {
             });
             return;
         }
-        let leg = self.squad.run_in(to, 0.0, foes);
+        let leg = self.run_in(to, 0.0, foes);
         let steps = match &self.carry {
             Some(Carry::ToPass(walk)) => walk.left(),
             _ => 0.0,
@@ -772,6 +772,16 @@ impl Attack {
                 self.rush(to, leg);
             }
         }
+    }
+
+    /// `w` が受けて打つための、走り込み。道をふさぐ人がいれば、その脇とゴールの中央を通る道へ、横から入る。
+    fn run_in(&self, w: usize, behind: f64, foes: &[Point; PEOPLE]) -> Leg {
+        let spot = self.squad.goals()[w];
+        let screen = self.screen.as_ref().filter(|s| s.shooter == w);
+        let from = screen.map_or(spot, |s| {
+            ahead([0.0; 2], heading([0.0; 2], s.lane(foes)), length(spot))
+        });
+        self.squad.run_in(w, from, behind, foes)
     }
 
     fn rush(&mut self, w: usize, leg: Leg) {
@@ -818,7 +828,7 @@ impl Attack {
                 let from = self.squad.shown[self.holder];
                 self.squad.cut_in(w, foe, from, foes)
             } else {
-                self.squad.run_in(w, 0.0, foes)
+                self.run_in(w, 0.0, foes)
             };
             self.rush(w, leg);
         }
@@ -938,7 +948,7 @@ impl Attack {
                 Some((to, shoot)) if to == w => {
                     self.squad.send(w, whose, Gait::to_receive(behind));
                     if shoot {
-                        self.rush(w, self.squad.run_in(w, behind, foes));
+                        self.rush(w, self.run_in(w, behind, foes));
                     }
                 }
                 _ => self.squad.send(w, whose, Gait::to_stop(DASH)),
@@ -1011,7 +1021,7 @@ impl Attack {
         let who = on.or(back)?;
         // 近くにつかれた人が離してから走り込むのを、打つ人は待てない。
         if on.is_some() && self.is_back(who) && self.marker(who, foes).is_none() {
-            let leg = self.squad.run_in(who, 0.0, foes);
+            let leg = self.run_in(who, 0.0, foes);
             self.rush(who, leg);
         }
         self.running.as_mut()?.support = Some(who);
@@ -1089,19 +1099,32 @@ impl Attack {
             return None;
         }
         let shooter = match &self.carry {
-            Some(Carry::ToShoot(run)) if run.decided.is_none() => Shooter::Holds,
-            Some(Carry::ToShoot(_)) => Shooter::Leaves,
+            Some(Carry::ToShoot(run)) => {
+                let asked = self.feed.is_some_and(|by| by != to)
+                    && (run.since.is_some() || screen.touches(self.squad.at[who], foes));
+                if asked || run.gives() || run.drops_to.is_some() {
+                    Shooter::Leaves
+                } else {
+                    Shooter::Holds
+                }
+            }
+            _ if self.shot.as_ref().is_some_and(|s| s.t < s.release) => Shooter::Holds,
             _ if self.leap().is_some() => Shooter::Leaves,
             _ if self.rushing() == Some(to) => Shooter::Runs(self.squad.left(to)),
             _ => Shooter::Waits,
         };
         let marker = marks.and_then(|marks| marks.iter().position(|m| *m == to));
         let foe = marker.or_else(|| within(self.squad.at[to], foes, f64::INFINITY));
-        let foe = foes[foe?];
+        let body = self.squad.at[to];
         let at = &mut self.squad.at[who];
+        let room = between(*at, body).min(BODY);
         let screen = self.screen.as_mut()?;
-        screen.step(dt, at, self.v[who], shooter, foe, foes);
-        if let (Some(Carry::ToShoot(run)), Some(gate)) = (&mut self.carry, screen.gate(*at)) {
+        screen.step(dt, at, self.v[who], shooter, foe?, foes);
+        *at = apart(*at, body, room);
+        if let Some(Carry::ToShoot(run)) = &mut self.carry
+            && let Some(gate) = screen.gate(*at, foes)
+        {
+            // 離れた後も、最後の所を残す。消すと、途中でポストへ出すのに切り替えたとき、受けて打てることが減る。
             run.gate = Some(gate);
         }
         Some(who)
@@ -1309,6 +1332,8 @@ impl RunUp {
         } else {
             GOAL_AREA
         };
+        // 道をふさぐ人より奥では、ふさがれていた守りの手が、また届く。
+        let beside = self.gate.map_or(0.0, out);
         if let Some(since) = self.since {
             let near = nearest(p, foes);
             // 受けたときに宙にいれば、初めに着く足は 1 歩に数えない（7:3）。
@@ -1328,7 +1353,7 @@ impl RunUp {
                 let wait = steps * beat(pace);
                 let closer = (closing.max(0.0) - pace) * wait + gone(wait);
                 let caught_up = near - closer < REACH;
-                let over = out(later(wait + jump::PLANT_TO_TAKEOFF)) < line;
+                let over = out(later(wait + jump::PLANT_TO_TAKEOFF)) < line.max(beside);
                 caught_up || used_up || over
             };
             if self.decided.is_none() {
@@ -1381,7 +1406,8 @@ impl RunUp {
                 self.ran += pace * dt;
             }
         }
-        self.v = clear(p, self.v, self.heads(p), foes).map(|d| d * speed);
+        let to = self.heads(p);
+        self.v = clear(p, self.v, to, between(p, to), foes).map(|d| d * speed);
         if out(next) >= line {
             *at = next;
         }
@@ -1405,7 +1431,8 @@ impl RunUp {
         hand: Side,
     ) -> Shot {
         let v = if jumps {
-            clear(p, self.v, self.heads(p), foes).map(|d| d * KEPT * pace)
+            // 跳んだ後は曲がれず、向かう所を越えて流れる。
+            clear(p, self.v, self.heads(p), f64::INFINITY, foes).map(|d| d * KEPT * pace)
         } else {
             self.v
         };
@@ -1452,7 +1479,7 @@ impl Shot {
         let from = self.landing.unwrap_or(0.0);
         let slow = 1.0 - ((self.t - from) / (self.halt - from)).clamp(0.0, 1.0);
         if self.landing.is_none() {
-            self.v = clear(*at, self.v, [0.0; 2], foes).map(|d| d * length(self.v));
+            self.v = clear(*at, self.v, [0.0; 2], f64::INFINITY, foes).map(|d| d * length(self.v));
         }
         let next = ahead(*at, self.v, dt * slow);
         if self.landing.is_some() || out(next) >= GOAL_AREA {
@@ -1542,22 +1569,21 @@ fn slowed(v: Point, to: Point, dt: f64) -> Point {
     toward(v, to, STOP * dt)
 }
 
-/// 打つ人が `to` へ向かう向き。前に守る人がいれば、その人から BESIDE だけ離れて脇を通る。
-fn clear(p: Point, v: Point, to: Point, foes: &[Point; PEOPLE]) -> Point {
+/// 打つ人が `to` へ向かう向き。`long` より手前に守る人がいれば、その人から BESIDE だけ離れて脇を通る。
+fn clear(p: Point, v: Point, to: Point, long: f64, foes: &[Point; PEOPLE]) -> Point {
     let straight = heading(p, to);
-    let front = foes.iter().filter(|f| dot(heading(p, **f), straight) > 0.5);
-    let Some(foe) = front.min_by(|a, b| between(p, **a).total_cmp(&between(p, **b))) else {
+    let blocks = |foe: &&Point| {
+        let (far, toward) = (between(p, **foe), heading(p, **foe));
+        far < long && dot(toward, straight) > 0.5 && far * turn(toward, straight).abs() < BESIDE
+    };
+    let blocking = foes.iter().filter(blocks);
+    let Some(foe) = blocking.min_by(|a, b| between(p, **a).total_cmp(&between(p, **b))) else {
         return straight;
     };
     let to = heading(p, *foe);
-    let need = (BESIDE / between(p, *foe)).min(1.0).asin();
-    if turn(to, straight).asin().abs() >= need {
-        return straight;
-    }
     // 走ってきた勢いのある側へよける。止まっていたなら、コートの中央の側へ。
     let side = sign(turn(to, v)).or_else(|| sign(turn(to, [-p[0], 0.0])));
-    let (sin, cos) = (need * side.unwrap_or(1.0)).sin_cos();
-    [to[0] * cos - to[1] * sin, to[0] * sin + to[1] * cos]
+    edge_on(p, (*foe, BESIDE), side.unwrap_or(1.0))
 }
 
 /// `p` から `most` より近くにいる、一番近い守り。

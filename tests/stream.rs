@@ -220,7 +220,8 @@ fn the_ball_can_be_dropped_while_it_is_in_hand() {
     let mut stream = stream();
     let before = stream.more(&[], 3.0).unwrap();
     stream.back(60);
-    let ask = must_shoot("スクリーン");
+    // ほかの人が打つときは、離れたポストに、隣の守りの手が届くことがある。
+    let ask = must_shoot("スクリーン（センター）");
     let first = stream.more(&[ask], 6.0).unwrap();
     let frames = [&before.frames[..60], &first.frames].concat();
     let mut shown = before.shown[..60].to_vec();

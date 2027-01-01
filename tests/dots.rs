@@ -1437,17 +1437,11 @@ fn a_marked_shooter_shakes_off_the_marker() {
     assert_eq!(shots, 8);
 }
 
-/// ポストは、打つ人が受けるまでに、打つ人を見る守りのそばに着き、体が当たる近さでは止まっていて（8:1）、踏み切ったら離れる。
-/// 打つ人は、ふさぐ人がいないときより、守りから離れて打てる。
+/// ポストは、打つ人が受けるまでに、打つ人を見る守りの横に着き、放すまで横にいて、当たっている守りへは寄らない（8:1）。
+/// 打つ人は、ふさがれた守りから見て、ふさぐ人の向こう側から打つ。ふさぐ人がいないときより、守りから離れて打てる。
 #[test]
 fn a_pivot_stands_in_the_markers_way() {
     let (defense, ..) = read();
-    let nearest = |dots: &Dots, who: Person, t: f64| {
-        let n = (t / dots.every) as usize;
-        let at = dots.people[&who][n];
-        let gaps = foes(dots, who).map(|path| between(path[n], at));
-        gaps.fold(f64::MAX, f64::min)
-    };
     let walls = names(&defense).into_iter().filter(|w| *w != "マンツーマン");
     let casts = ["左バック", "センター", "右からセンター", "右バック"];
     let mut free = [vec![], vec![]];
@@ -1463,7 +1457,10 @@ fn a_pivot_stands_in_the_markers_way() {
         for (all, dots) in free.iter_mut().zip([&dots, &plain]) {
             let shot = &dots.shots[0];
             if dots.passes.iter().all(|p| p.leap.is_none()) {
-                all.push(nearest(dots, shot.by, shot.release));
+                let n = (shot.release / dots.every) as usize;
+                let at = dots.people[&shot.by][n];
+                let gaps = foes(dots, shot.by).map(|path| between(path[n], at));
+                all.push(gaps.fold(f64::MAX, f64::min));
             }
         }
         let shot = &dots.shots[0];
@@ -1478,19 +1475,30 @@ fn a_pivot_stands_in_the_markers_way() {
         let path = &dots.people[&pivot];
         let caught = dots.passes.iter().rfind(|p| p.catch < shot.release);
         let caught = (caught.unwrap().catch / dots.every) as usize + 1;
-        let left = (shot.leap.unwrap().takeoff - jump::PLANT_TO_TAKEOFF) / dots.every;
-        for n in caught..left as usize {
-            let gap = nearest(&dots, pivot, (n as f64 + 0.5) * dots.every);
-            let speed = between(path[n], path[n + 1]) / dots.every;
-            assert!((0.39..1.3).contains(&gap), "{cast}: 守りから {gap:.2} m");
+        let release = (shot.release / dots.every) as usize;
+        let blocked = dots.screens.iter().rfind(|s| s.from < shot.release);
+        let blocked = blocked.unwrap();
+        let foe = &dots.people[&blocked.on];
+        let left = blocked.to - shot.release;
+        assert!(left.abs() < 0.05, "{cast}: 放して {left:.2} 秒で離れる");
+        for n in caught..release {
+            let gap = between(path[n], foe[n]);
+            let closer = (gap - between(path[n + 1], foe[n])) / dots.every;
+            assert!((0.39..0.8).contains(&gap), "{cast}: 守りから {gap:.2} m");
             assert!(
-                speed < 0.3 || gap > 0.55,
-                "{cast}: {gap:.2} m で {speed:.1} m/秒"
+                closer < 0.3 || gap > 0.55,
+                "{cast}: {gap:.2} m で、守りへ {closer:.1} m/秒"
             );
         }
-        let gone = path[(shot.release / dots.every) as usize];
-        let slipped = between(gone, path[left as usize]);
-        assert!(slipped > 0.5, "{cast}: {slipped:.2} m しか離れない");
+        let seen = |p: [f64; 2]| {
+            let [deep, aside] = seen_from(p, dots.goal);
+            aside.atan2(deep)
+        };
+        let [shooter, by, on] = [&dots.people[&shot.by], path, foe].map(|p| seen(p[release]));
+        assert!(
+            (shooter - by) * (by - on) > 0.0,
+            "{cast}: ふさぐ人の脇を抜けずに打つ"
+        );
     }
     let [with, without] = free.map(|all| all.iter().sum::<f64>() / all.len() as f64);
     assert!(with > without + 0.3, "{with:.2} と {without:.2} m");
@@ -2067,6 +2075,12 @@ fn referees_stay_out_of_the_way() {
         let mut floor = floor();
         floor.foresee(&formation_of("defense", name)).unwrap();
         let dots = floor.foresee(&round_of(&m.name)).unwrap();
+        // 並んで走り出す選手とは、ここまで近づくことがある（docs/formation.md の「審判」）。
+        let least = if m.steps.iter().any(|s| s.screen.is_some()) {
+            0.5
+        } else {
+            0.7
+        };
         for path in &dots.referees {
             for (n, at) in path.iter().enumerate() {
                 // よける間は、ゴールラインの後ろの空けてある所（1:1）へ下がる。
@@ -2078,7 +2092,7 @@ fn referees_stay_out_of_the_way() {
                     let gap = between(p[n], *at);
                     let t = n as f64 * dots.every;
                     assert!(
-                        gap > 0.7,
+                        gap > least,
                         "{name}・{}・{who}・{t:.1} 秒: {gap:.2} m",
                         m.name
                     );
