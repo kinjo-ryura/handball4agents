@@ -7,11 +7,13 @@ use super::place::{
     Point, ahead, between, dot, facing, flip, from_court, from_goal, heading, mix, on_court,
     on_goal, out,
 };
+use super::restart::{NEAR, NOTICE};
 use super::squad::{CROSS, Pace, Rush};
 use crate::blocking;
 use crate::court::{End, LENGTH};
 use crate::gait::{self, jump};
 use crate::play::Point3;
+use crate::pose::stooping;
 use crate::saving::{self, Cue, Dive, Form};
 use crate::scene::BodyPart;
 
@@ -22,7 +24,7 @@ const ASIDE: f64 = 1.1;
 /// ボールを持つ人がこれよりゴールに近ければ、投げ始めるのを見てからでは間に合わない（m）。守りに邪魔されない人なら、前へも出て隠す。
 const CLOSE: f64 = 7.5;
 /// そのとき、ゴールの中央からその人の方へ出る長さ（m）。
-const MEETS: f64 = 2.3;
+const MEETS: f64 = 3.0;
 /// 味方が攻めている間、自分のゴールから前へ出ている長さ（m。実測の中央値）。
 const SUPPORT: f64 = 9.4;
 
@@ -36,7 +38,7 @@ pub struct Keeper {
     pub save: Option<Save>,
 }
 
-/// 腰が `from` から横へ動き、それまでの勢いで `glide` だけ前へも進んで、踏み出した足が着くと `rest` に落ち着く。手は `reach` へ出る。
+/// 腰が `from` から横へ動き、それまでの勢いで `glide` だけ前へも進んで、`rest` に落ち着く。手は `reach` へ出る。
 #[derive(Debug, Clone, Copy)]
 pub struct Save {
     /// 動き出した時刻（シュートの秒数）と、それからの秒数。
@@ -85,18 +87,28 @@ impl Keeper {
         self.run(to, CROSS, dt);
     }
 
-    /// 止めに行っている間は、次へ動けるようになるまで続ける。
+    /// 止めに行っている間は、次へ動けるようになり、走り出すと決めて、前への勢いも無くなるまで続ける。
     pub fn run(&mut self, to: Point, pace: Pace, dt: f64) {
         if let Some(save) = &mut self.save {
             save.t += dt;
             self.at = save.hips();
             if save.t > save.form().free {
-                self.save = None;
+                self.rush.wait -= dt;
+                if self.rush.wait <= 0.0 && save.stopped() {
+                    self.save = None;
+                }
             }
             return;
         }
         let (dir, long) = (heading(self.at, to), between(self.at, to));
         self.rush.on(&mut self.at, dir, long, pace, dt);
+    }
+
+    /// `stand` で床のボールを拾えるか。
+    pub fn picks(&self, stand: Point) -> bool {
+        // 走り出すまでの間に、しゃがみ終わる。
+        const { assert!(stooping::DOWN <= NOTICE) };
+        self.save.is_none() && self.rush.wait <= 0.0 && between(self.at, stand) < NEAR
     }
 
     /// 打つ人が投げ始めるか、近くで跳ぶのを見て、`guard` へ手を出す。ボールが体に当たれば、そこで終わる。
@@ -185,11 +197,16 @@ impl Save {
         let flight = shot.arrives - shot.release;
         let beside = |at: Point| {
             let gone = (shot.from[1] - at[1]) / (shot.from[1] - to[1]);
-            shot.towards(to, shot.release + gone * flight)
+            let when = shot.release + gone * flight;
+            (shot.towards(to, when), when - start)
         };
         let front = heading(at, ball);
         let glide = |reach: Point3| Form::of(reach).glide(speed);
-        let reach = beside(ahead(at, front, glide(beside(at))));
+        // 進むほどボールと早くすれ違うので、すれ違う時刻と所を、交互に決め直す。
+        let (reach, _) = (0..3).fold(beside(at), |(reach, t), _| {
+            let on = glide(reach) * Form::of(reach).glided(t);
+            beside(ahead(at, front, on))
+        });
         let mut save = Save {
             start,
             t: 0.0,
@@ -215,6 +232,11 @@ impl Save {
 
     fn form(&self) -> &'static Form {
         Form::of(self.reach)
+    }
+
+    /// 前への勢いが無くなったか。
+    fn stopped(&self) -> bool {
+        self.glide * self.form().gliding(self.t) == 0.0
     }
 
     fn hips(&self) -> Point {

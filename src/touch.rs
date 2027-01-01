@@ -68,6 +68,11 @@ impl Solo {
         Solo { who, play }
     }
 
+    #[cfg(test)]
+    pub fn hips(&self, t: f64) -> Point3 {
+        Motion::new(&self.play).at(BEFORE + t).people[&self.who].hips
+    }
+
     /// `from` から `to` までの間に、ボールが体に当たったか。`ball` は、その時刻のボールの所。
     pub fn touch(&self, ball: impl Fn(f64) -> Point3, from: f64, to: f64) -> Option<Touch> {
         let ticks = ((to - from) / TICK).ceil() as u32;

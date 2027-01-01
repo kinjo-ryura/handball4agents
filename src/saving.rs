@@ -9,6 +9,7 @@ use crate::gait::{SHOT_SWING, jump};
 use crate::play::{Contact, FOOT_LENGTH, Kind, Point3, Side};
 use crate::pose::{turn, usual_open};
 use crate::scene::{Id, Person, Team};
+use crate::steps::OFF;
 use crate::touch::{Solo, Touch};
 
 /// 打つ人の、何を見て動き出すか。
@@ -55,7 +56,7 @@ const WAIST: f64 = 1.0;
 const PUSHED: f64 = 0.17;
 
 /// 足が床を離れて、着き直すまで。時刻は動き出してからの秒数。
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct Footfall {
     /// 球の側の足か。
     pub near: bool,
@@ -71,6 +72,8 @@ pub enum Landing {
     Out,
     /// 腰が落ち着く所から、球と反対の側へ、これだけ離れた所（m）。それより近ければ、動かさない。
     Trailing(f64),
+    /// 前へ動き続ける体の下。支える間の真ん中で、体がその上を通る。
+    Along,
     /// 立つときの足の所。
     Under,
 }
@@ -185,21 +188,34 @@ impl Form {
         share * on(PUSHED, REACH).powi(2) + (1.0 - share) * (1.0 - left * left)
     }
 
-    /// 前へ `speed`（m/秒）で動きながら止めに行く人が、踏み出した足が着いて止まるまでに、前へ進む長さ。
+    /// 前へ動きながら止めに行く人の勢いが、緩み始める時刻と、無くなる時刻。踏み出した足が着くまでは緩まず（実測）、次の足が着くまでに止まる（仮の形）。
+    fn easing(&self) -> [f64; 2] {
+        [self.feet[0].down, self.feet[1].down]
+    }
+
+    /// 前へ `speed`（m/秒）で動きながら止めに行く人が、止まるまでに前へ進む長さ。
     pub fn glide(&self, speed: f64) -> f64 {
-        speed.max(0.0) * self.feet[0].down / 2.0
+        let [eases, stops] = self.easing();
+        speed.max(0.0) * (eases + stops) / 2.0
     }
 
     /// 動き出して `t` 秒で、そのうちのどれだけを進んだか（0〜1）。
     pub fn glided(&self, t: f64) -> f64 {
-        let left = 1.0 - (t / self.feet[0].down).clamp(0.0, 1.0);
-        1.0 - left * left
+        let [eases, stops] = self.easing();
+        let left = (stops - t.max(eases)).max(0.0);
+        let slow = left * left / (stops - eases);
+        1.0 - (2.0 * (eases - t).max(0.0) + slow) / (eases + stops)
+    }
+
+    /// 踏み出した足が着いたときまでに進んだ分（0〜1）。
+    pub fn landed(&self) -> f64 {
+        self.glided(self.feet[0].down)
     }
 
     /// そのときに、進む長さの何倍の速さ（1 秒あたり）で動いているか。
     pub fn gliding(&self, t: f64) -> f64 {
-        let down = self.feet[0].down;
-        2.0 * (1.0 - (t / down).clamp(0.0, 1.0)) / down
+        let [eases, stops] = self.easing();
+        2.0 * ((stops - t) / (stops - eases)).clamp(0.0, 1.0) / (eases + stops)
     }
 }
 
@@ -212,6 +228,8 @@ pub const WITHIN: [f64; 2] = [8.0, 13.0];
 const BEYOND: f64 = 1.5;
 /// 遠い足は、動かす長さがこれより短ければ、着いたままにする（m。仮の値）。
 const STAYS: f64 = 0.05;
+/// 前へ動きながら踏み替える足が、宙にある長さ（秒。仮の値）。
+const QUICKLY: f64 = 0.15;
 
 /// 放す時刻から、キーパーが動き出す時刻。
 pub fn start(release: f64) -> f64 {
@@ -224,7 +242,7 @@ pub struct Dive {
     /// 動き出すときの、腰の所と胸の向き（度）。
     pub from: [f64; 2],
     pub deg: f64,
-    /// 前へ動いていた勢いで、胸の向きへ進む長さ（m）。
+    /// 前へ動いていた勢いで、止まるまでに胸の向きへ進む長さ（m）。
     pub glide: f64,
     /// 手を出す所。
     pub reach: Point3,
@@ -268,16 +286,36 @@ impl Dive {
         (BEYOND * self.across().abs()).clamp(STANCE, form.shift[1] + form.out[1])
     }
 
-    /// 踏み出した足が着いて、腰が落ち着く所。
+    /// 踏み出した足が着き、前への勢いも無くなって、腰が落ち着く所。
     pub fn rest(&self) -> [f64; 2] {
         self.beside(self.glide, self.form().shifted(self.foot()))
     }
 
-    /// 着く順の、どちらの足か。
-    pub fn feet(&self) -> impl Iterator<Item = (Side, &'static Footfall)> {
-        let near = self.side();
-        let feet = self.form().feet.iter();
+    /// 着く順の、どちらの足か。前へ動いていれば、踏み出す足を上げるときに、もう片方の足を体の下へ着き直す。
+    pub fn feet(&self) -> impl Iterator<Item = (Side, Footfall)> {
+        let (near, form) = (self.side(), self.form());
+        let down = form.feet[0].up;
+        let along = self.passes().map(|_| Footfall {
+            near: false,
+            up: down - QUICKLY,
+            down,
+            to: Landing::Along,
+        });
+        let feet = along.into_iter().chain(form.feet.iter().copied());
         feet.map(move |f| (if f.near { near } else { near.other() }, f))
+    }
+
+    /// 踏み出す足を上げるときに着き直す足が、前へ動く長さ。着いたままなら 0。
+    fn followed(&self) -> f64 {
+        let form = self.form();
+        let [from, until] = [0, 1].map(|i| form.feet[i].up);
+        let on = self.glide * form.glided((from + until) / 2.0);
+        if on < OFF { 0.0 } else { on }
+    }
+
+    /// 前へ動き続けていれば、踏み出すまで着いている足の上を、体が通る時刻。
+    pub fn passes(&self) -> Option<f64> {
+        (self.followed() > 0.0).then(|| self.form().feet[0].up / 2.0)
     }
 
     /// 着く足の、つま先の所と向き（度）。`stood` と `was` は、離れる前のもので、動かさない足なら、それをそのまま返す。
@@ -286,7 +324,7 @@ impl Dive {
         let form = self.form();
         let (middle, deg) = match to {
             Landing::Out => (
-                self.beside(self.glide + form.out[0], self.foot()),
+                self.beside(self.glide * form.landed() + form.out[0], self.foot()),
                 was - self.side().sign() * form.toe_out,
             ),
             Landing::Trailing(off) => {
@@ -294,13 +332,14 @@ impl Dive {
                 let middle = toe(stood, was + 180.0);
                 let aside = (0..2).map(|i| (middle[i] - self.from[i]) * near[i]);
                 let left = form.shifted(self.foot()) - off - aside.sum::<f64>();
-                let on = turn(self.deg, [self.glide, 0.0, 0.0]);
+                let on = turn(self.deg, [self.glide - self.followed(), 0.0, 0.0]);
                 let [x, y] = from_fn(|i| left.max(0.0) * near[i] + on[i]);
                 if x.hypot(y) < STAYS {
                     return Some((stood, was));
                 }
                 return Some(([stood[0] + x, stood[1] + y], was));
             }
+            Landing::Along => (self.beside(self.followed(), -STANCE), was),
             Landing::Under => return None,
         };
         Some((toe(middle, deg), deg))
@@ -329,10 +368,14 @@ impl Dive {
             down,
             up: end,
         };
-        let mut feet = vec![
-            contact(Side::Left, stand(Side::Left, self.from), f64::MIN),
-            contact(Side::Right, stand(Side::Right, self.from), f64::MIN),
-        ];
+        // 腰は両足の真ん中から動き出すので、片方を前に着いた分だけ、もう片方は後ろに残っている。
+        let stride = self
+            .passes()
+            .map_or(0.0, |t| self.glide * self.form().glided(t));
+        let first = [(self.side(), stride), (self.side().other(), -stride)];
+        let mut feet = first
+            .map(|(foot, on)| contact(foot, stand(foot, self.beside(on, 0.0)), f64::MIN))
+            .to_vec();
         for (foot, fall) in self.feet() {
             let was = feet.iter_mut().rfind(|c| c.foot == foot);
             let was = was.expect("両足とも、始めから着いている");
@@ -357,4 +400,34 @@ impl Dive {
 fn toe(middle: [f64; 2], deg: f64) -> [f64; 2] {
     let (sin, cos) = deg.to_radians().sin_cos();
     from_fn(|i| middle[i] + FOOT_LENGTH / 2.0 * [cos, sin][i])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 当たりを見る体の腰は、点の動きのキーパーと同じ所を通る。
+    #[test]
+    fn the_body_moves_with_the_dots() {
+        for (speed, z) in [0.0, 0.8, 1.5, 2.0]
+            .into_iter()
+            .flat_map(|v| [(v, 1.6), (v, 0.4)])
+        {
+            let reach = [0.6, 0.7, z];
+            let dive = Dive {
+                from: [0.0; 2],
+                deg: 0.0,
+                glide: Form::of(reach).glide(speed),
+                reach,
+            };
+            let (form, solo) = (dive.form(), dive.solo());
+            for t in [0.0, 0.2, 0.4, REACH, 0.55, form.feet[0].down, form.hold] {
+                let aside = form.moved(t) * form.shifted(dive.foot());
+                let want = dive.beside(dive.glide * form.glided(t), aside);
+                let hips = solo.hips(t);
+                let gap = (want[0] - hips[0]).hypot(want[1] - hips[1]);
+                assert!(gap < 0.03, "{speed} m/秒・高さ {z}・{t}: {gap:.3} m");
+            }
+        }
+    }
 }

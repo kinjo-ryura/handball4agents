@@ -436,7 +436,7 @@ mod keeping {
 }
 
 /// 床の近くのボールを拾う姿。値は仮のもの。
-mod stooping {
+pub(crate) mod stooping {
     /// これより低い（身長に対する比）ボールは、しゃがんで拾う。
     pub const BELOW: f64 = 0.35;
     /// 拾うときの腰の高さ（身長に対する比）と、胴の前傾（ラジアン。届かなければ、もっと倒す）。
@@ -840,6 +840,11 @@ impl Saving {
     /// 止めた形を解き始める時刻。
     fn hold(&self) -> f64 {
         self.reach + self.form().hold - saving::REACH
+    }
+
+    /// 動き出してから、構えに戻るまでの間か。
+    fn during(&self, t: f64) -> bool {
+        self.start < t && t < self.back()
     }
 
     /// 手と胴が、構えに戻り切る時刻。
@@ -1372,12 +1377,14 @@ impl Figure {
                             step: None,
                         };
                         // 動き出す前から宙にあった足は、踏み出した足ではない。
-                        let lunge = |c: &&Contact| {
+                        let steps = body.feet.iter().filter_map(|c| {
                             let mut before = body.feet.iter();
-                            let left = before.rfind(|b| b.foot == c.foot && b.down < c.down);
-                            c.down < save.hold() && left.is_some_and(|b| start <= b.up)
-                        };
-                        save.step = body.feet.iter().find(lunge).map(|c| c.down);
+                            let left = before.rfind(|b| b.foot == c.foot && b.down < c.down)?;
+                            (start <= left.up && c.down < save.hold()).then_some([left.up, c.down])
+                        });
+                        // 手が伸び切るときに宙にある足。それより前に着くのは、前へ動きながら踏み替えた足。
+                        let step = steps.min_by_key(|[up, down]| reach < *up || *down < reach);
+                        save.step = step.map(|[_, down]| down);
                         Some(save)
                     }
                     _ => None,
@@ -1650,9 +1657,10 @@ impl Figure {
         }
         // 足を前に着く瞬間は、脚が届く高さまで腰を落とす。
         for c in &self.feet {
-            let mut saving = self.saving.iter();
-            let saving = saving.any(|s| s.start < c.down && c.down < s.back());
-            let stepped = c.down > times[0] && !saving && !sunk(c.down) && !stooped(c.down);
+            let stepped = c.down > times[0]
+                && !self.saving.iter().any(|s| s.during(c.down))
+                && !sunk(c.down)
+                && !stooped(c.down);
             let running = flights.iter().any(|(_, b)| (b - c.down).abs() < 1e-6);
             if stepped && !running && !lands(c.down) {
                 let most = (waiting::HIPS - 0.7 * self.rise(c.down)) * h - self.sink(c.down);
@@ -1989,7 +1997,6 @@ impl Figure {
             let on = scale(glide, form.glided(after));
             add(from, add(moved, on))
         };
-        let rest = add(from, add(aside, glide));
         let to = gone(saving::REACH, scale(aside, form.moved(saving::REACH)));
         let way = unit(aside);
         let end = s.hold();
@@ -2008,8 +2015,10 @@ impl Figure {
         if s.landed() > s.reach {
             floor.push(s.reach, to);
         }
-        floor.push_moving(s.landed(), rest, [0.0; 3]);
-        floor.push(end, rest);
+        for t in [s.landed(), end] {
+            let after = t - s.start;
+            floor.push_moving(t, gone(after, aside), scale(glide, form.gliding(after)));
+        }
         let up = self.stretch(s, to);
         let [low, sunk] = form.hips.map(|hips| [hips * h + up, 0.0, 0.0]);
         floor.push(back, self.floor.at(back));
@@ -2047,7 +2056,7 @@ impl Figure {
         let (form, chest, side) = (s.form(), self.chest(s.reach), c.foot.sign());
         let [front, aside, _] = turn_back(chest, sub(self.middle(c), from));
         let aside = side * form.shifted(side * aside);
-        let glide = (front - form.out[0]).max(0.0);
+        let glide = (front - form.out[0]).max(0.0) / form.landed();
         (
             turn(chest, [0.0, aside, 0.0]),
             turn(chest, [glide, 0.0, 0.0]),
@@ -2179,15 +2188,19 @@ impl Figure {
         self.shoulder_on(side, self.neck(self.hips(t), chest, tilt), chest, tilt)
     }
 
-    /// 手が目標に届くまで、胴を目標の方へ傾ける。
+    /// 手が目標に届くまで、胴を目標の方へ傾ける。届かなければ、いちばん近づく所まで。傾けすぎると、肩が下がって離れる。
     fn reach(&self, side: Side, t: f64, from: Point3, target: Point3) -> Point3 {
-        let mut last = from;
-        let mut bending = self.bending(side, self.hips(t), self.chest(t), from, target);
-        let reached = bending.find(|(tilt, gap)| {
-            last = *tilt;
-            length(*gap) <= REACHING_ARM * self.height
-        });
-        reached.map_or(last, |(tilt, _)| tilt)
+        let (mut best, mut least) = (from, f64::MAX);
+        for (tilt, gap) in self.bending(side, self.hips(t), self.chest(t), from, target) {
+            let far = length(gap);
+            if far < least {
+                (best, least) = (tilt, far);
+            }
+            if least <= REACHING_ARM * self.height {
+                break;
+            }
+        }
+        best
     }
 
     /// 腰が `hips` にある人が、胴を `from` から `target` の方へ傾けていくときの、傾きと、肩から `target` まで。
@@ -2263,7 +2276,11 @@ impl Figure {
             tilt.push(s.start + keeping::TRUNK_FROM * (s.reach - s.start), ready);
             tilt.push(s.reach, bent);
             tilt.push(s.hold(), bent);
-            tilt.push(s.back(), ready);
+            // 戻り切る前に拾うなら、起き上がらずに拾う。
+            let stoops = |(at, _): &(f64, Point3)| at - stooping::DOWN < s.back() && s.hold() < *at;
+            if !self.stoops.iter().any(stoops) {
+                tilt.push(s.back(), ready);
+            }
         }
         // 倒す前と起きた後が、投げている途中なら、投げる動きのほうに任せる。
         let throwing = |t: f64| throws.iter().any(|s| s.draw < t && t < settle(s) + 0.1);
@@ -2292,7 +2309,9 @@ impl Figure {
                 (at, bent),
                 (at + stooping::UP, ready),
             ];
-            for (t, lean) in keys.into_iter().filter(|(t, _)| !throwing(*t)) {
+            let free =
+                |t: f64| !throwing(t) && (at <= t || !self.saving.iter().any(|s| s.during(t)));
+            for (t, lean) in keys.into_iter().filter(|(t, _)| free(*t)) {
                 tilt.push(t, lean);
             }
         };

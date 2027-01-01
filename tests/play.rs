@@ -1196,6 +1196,23 @@ fn an_early_step_does_not_hurry_the_hand() {
     );
 }
 
+/// 前へ動きながら止めに行く勢いは、踏み出した足が着くまで落ちず、次の足が着くまでに無くなる。
+#[test]
+fn the_run_goes_on_until_the_foot_lands() {
+    for form in [&saving::STEPS, &saving::SLIDES] {
+        let glide = form.glide(1.5);
+        let speed = |t: f64| glide * form.gliding(t);
+        let [lands, stops] = [0, 1].map(|i| form.feet[i].down);
+        assert!((speed(0.0) - 1.5).abs() < 1e-9 && (speed(lands) - 1.5).abs() < 1e-9);
+        assert!(speed(stops).abs() < 1e-9 && (form.glided(stops) - 1.0).abs() < 1e-9);
+        assert!(form.glided(0.0).abs() < 1e-9);
+        for t in (1..100).map(|n| f64::from(n) / 100.0) {
+            let moved = glide * (form.glided(t + 1e-4) - form.glided(t - 1e-4)) / 2e-4;
+            assert!((moved - speed(t)).abs() < 1e-2, "{t}: {moved:.3} m/秒");
+        }
+    }
+}
+
 /// 滑り込むキーパーは、腰から離れすぎた足だけを引き寄せる。近い球では腰が動かないので、足も動かない。
 #[test]
 fn only_a_foot_left_behind_is_drawn_in() {
@@ -1206,9 +1223,11 @@ fn only_a_foot_left_behind_is_drawn_in() {
             deg: 0.0,
             reach: [0.0, aside, 0.4],
         };
-        let trailing = Form::of(dive.reach).feet[1].to;
-        let stood = [0.13, -saving::STANCE];
-        let ([x, y], _) = dive.lands(trailing, (stood, 0.0)).unwrap();
+        let stood = [play::FOOT_LENGTH / 2.0, -saving::STANCE];
+        let far = dive.feet().filter(|(side, _)| *side != dive.side());
+        let ([x, y], _) = far.fold((stood, 0.0), |was, (_, fall)| {
+            dive.lands(fall.to, was).unwrap()
+        });
         [x - stood[0], y - stood[1]]
     };
     for drifting in [0.0, 0.01] {
