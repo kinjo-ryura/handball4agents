@@ -143,9 +143,9 @@ impl Squad {
         self.legs[w] = Some(Leg::new(self.at[w], to, gait));
     }
 
-    /// `w` が、自分の立つ所の前で受けて打つための、走り込み。`foes` は、守る人が今いる所。
-    pub fn run_in(&self, w: usize, behind: f64, foes: &[Point; PEOPLE]) -> Leg {
-        Leg::new(self.at[w], self.receives(w, foes), Gait::to_receive(behind))
+    /// `w` が、`from` の前で受けて打つための、走り込み。`foes` は、守る人が今いる所。
+    pub fn run_in(&self, w: usize, from: Point, behind: f64, foes: &[Point; PEOPLE]) -> Leg {
+        Leg::new(self.at[w], receives(from, foes), Gait::to_receive(behind))
     }
 
     /// `w` が、つられて出てくる守り `by` の脇を抜けて受けるための、走り込み。すれ違うとき、守りは `foe` にいる。
@@ -159,7 +159,7 @@ impl Squad {
     ) -> Leg {
         // 抜いた守りは、もう間に入れない。
         let rest: Vec<Point> = (0..PEOPLE).filter(|f| *f != by).map(|f| foes[f]).collect();
-        let (at, to) = (self.at[w], self.receives(w, &rest));
+        let (at, to) = (self.at[w], receives(self.goals()[w], &rest));
         let ([front, aside], long) = (along(at, to, foe), between(at, to));
         let mut gait = Gait {
             speed_up: SHARP,
@@ -177,19 +177,6 @@ impl Squad {
             gait.bulge = ahead(line.map(|d| d * forth), left, beside / arc(s));
         }
         Leg::new(at, to, gait)
-    }
-
-    /// `w` が、自分の立つ所からゴールへ走り込んで受ける所。
-    fn receives(&self, w: usize, foes: &[Point]) -> Point {
-        let mut to = self.goals()[w];
-        loop {
-            let room = nearest(to, foes) - RECEIVE_AWAY;
-            let room = room.min(out(to) - GOAL_AREA - LEAP);
-            if room < ARRIVED {
-                return to;
-            }
-            to = ahead(to, heading(to, [0.0; 2]), room);
-        }
     }
 
     /// 走り込む `w` を、今から早くて `wait` 秒後に `from` から速さ `speed` で放せるボールに合わせる。早く着きすぎるなら遅く走り、
@@ -524,6 +511,18 @@ fn rush_time(speed_up: f64, long: f64) -> f64 {
 /// ゆっくり動き出して、ゆっくり止まる。
 fn ease(s: f64) -> f64 {
     s * s * (3.0 - 2.0 * s)
+}
+
+/// `to` からゴールへ走り込んで受ける所。
+fn receives(mut to: Point, foes: &[Point]) -> Point {
+    loop {
+        let room = nearest(to, foes) - RECEIVE_AWAY;
+        let room = room.min(out(to) - GOAL_AREA - LEAP);
+        if room < ARRIVED {
+            return to;
+        }
+        to = ahead(to, heading(to, [0.0; 2]), room);
+    }
 }
 
 #[cfg(test)]

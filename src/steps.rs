@@ -124,6 +124,8 @@ pub struct Dots {
     pub shots: Vec<Shot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fouls: Vec<Foul>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screens: Vec<Blocked>,
     /// 前に出した動きの続きなら、そのときの足。
     #[serde(skip)]
     pub before: Option<Before>,
@@ -190,6 +192,17 @@ pub struct Foul {
     /// 笛を吹く審判。`referees` の何番目か（0 から）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub referee: Option<usize>,
+}
+
+/// 攻めの `by` が、守りの `on` の道を体でふさぐ。
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Blocked {
+    pub by: Person,
+    pub on: Person,
+    /// ふさぎに出てから、離れるまで。
+    pub from: f64,
+    pub to: f64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -434,6 +447,14 @@ impl Dots {
         }
         if self.passes.last().is_some_and(|p| p.catch > self.end()) {
             return Err("最後のパスは、受ける所まで入れる".to_string());
+        }
+        let here = |who: &Person| self.people.contains_key(who);
+        let mut screens = self.screens.iter();
+        if let Some(s) = screens.find(|s| s.by.team == s.on.team || !here(&s.by) || !here(&s.on)) {
+            return Err(format!(
+                "screens は、people の人が、相手のチームの道をふさぐ（{:.2} 秒）",
+                s.from
+            ));
         }
         let phases = self.phases();
         let mut ended = 0.0;
@@ -1288,7 +1309,8 @@ impl Dots {
                         was.up = takeoff;
                         continue;
                     }
-                    was.up = (down - IN_AIR).max(was.down + 0.05).max(down - 0.25);
+                    let up = (down - IN_AIR).max(was.down + 0.05).max(down - 0.25);
+                    was.up = was.reached(up, |t| body.reach(t), path);
                     let (foot, fixed) = (was.foot, was.up);
                     done.push(Step {
                         foot,
@@ -1421,12 +1443,18 @@ impl Step {
         if self.up <= shown {
             return;
         }
-        let (up, middle) = (up.max(self.down + 0.15), self.middle());
-        let mut far = self.down + 0.1;
+        self.up = self
+            .reached(up.max(self.down + 0.15), reach, path)
+            .max(shown);
+    }
+
+    /// `up` か、その前に体が `reach` より離れる時。
+    fn reached(&self, up: f64, reach: impl Fn(f64) -> f64, path: &Path) -> f64 {
+        let (mut far, middle) = (self.down + 0.1, self.middle());
         while far < up && between(middle, path.at(far)) < reach(far) {
             far += TICK;
         }
-        self.up = up.min(far).max(shown);
+        up.min(far)
     }
 
     fn middle(&self) -> Point {
@@ -1601,6 +1629,13 @@ impl Turning {
             ready.push(near * (1.0 - moving(fast)));
             let most = 180.0 + smooth(fast / 2.0) * (RUNNING_LOOK - 180.0);
             let look = look.clamp(-most, most);
+            // 道をふさぐ人は、守りに背中を当てる。前が空くので、そのまま離れて受けられる。
+            let look = who
+                .and_then(|who| dots.blocks_way(who, t))
+                .map_or(look, |s| {
+                    let back = wrap(towards(paths[&s.on].at(t), here) - front);
+                    wrap(look + smooth((t - s.from) / TURN_TIME) * wrap(back - look))
+                });
             let sign = signs.iter().find(|(from, to, _)| *from < t && t < *to);
             let look = sign.map_or(look, |(.., chest)| wrap(chest - front));
             // 1、2 歩だけ動くときは、体を回さない。
@@ -1918,6 +1953,12 @@ impl Dots {
             Some(p) if who == p.to => person(p.by),
             _ => self.ball(t, paths).map_or(0.0, to),
         })
+    }
+
+    /// `t` に `who` がふさいでいる道。
+    fn blocks_way(&self, who: Person, t: f64) -> Option<&Blocked> {
+        let mut all = self.screens.iter();
+        all.find(|s| s.by == who && s.from <= t && t < s.to)
     }
 
     /// `t` に追いかけているボールを走りながら拾うなら、その所。

@@ -28,7 +28,7 @@ use crate::moves::{CastMove, MOST_STEPS};
 use crate::play::Point3;
 use crate::rebound::Line;
 use crate::scene::{Id, Person, Team};
-use crate::steps::{self, Dots, Ending, Foul, Leap, Pass, Shot};
+use crate::steps::{self, Blocked, Dots, Ending, Foul, Leap, Pass, Shot};
 pub use attack::Aim;
 use attack::{Attack, How};
 use block::Block;
@@ -95,6 +95,8 @@ struct Moment {
     jump_pass: Option<Aloft>,
     /// 打つ人をつかんでいる守り。
     holds: Option<Person>,
+    /// 道をふさいでいる人と、ふさがれている守り。
+    screens: Option<[Person; 2]>,
     /// フリースローを待つ間、その笛を吹いた審判。`referees` の順。
     called: Option<usize>,
     whistled: bool,
@@ -915,6 +917,10 @@ impl Floor {
                 .map(|to| person(self.attacker, self.number(true, to))),
             jump_pass,
             holds: attack.hold.as_ref().map(|hold| foe(hold.by)),
+            screens: attack.screen.as_ref().and_then(|screen| {
+                let by = person(self.attacker, self.number(true, screen.who));
+                Some([by, foe(screen.blocks()?)])
+            }),
             called,
             whistled: self.restart.as_ref().is_some_and(Restart::whistled),
         });
@@ -1030,6 +1036,7 @@ impl Floor {
             passes,
             shots,
             fouls,
+            screens: screens(&part),
             before: None,
         })
     }
@@ -1095,6 +1102,17 @@ fn six<'a>(end: End, squad: &'a Squad, keeper: &Keeper) -> Six<'a> {
         keeper: on_court(end, keeper.at),
         dragged: squad.dragged.map(|w| (name(w), spots[squad.place[w]])),
     }
+}
+
+fn screens(part: &[&Moment]) -> Vec<Blocked> {
+    let start = part[0].t;
+    let runs = part.chunk_by(|a, b| a.screens == b.screens);
+    let blocked = runs.filter_map(|run| {
+        let [by, on] = run[0].screens?;
+        let [from, to] = [run[0], run[run.len() - 1]].map(|m| m.t - start);
+        Some(Blocked { by, on, from, to })
+    });
+    blocked.collect()
 }
 
 fn passes(part: &[&Moment]) -> Vec<Pass> {

@@ -7,7 +7,7 @@ use super::attack::{Attack, PASS};
 use super::hold::{GRIP, REACH};
 use super::loose::{CLEAR, nearest_to_goal, outside};
 use super::place::{
-    Point, ahead, between, dot, entry, guard_spot, heading, is_pivot, length, to_court,
+    BODY, Point, ahead, apart, between, dot, entry, guard_spot, heading, is_pivot, length, to_court,
 };
 use super::restart::{BACK, STROLL, give_way};
 use super::squad::{RUN, Rush, Squad};
@@ -21,9 +21,6 @@ pub const AFTER: f64 = 0.2;
 const CATCH_UP: f64 = 3.0;
 /// 一番強い踏み出し（m/秒²。シュートの前に、一番近い守りが出した最大の、実測の中央値）。
 const PUSH: f64 = 5.4;
-/// ぶつかった 2 人の、体の中心どうしの間（m）。これより近くには入れない
-/// （打つ人と守る人が一番近づいたときの実測で、近い方から 4 分の 1）。
-const BODY: f64 = 0.4;
 /// ぶつかった人とゴールエリアにはさまれたとき、どちらにも掛からない所へ寄せ直す回数。
 const SQUEEZE: usize = 8;
 
@@ -189,9 +186,7 @@ impl Defense {
             for _ in 0..SQUEEZE {
                 let was = *shown;
                 for body in bodies.iter().filter(|_| !crossing && jumper != Some(w)) {
-                    if between(*body, *shown) < BODY {
-                        *shown = ahead(*body, heading(*body, *shown), BODY);
-                    }
+                    *shown = apart(*shown, *body, BODY);
                 }
                 *shown = outside(*shown, least);
                 if *shown == was {

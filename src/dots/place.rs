@@ -40,6 +40,19 @@ pub fn ahead(p: Point, dir: Point, m: f64) -> Point {
     from_fn(|i| p[i] + dir[i] * m)
 }
 
+/// ぶつかった 2 人の、体の中心どうしの間（m）。これより近くには入れない
+/// （打つ人と守る人が一番近づいたときの実測で、近い方から 4 分の 1）。
+pub const BODY: f64 = 0.4;
+
+/// `from` から `least` より近ければ、そこまで離した `p`。
+pub fn apart(p: Point, from: Point, least: f64) -> Point {
+    if between(p, from) < least {
+        ahead(from, heading(from, p), least)
+    } else {
+        p
+    }
+}
+
 /// 正なら 1、負なら −1。0 なら、どちらでもない。
 pub fn sign(v: f64) -> Option<f64> {
     (v != 0.0).then(|| v.signum())
