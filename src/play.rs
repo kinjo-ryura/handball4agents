@@ -240,6 +240,10 @@ enum RawKind {
         reach: Time,
         reach_point: Point3,
     },
+    /// 抜くと見せて、逆へ抜く。
+    Feint { by: Person, show: Time, cut: Time },
+    /// 相手を見て、足を動かし始める。
+    React { by: Person, start: Reaction },
     /// 収めずに触れた。
     Touch {
         by: Person,
@@ -385,6 +389,17 @@ pub enum Kind {
         start: f64,
         reach: f64,
         reach_point: Point3,
+    },
+    Feint {
+        by: Person,
+        /// 見せる側へ、体が動き出す。
+        show: f64,
+        /// 見せる側へ踏み出した足が着き、逆へ切り返し始める。
+        cut: f64,
+    },
+    React {
+        by: Person,
+        start: f64,
     },
     Touch {
         by: Person,
@@ -602,6 +617,9 @@ impl RawPlay {
             (RawKind::Block { lower, .. }, "lower") => time(lower),
             (RawKind::Save { start, .. }, "start") => self.react(start, depth).map(Some),
             (RawKind::Save { reach, .. }, "reach") => time(reach),
+            (RawKind::Feint { show, .. }, "show") => time(show),
+            (RawKind::Feint { cut, .. }, "cut") => time(cut),
+            (RawKind::React { start, .. }, "start") => self.react(start, depth).map(Some),
             _ => Ok(None),
         }
     }
@@ -817,6 +835,24 @@ impl RawPlay {
                     reach: mark("reach")?,
                     reach_point: *reach_point,
                 },
+                RawKind::Feint { by, .. } => {
+                    let (show, cut) = (mark("show")?, mark("cut")?);
+                    if cut <= show {
+                        return Err(format!("{}: cut は show の後", a.id));
+                    }
+                    let feet = self.contacts(self.body(*by)?, DEPTH)?;
+                    if !feet.iter().any(|c| (c.down - cut).abs() < 1e-6) {
+                        return Err(format!(
+                            "{}: cut は、見せる側へ踏み出した足が着く時刻",
+                            a.id
+                        ));
+                    }
+                    Kind::Feint { by: *by, show, cut }
+                }
+                RawKind::React { by, .. } => Kind::React {
+                    by: *by,
+                    start: mark("start")?,
+                },
                 RawKind::Touch {
                     by,
                     point,
@@ -891,6 +927,8 @@ impl RawPlay {
             if let Kind::Catch { by, .. }
             | Kind::Block { by, .. }
             | Kind::Save { by, .. }
+            | Kind::Feint { by, .. }
+            | Kind::React { by, .. }
             | Kind::Touch { by, .. }
             | Kind::Foul { by, .. }
             | Kind::Throw(Throw { by, .. }) = &kind
@@ -1014,6 +1052,8 @@ impl Play {
                 | Kind::BallOut { at, .. } => Some((*at, &a.kind)),
                 Kind::Block { .. }
                 | Kind::Save { .. }
+                | Kind::Feint { .. }
+                | Kind::React { .. }
                 | Kind::Whistle { .. }
                 | Kind::Foul { .. } => None,
             })

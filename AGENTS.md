@@ -9,7 +9,7 @@
 
 - **場面の判定を聞かれたら**、skill `judge-scene`（`.agents/skills/judge-scene/SKILL.md`）に従う。記憶にある規則で答えない
 - **プレーを見たいと言われたら**、HTML を一時ファイルに出して、ブラウザで開く。書き方は [docs/play.md](docs/play.md)
-  - `cargo run -q -- play plays/jump-shot.json > <一時ファイル>.html`（`plays/` に、跳んで打つ・床から打つ・2 人のパスからシュートがある）
+  - `cargo run -q -- play plays/jump-shot.json > <一時ファイル>.html`（`plays/` に、跳んで打つ・床から打つ・2 人のパスからシュート・フェイントで抜いて打つ（インとアウト）がある）
   - 同じプレーを裁くのは `cargo run -q -- judge-play plays/jump-shot.json`（docs/play.md の「場面を取り出して裁く」）
 - **並びや攻めの動きを見たいと言われたら**、同じく HTML を出して開く。書き方は [docs/formation.md](docs/formation.md)
   - `cargo run -q -- formation formations/defense.json formations/attack.json formations/moves.json > <一時ファイル>.html`

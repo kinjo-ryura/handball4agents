@@ -39,6 +39,8 @@ pub fn html(play: &Play) -> String {
                 },
                 Kind::Block { by, .. } => (Some(by), "block"),
                 Kind::Save { by, .. } => (Some(by), "save"),
+                Kind::Feint { by, .. } => (Some(by), "feint"),
+                Kind::React { by, .. } => (Some(by), "react"),
                 Kind::Touch { by, .. } => (Some(by), "touch"),
                 Kind::BallInGoal { .. } => (None, "goal"),
                 Kind::BallOut { .. } => (None, "out"),

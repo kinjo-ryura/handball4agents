@@ -159,8 +159,8 @@ pub fn events(play: &Play) -> Vec<TimedEvent> {
                 let again = thrower.map_or(Again::AtOnce, Again::By);
                 (stopped, whistled) = (Some(again), None);
             }
-            // ボールに触れたことは、touch に書く。
-            Kind::Block { .. } | Kind::Save { .. } => {}
+            // ボールに触れたことは、touch に書く。歩数は、足から数える。
+            Kind::Block { .. } | Kind::Save { .. } | Kind::Feint { .. } | Kind::React { .. } => {}
         }
     }
     // 同じ時刻なら、足が先。着いた瞬間に受けた足を、歩数に数えないため。
@@ -276,6 +276,8 @@ fn happens(kind: &Kind) -> f64 {
         Kind::Throw(s) => s.release,
         Kind::Block { raise, .. } => *raise,
         Kind::Save { reach, .. } => *reach,
+        Kind::Feint { show, .. } => *show,
+        Kind::React { start, .. } => *start,
     }
 }
 
