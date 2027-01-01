@@ -3,7 +3,7 @@
 use handball4agents::blocking;
 use handball4agents::play::{self, Kind, Play, Point3, Side};
 use handball4agents::pose::Motion;
-use handball4agents::saving::{self, Dive, Form};
+use handball4agents::saving::{self, Cue, Dive, Form};
 use std::path::Path;
 
 fn plays() -> Vec<(String, String)> {
@@ -1119,7 +1119,7 @@ fn written_saves_move_like_the_ones_on_the_floor() {
     for (text, play) in [jump_shot(), step_shot(), pass_and_shot()] {
         let mark = |name: &str| play.marks.iter().find(|m| m.0 == name).unwrap().1;
         let start = mark("save.start");
-        assert!((start - saving::start(mark("shot.release"))).abs() < 1e-9);
+        assert!((start - Cue::Open.start(mark("shot.release"), 0.0)).abs() < 1e-9);
         assert!((mark("save.reach") - start - saving::REACH).abs() < 1e-9);
         let save = play.actions.iter().find_map(|a| match a.kind {
             Kind::Save {
@@ -1244,7 +1244,7 @@ fn a_close_shot_beats_the_same_hand() {
     let stopped = |far: f64, aim: Point3| {
         let hand = [far, 10.0, 2.5];
         let time = distance(hand, aim) / 23.0;
-        let start = saving::start(0.0);
+        let start = Cue::Open.start(0.0, 0.0);
         let ball = |t: f64| -> Point3 {
             let s = (t + start) / time;
             std::array::from_fn(|i| hand[i] + s * (aim[i] - hand[i]))

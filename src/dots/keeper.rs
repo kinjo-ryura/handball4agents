@@ -1,6 +1,6 @@
 //! ゴールキーパーの立つ所と、止めに行く動き。
 
-use super::attack::{Aim, Ended, How, Shot, shaded};
+use super::attack::{Aim, Ended, How, LURE, Shot, shaded};
 use super::defense::AFTER;
 use super::loose::Met;
 use super::place::{
@@ -13,7 +13,7 @@ use crate::blocking;
 use crate::court::{End, LENGTH};
 use crate::gait::{self, jump};
 use crate::play::Point3;
-use crate::pose::stooping;
+use crate::pose::{fly, stooping};
 use crate::saving::{self, Cue, Dive, Form};
 use crate::scene::BodyPart;
 
@@ -25,6 +25,10 @@ const ASIDE: f64 = 1.1;
 const CLOSE: f64 = 7.5;
 /// そのとき、ゴールの中央からその人の方へ出る長さ（m）。
 const MEETS: f64 = 3.0;
+/// 山なりのボールを取りに下がる所の、ボールの高さ（m。仮の値）。
+const OVERHEAD: f64 = 2.15;
+/// 立って手を伸ばして、届く高さ（m。身長との比の実測から）。
+const TALL: f64 = 2.4;
 /// 味方が攻めている間、自分のゴールから前へ出ている長さ（m。実測の中央値）。
 const SUPPORT: f64 = 9.4;
 
@@ -36,13 +40,15 @@ pub struct Keeper {
     alone: Option<(usize, f64)>,
     /// 止めに行っている間だけある。
     pub save: Option<Save>,
+    /// その前に、止めに行って、立て直したもの。
+    pub missed: Option<Save>,
 }
 
 /// 腰が `from` から横へ動き、それまでの勢いで `glide` だけ前へも進んで、`rest` に落ち着く。手は `reach` へ出る。
 #[derive(Debug, Clone, Copy)]
 pub struct Save {
     /// 動き出した時刻（シュートの秒数）と、それからの秒数。
-    start: f64,
+    pub start: f64,
     t: f64,
     pub sees: Cue,
     from: Point,
@@ -83,6 +89,15 @@ impl Keeper {
         self.go(to, dt);
     }
 
+    /// 山なりのボールを見て、手の届く高さまで下りてくる所へ下がる。取りに出した手は、シュートが終わるまで続ける。
+    pub fn drop_back(&mut self, shot: &Shot, dt: f64) {
+        if self.save.is_some_and(|save| save.sees == Cue::Release) {
+            return;
+        }
+        let [x, y, _] = shot.ball(shot.comes_down(OVERHEAD));
+        self.run([x, y], LURE, dt);
+    }
+
     pub fn go(&mut self, to: Point, dt: f64) {
         self.run(to, CROSS, dt);
     }
@@ -95,7 +110,7 @@ impl Keeper {
             if save.t > save.form().free {
                 self.rush.wait -= dt;
                 if self.rush.wait <= 0.0 && save.stopped() {
-                    self.save = None;
+                    self.missed = self.save.take();
                 }
             }
             return;
@@ -116,17 +131,20 @@ impl Keeper {
     pub fn face(&mut self, shot: &mut Shot, ball: Point, guard: Aim, dt: f64) {
         // 前のシュートに出した手が残っていても、次のシュートには、あらためて動く。
         if shot.t == 0.0 {
-            self.save = None;
+            (self.save, self.missed) = (None, None);
         }
         if self.save.is_none() {
             // 跳ぶと分かるのは踏み切ったときなので、踏み切る足を見て動き出すのは、少しさかのぼった所からになる。
             const { assert!(blocking::AFTER <= jump::PLANT_TO_TAKEOFF) };
-            let sees = if shot.just_left() && out(ball) < CLOSE {
-                Cue::Plant
+            let (sees, start) = if shot.just_left() && out(ball) < CLOSE {
+                (Cue::Plant, Cue::Plant.start(shot.release, 0.0))
+            } else if !shot.lob {
+                (Cue::Open, Cue::Open.start(shot.release, 0.0))
+            } else if shot.lobbed() && self.reaches_up(shot) {
+                (Cue::Release, shot.t)
             } else {
-                Cue::Open
+                return;
             };
-            let start = sees.start(shot.release, 0.0);
             let late = shot.t - start;
             if late < 0.0 {
                 return;
@@ -153,6 +171,12 @@ impl Keeper {
             point: from_goal(touch.point),
             how: How::Save(touch.with),
         });
+    }
+
+    /// 今から手を出せば、山なりのボールが頭の上を通るときに、届くか。
+    fn reaches_up(&self, shot: &Shot) -> bool {
+        let over = shot.release + shot.gone(self.at[1]) * shot.flight();
+        (over - saving::REACH..over).contains(&shot.t) && shot.ball(over)[2] < TALL
     }
 
     /// 前の守りに当たったボールが、出した手を止めないうちに体に当たるなら、当たってからの秒数と、体のどこか。
@@ -193,12 +217,19 @@ impl Save {
         sees: Cue,
         start: f64,
     ) -> Self {
-        let to = guard.on_line(shot.far);
-        let flight = shot.arrives - shot.release;
+        let (to, flight) = match sees {
+            Cue::Release => (shot.aim, shot.flight()),
+            // 山なりに打たれるとは、まだ分からない。
+            Cue::Plant if shot.lob => {
+                let to = guard.on_line(shot.far);
+                (to, shot.usual_flight(to))
+            }
+            Cue::Plant | Cue::Open => (guard.on_line(shot.far), shot.flight()),
+        };
         let beside = |at: Point| {
-            let gone = (shot.from[1] - at[1]) / (shot.from[1] - to[1]);
+            let gone = shot.gone(at[1]);
             let when = shot.release + gone * flight;
-            (shot.towards(to, when), when - start)
+            (fly(shot.from, to, flight, gone), when - start)
         };
         let front = heading(at, ball);
         let glide = |reach: Point3| Form::of(reach).glide(speed);

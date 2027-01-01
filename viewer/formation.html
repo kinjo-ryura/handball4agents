@@ -258,7 +258,7 @@ if (teams[1]) {
   });
   const corners = [['far_low', '遠い側の下'], ['far_high', '遠い側の上'], ['near_low', '近い側の下'], ['near_high', '近い側の上']];
   for (const [title, what, text, spots] of [
-    ['打つ人が狙う所', 'aim', '次のシュートで、打つ人が狙う所', [...corners, ['wide', '枠の外']]],
+    ['打つ人が狙う所', 'aim', '次のシュートで、打つ人が狙う所', [...corners, ['lob', 'キーパーの上（ループ）'], ['wide', '枠の外']]],
     ['キーパーの手', 'guard', '次のシュートで、キーパーが手を出す側', corners],
   ]) {
     const { panel, show } = choice(items, title);

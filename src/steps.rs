@@ -236,6 +236,9 @@ pub struct Shot {
     pub leap: Option<Leap>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save: Option<Save>,
+    /// 山なりのシュートに、立て直して、もう一度手を出すなら。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<Save>,
     /// 跳んで打つ人の前で、跳んで手を出す人。いつ跳ぶかは、打つ人の踏み切る足から決まる（src/blocking.rs）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block: Option<Person>,
@@ -305,8 +308,23 @@ pub struct Save {
     pub by: Person,
     #[serde(default, skip_serializing_if = "Cue::is_open")]
     pub sees: Cue,
+    /// それを見てから、動き出すまで（秒）。省けば、いつもの遅れ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<f64>,
     /// 手を出す所。
     pub reach: [f64; 3],
+}
+
+impl Shot {
+    fn saves(&self) -> impl Iterator<Item = Save> + use<> {
+        [self.save, self.again].into_iter().flatten()
+    }
+}
+
+impl Save {
+    fn after(&self) -> f64 {
+        self.after.unwrap_or(self.sees.after())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
@@ -572,20 +590,19 @@ impl Dots {
                 READY_TO_LEAP, s.release
             ));
         }
-        if let Some(save) = &s.save
-            && (save.by.team == s.by.team || !self.people.contains_key(&save.by))
-        {
-            return Err(format!("{} は、守っているキーパーではない", save.by));
-        }
-        if let Some(save) = &s.save
-            && save.sees == Cue::Plant
-            && s.leap.is_none()
-        {
-            return Err("踏み切る足（plant）を見て止めに行けるのは、跳んで打つ人だけ".to_string());
+        for save in s.saves() {
+            if save.by.team == s.by.team || !self.people.contains_key(&save.by) {
+                return Err(format!("{} は、守っているキーパーではない", save.by));
+            }
+            if save.sees == Cue::Plant && s.leap.is_none() {
+                return Err(
+                    "踏み切る足（plant）を見て止めに行けるのは、跳んで打つ人だけ".to_string(),
+                );
+            }
         }
         self.check_block(s.block, s.by, s.leap)?;
         if let Ending::Touch { by, .. } = s.result
-            && Some(by) != s.save.map(|save| save.by)
+            && !s.saves().any(|save| save.by == by)
             && Some(by) != s.block
         {
             return Err(format!(
@@ -946,13 +963,14 @@ impl Dots {
                     }),
                 ),
             };
-            if let Some(save) = &s.save {
-                let id = format!("save{n}");
+            for (name, save) in ["save", "save_again"].into_iter().zip(s.saves()) {
+                let id = format!("{name}{n}");
                 let sees = match save.sees {
                     Cue::Open => "open",
                     Cue::Plant => "plant",
+                    Cue::Release => "release",
                 };
-                let start = json!({"sees": format!("shot{n}.{sees}"), "after": save.sees.after()});
+                let start = json!({"sees": format!("shot{n}.{sees}"), "after": save.after()});
                 let reach = format!("{id}.start+{}", saving::REACH);
                 saves.push(json!({
                     "id": id, "type": "save", "by": save.by, "start": start, "reach": reach, "reach_point": save.reach,
@@ -1096,10 +1114,14 @@ impl Dots {
 
     /// `who` が止めに行く、動き出しの時刻と、手を出す所。
     fn saves_by(&self, who: Option<Person>) -> impl Iterator<Item = (f64, [f64; 3])> {
-        self.shots.iter().filter_map(move |s| {
-            let save = s.save.filter(|save| Some(save.by) == who)?;
+        self.shots.iter().flat_map(move |s| {
             let takeoff = s.leap.map_or(s.release, |leap| leap.takeoff);
-            Some((save.sees.start(s.release, takeoff), save.reach))
+            s.saves()
+                .filter(move |save| Some(save.by) == who)
+                .map(move |save| {
+                    let start = save.sees.seen(s.release, takeoff) + save.after();
+                    (start, save.reach)
+                })
         })
     }
 
