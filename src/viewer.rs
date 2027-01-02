@@ -46,6 +46,7 @@ pub fn html(play: &Play) -> String {
                 Kind::BallOut { .. } => (None, "out"),
                 Kind::Whistle { .. } => (None, "whistle"),
                 Kind::Foul { by, .. } => (Some(by), "foul"),
+                Kind::Passive { by, .. } => (Some(by), "passive"),
             };
             (&a.id, serde_json::json!({ "by": by, "kind": kind }))
         })
@@ -149,9 +150,10 @@ fn lying(play: &Play, at: f64) -> bool {
     let last = play.actions.iter().filter_map(|a| match &a.kind {
         Kind::Throw(s) => Some((s.release, false)),
         Kind::Catch { at, .. } => Some((*at, false)),
-        Kind::Touch { at, .. } | Kind::BallInGoal { at, .. } | Kind::BallOut { at, .. } => {
-            Some((*at, true))
-        }
+        Kind::Touch { at, .. }
+        | Kind::BallInGoal { at, .. }
+        | Kind::BallOut { at, .. }
+        | Kind::Passive { at, .. } => Some((*at, true)),
         _ => None,
     });
     let last = last.filter(|(t, _)| *t < at);

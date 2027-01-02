@@ -11,8 +11,8 @@ use crate::catch_net;
 use crate::court::End;
 use crate::gait::moving;
 use crate::play::{
-    BALL_RADIUS, Body, Contact, DrawPath, FOOT_LENGTH, GRAVITY, Kind, Play, Point3, ReleasePose,
-    Side, Sign, Signal, Throw,
+    BALL_RADIUS, Body, Contact, DrawPath, FOOT_LENGTH, GRAVITY, Kind, PUT_DOWN, Play, Point3,
+    ReleasePose, Side, Sign, Signal, Throw,
 };
 use crate::running;
 use crate::saving::{self, Form};
@@ -269,10 +269,14 @@ pub(crate) mod signalling {
     pub const MOUTH: Point3 = [0.18, -0.27, 0.20];
     /// 投げる方向を指す腕が、水平から上がる角度（度）。
     pub const UP: f64 = 15.0;
-    /// つかんだことを、胸の前で両肘を張り、両手の拳を突き合わせて示している間。
-    pub const HELD: [f64; 2] = [2.6, 3.6];
+    /// 方向を指した後、何の反則かを両手で示している間。
+    pub const REASON: [f64; 2] = [2.6, 3.6];
+    /// つかんだことは、胸の前で両肘を張り、両手の拳を突き合わせる。パッシブプレーは、頭の上で手首を交差させる。
     pub const FISTS: Point3 = [0.40, -0.21, -0.16];
+    pub const CROSSED: Point3 = [0.15, -0.42, 0.80];
     pub const ELBOWS_OUT: Point3 = [0.2, 1.0, 0.0];
+    /// パッシブプレーの予告合図で、上げておく手。
+    pub const RAISED: Point3 = [0.12, 0.35, 0.78];
     /// ゴールキーパースローで腕を向ける所。ゴールの中央から、コートの中へ（m）。
     const IN_AREA: f64 = 3.0;
 
@@ -280,7 +284,7 @@ pub(crate) mod signalling {
         /// 笛の、鳴り始めと鳴り終わり。
         pub fn blasts(self) -> &'static [[f64; 2]] {
             match self {
-                Sign::FreeThrow => &[[0.0, 0.7]],
+                Sign::FreeThrow | Sign::PassivePlay => &[[0.0, 0.7]],
                 Sign::Goal => &[[1.10, 1.31], [1.84, 2.05]],
                 Sign::ThrowOff => &[[0.0, 0.37]],
                 Sign::ThrowIn | Sign::GoalkeeperThrow => &[],
@@ -290,7 +294,7 @@ pub(crate) mod signalling {
         /// 腕で指している間。
         pub fn points(self) -> Option<[f64; 2]> {
             match self {
-                Sign::FreeThrow => Some([0.3, 2.3]),
+                Sign::FreeThrow | Sign::PassivePlay => Some([0.3, 2.3]),
                 Sign::Goal => Some([0.6, 1.3]),
                 Sign::ThrowOff => None,
                 Sign::ThrowIn => Some([0.5, 2.5]),
@@ -305,7 +309,7 @@ pub(crate) mod signalling {
                 End::X40 => (1.0, LENGTH),
             };
             match self {
-                Sign::FreeThrow | Sign::ThrowIn => Some([toward, 0.0]),
+                Sign::FreeThrow | Sign::PassivePlay | Sign::ThrowIn => Some([toward, 0.0]),
                 Sign::GoalkeeperThrow => {
                     let [x, y] = [line - toward * IN_AREA - here[0], WIDTH / 2.0 - here[1]];
                     let long = x.hypot(y);
@@ -321,11 +325,20 @@ pub(crate) mod signalling {
             if self == Sign::ThrowIn { 60.0 } else { 90.0 }
         }
 
+        /// 何の反則かを示す両手。反則でなければ無い。
+        pub fn reason(self) -> Option<Point3> {
+            match self {
+                Sign::FreeThrow => Some(FISTS),
+                Sign::PassivePlay => Some(CROSSED),
+                Sign::Goal | Sign::ThrowOff | Sign::ThrowIn | Sign::GoalkeeperThrow => None,
+            }
+        }
+
         /// 笛か腕で示し始めてから、示し終えるまで。
         pub fn span(self) -> [f64; 2] {
-            let held = (self == Sign::FreeThrow).then_some(HELD);
+            let reason = self.reason().map(|_| REASON);
             let all = self.blasts().iter().copied().chain(self.points());
-            all.chain(held)
+            all.chain(reason)
                 .fold([f64::MAX, f64::MIN], |[from, to], [a, b]| {
                     [from.min(a), to.max(b)]
                 })
@@ -505,6 +518,11 @@ impl<'a> Motion<'a> {
             people.map(|(p, b)| (*p, figure(Some(*p), b))).collect();
         let referees = play.referees.iter();
         let mut referees: Vec<_> = referees.map(|b| figure(None, b)).collect();
+        for referee in &mut referees {
+            for between in &play.forewarnings {
+                referee.forewarns(*between);
+            }
+        }
         for signal in &play.signals {
             referees[signal.referee].signals(signal, play.state.positions.end(signal.goal));
         }
@@ -520,8 +538,8 @@ impl<'a> Motion<'a> {
                 }
             }
         }
-        let ball = Ball::new(play, |s| {
-            figures[&s.by].joints(s.release).hand[index(play.people[&s.by].throwing_hand)]
+        let ball = Ball::new(play, |by, at| {
+            figures[&by].joints(at).hand[index(play.people[&by].throwing_hand)]
         });
         Motion {
             play,
@@ -560,8 +578,8 @@ impl<'a> Motion<'a> {
 }
 
 impl Ball {
-    /// `from` は、投げた時のボールの所。
-    fn new(play: &Play, from: impl Fn(&Throw) -> Point3) -> Self {
+    /// `hand` は、その人がその時に持っているボールの所。
+    fn new(play: &Play, hand: impl Fn(Person, f64) -> Point3) -> Self {
         let mut ball: Vec<(f64, Point3, Step)> = Vec::new();
         if let Some((at, p)) = play.ball_from {
             ball.push((at, p, Step::Free(p)));
@@ -576,7 +594,7 @@ impl Ball {
             match &a.kind {
                 Kind::Catch { by, at, point } => ball.push((*at, *point, Step::Held(*by))),
                 Kind::Throw(s) => {
-                    let from = from(s);
+                    let from = hand(s.by, s.release);
                     ball.push((s.release, from, Step::Free(from)))
                 }
                 Kind::Touch {
@@ -590,6 +608,11 @@ impl Ball {
                         let point = [*x, *y, BALL_RADIUS];
                         (*at, point, Step::Free(point))
                     }));
+                }
+                Kind::Passive { by, at } => {
+                    let at = at + PUT_DOWN;
+                    let from = hand(*by, at);
+                    ball.push((at, from, Step::Dropped(from)));
                 }
                 Kind::Touch { at, point, .. }
                 | Kind::BallInGoal { at, point, .. }
@@ -1000,7 +1023,7 @@ impl Whereabouts {
         };
         let people = play.people.iter().map(|(p, b)| (*p, course(b)));
         let people: BTreeMap<Person, Track> = people.collect();
-        let ball = Ball::new(play, |s| people[&s.by].at(s.release));
+        let ball = Ball::new(play, |by, at| people[&by].at(at));
         Whereabouts {
             people,
             ball,
@@ -1015,6 +1038,11 @@ impl Whereabouts {
         told.extend(play.actions.iter().filter_map(|a| match &a.kind {
             Kind::Catch { by, at, .. } => Some((*at, Some(by.team))),
             Kind::Throw(s) => Some((s.release, Some(s.by.team))),
+            _ => None,
+        }));
+        // パッシブプレーの笛は、最後のパスを受けたのと同じ時刻に鳴る。受けても、攻めるのは相手。
+        told.extend(play.actions.iter().filter_map(|a| match &a.kind {
+            Kind::Passive { by, at } => Some((*at, Some(by.team.other()))),
             _ => None,
         }));
         told.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -2665,6 +2693,7 @@ impl Figure {
                 Kind::Throw(s) if Some(s.by) == who => Some((s.release, &a.kind)),
                 Kind::Block { by, raise, .. } if Some(*by) == who => Some((*raise, &a.kind)),
                 Kind::Save { by, start, .. } if Some(*by) == who => Some((*start, &a.kind)),
+                Kind::Passive { by, at } if Some(*by) == who => Some((at + PUT_DOWN, &a.kind)),
                 _ => None,
             })
             .collect();
@@ -2673,7 +2702,7 @@ impl Figure {
         // 始まる前から持っていた人と、終わりに持っている人は、いつ受けたか、いつ投げるかが書かれていない。
         let handling = play.state.ball.handling.as_ref();
         if handling.is_some_and(|h| Some(h.by) == who && h.phase == Phase::Held)
-            && let None | Some((_, Kind::Throw(_))) = own.first()
+            && let None | Some((_, Kind::Throw(_) | Kind::Passive { .. })) = own.first()
         {
             let mut held = vec![(-UNTOLD, HOLD)];
             if own.is_empty() {
@@ -2682,8 +2711,8 @@ impl Figure {
             found.push([held.clone(), held]);
         }
         for (i, (_, kind)) in own.iter().enumerate() {
-            // 受けた人が投げるまでは、ボールを持ち続ける 1 つの動作。
-            let holding = matches!(kind, Kind::Throw(_))
+            // 受けた人が投げるか落とすまでは、ボールを持ち続ける 1 つの動作。
+            let holding = matches!(kind, Kind::Throw(_) | Kind::Passive { .. })
                 && match i {
                     0 => !found.is_empty(),
                     _ => matches!(own[i - 1].1, Kind::Catch { .. }),
@@ -2720,6 +2749,11 @@ impl Figure {
                     arms[other].extend(thrown.other);
                     for (at, v) in thrown.elbow {
                         elbow.push(at, v);
+                    }
+                }
+                Kind::Passive { at, .. } => {
+                    for arm in arms.iter_mut() {
+                        arm.push((at + PUT_DOWN, HOLD));
                     }
                 }
                 Kind::Block { raise, lower, .. } => {
@@ -2784,10 +2818,10 @@ impl Figure {
 
     /// 審判が、`signal` を笛と腕で示す。笛は、指す腕と反対の手で持つ。`end` は、腕で指すゴールの側。
     fn signals(&mut self, signal: &Signal, end: End) {
-        use signalling::{ELBOWS_OUT, FISTS, HELD, LIFT, MOUTH, UP};
+        use signalling::{ELBOWS_OUT, LIFT, MOUTH, REASON, UP};
         let Signal { at, shows, .. } = *signal;
         let still = |[from, to]: [f64; 2], v| Track::from_table(&[(at + from, v), (at + to, v)]);
-        let raised = if shows == Sign::FreeThrow { UP } else { 0.0 };
+        let raised = if shows.reason().is_some() { UP } else { 0.0 };
         let (up, flat) = raised.to_radians().sin_cos();
         let way = |f: &Self, t: f64| {
             let [x, y, _] = f.hips(t);
@@ -2819,12 +2853,22 @@ impl Figure {
         {
             self.arms[index(blows)].push(still([from - LIFT, *to], MOUTH));
         }
-        if shows == Sign::FreeThrow {
+        if let Some(hands) = shows.reason() {
             for side in SIDES {
-                self.arms[index(side)].push(still(HELD, FISTS));
-                self.elbows[index(side)].push(still(HELD, ELBOWS_OUT));
+                self.arms[index(side)].push(still(REASON, hands));
+                self.elbows[index(side)].push(still(REASON, ELBOWS_OUT));
             }
         }
+    }
+
+    /// 審判が、パッシブプレーの予告合図で、`from` から `to` まで右腕を上げておく。
+    fn forewarns(&mut self, [from, to]: [f64; 2]) {
+        use signalling::{ELBOWS_OUT, RAISED};
+        let up = from + FADE;
+        let still = |v| Track::from_table(&[(up, v), (to.max(up + 0.01), v)]);
+        let right = index(Side::Right);
+        self.arms[right].push(still(RAISED));
+        self.elbows[right].push(still(ELBOWS_OUT));
     }
 
     /// `held` の胴を、両脇からつかむ手。
@@ -3295,4 +3339,27 @@ pub(crate) fn unit(a: Point3) -> Point3 {
 
 pub(crate) fn lerp(a: Point3, b: Point3, s: f64) -> Point3 {
     add(scale(a, 1.0 - s), scale(b, s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::play::{self, Action};
+
+    /// パッシブプレーの笛は、最後のパスを受けたのと同じ時刻に鳴る。拾われる前から、相手が攻めている。
+    #[test]
+    fn the_other_team_attacks_from_the_passive_whistle() {
+        let text = include_str!("../plays/yugo-pass-shot.json");
+        let mut play = play::parse(text).unwrap();
+        let caught = play.actions.iter().find_map(|a| match &a.kind {
+            Kind::Catch { by, at, .. } => Some((*by, *at)),
+            _ => None,
+        });
+        let (by, at) = caught.unwrap();
+        let (id, kind) = ("passive".into(), Kind::Passive { by, at });
+        play.actions.insert(0, Action { id, kind });
+        let attacks = Whereabouts::attacks(&play);
+        let now = attacks.iter().rfind(|k| k.0 <= at).unwrap();
+        assert_eq!(now.1, by.team.other());
+    }
 }

@@ -119,7 +119,7 @@ const called = (who, t) => data.names[who]?.[data.turns.filter((turn) => turn <=
 const label = ([name, t]) => {
   const [id, mark] = name.split('.');
   const { by, kind } = data.actions[id];
-  const what = NAMES[`${kind}.${mark}`] ?? NAMES[mark] ?? ({ catch: '受ける', pick_up: '拾う', goal: 'ゴール', touch: '当たる', out: '外れる', whistle: '笛', foul: 'つかんで止め、笛' }[kind] ?? id);
+  const what = NAMES[`${kind}.${mark}`] ?? NAMES[mark] ?? ({ catch: '受ける', pick_up: '拾う', goal: 'ゴール', touch: '当たる', out: '外れる', whistle: '笛', foul: 'つかんで止め、笛', passive: 'パッシブプレーの笛' }[kind] ?? id);
   // 投げる人が 2 人以上いるときだけ、誰の目印かを付ける。
   return releases.length > 1 && by ? `${called(by, t)} ${what}` : what;
 };

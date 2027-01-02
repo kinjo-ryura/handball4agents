@@ -460,6 +460,34 @@ pub struct Forewarning {
     pub extra_pass: bool,
 }
 
+/// 数え方は、付属の解釈 4 D。`max` は、通せるパスの最大回数。
+impl Forewarning {
+    /// 味方が受けた。`blocked` は、守る側に当たって戻ったボールか。
+    pub fn caught(&mut self, blocked: bool, max: u8) {
+        if blocked && self.passes >= max {
+            self.one_more(max);
+        } else {
+            self.passes += 1;
+        }
+    }
+
+    /// 止まって、同じチームのスローから続ける。
+    pub fn restarted(&mut self, max: u8) {
+        if self.passes >= max {
+            self.one_more(max);
+        }
+    }
+
+    fn one_more(&mut self, max: u8) {
+        (self.passes, self.extra_pass) = (max, true);
+    }
+
+    /// あと何本通せるか。通せる数を超えたら無い。
+    pub fn left(&self, max: u8) -> Option<u8> {
+        (max + u8::from(self.extra_pass)).checked_sub(self.passes)
+    }
+}
+
 /// 大会ごとに変えてよいと規則書にある所。既定は IHF の本則。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

@@ -15,6 +15,9 @@ pub const BALL_RADIUS: f64 = 0.095;
 
 pub type Point3 = [f64; 3];
 
+/// パッシブプレーの笛が鳴ってから、持っていた人がボールを手から離すまで（秒。仮の値）。
+pub const PUT_DOWN: f64 = 0.5;
+
 /// 秒か、`"shot.release-0.19"`（動作の目印からのずれ）。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
@@ -156,6 +159,8 @@ struct RawPlay {
     referees: Vec<RawBody>,
     #[serde(default)]
     signals: Vec<RawSignal>,
+    #[serde(default)]
+    forewarnings: Vec<RawForewarning>,
     actions: Vec<RawAction>,
     ball_from: Option<RawBallFrom>,
 }
@@ -281,6 +286,16 @@ enum RawKind {
         /// フリースローを投げる人。それまでのパスは、この人へ渡すだけで、スローではない。省けば、次に投げる人。
         thrower: Option<Person>,
     },
+    /// パッシブプレーの笛。ボールを持っていた `by` は、`PUT_DOWN` 秒後に、ボールを床へ落とす。
+    Passive { by: Person, at: Time },
+}
+
+/// パッシブプレーの予告合図。審判の全員が、その間ずっと片腕を上げる。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawForewarning {
+    from: Time,
+    to: Time,
 }
 
 /// 審判が、起きたことを笛と腕で示す。
@@ -303,6 +318,8 @@ pub enum Sign {
     ThrowOff,
     ThrowIn,
     GoalkeeperThrow,
+    /// 予告合図の後も打たずに、パッシブプレーで、相手のフリースロー。
+    PassivePlay,
 }
 
 /// 審判が、いつ、何を示すか。
@@ -334,6 +351,8 @@ pub struct Play {
     /// 裁くときには使わない。
     pub referees: Vec<Body>,
     pub signals: Vec<Signal>,
+    /// パッシブプレーの予告合図を、出した時刻と下ろした時刻。
+    pub forewarnings: Vec<[f64; 2]>,
     pub actions: Vec<Action>,
     pub ball_from: Option<(f64, Point3)>,
     /// 名前（`shot.release` など）のついた瞬間。時刻の順。
@@ -430,6 +449,11 @@ pub enum Kind {
         grab: f64,
         at: f64,
         thrower: Option<Person>,
+    },
+    Passive {
+        by: Person,
+        /// 笛が鳴った時刻。
+        at: f64,
     },
 }
 
@@ -583,6 +607,7 @@ impl RawPlay {
                 | RawKind::BallInGoal { at, .. }
                 | RawKind::BallOut { at, .. }
                 | RawKind::Whistle { at }
+                | RawKind::Passive { at, .. }
                 | RawKind::Foul { at, .. },
                 "at",
             ) => time(at),
@@ -902,6 +927,10 @@ impl RawPlay {
                     }
                 }
                 RawKind::Whistle { .. } => Kind::Whistle { at: mark("at")? },
+                RawKind::Passive { by, .. } => Kind::Passive {
+                    by: *by,
+                    at: mark("at")?,
+                },
                 RawKind::Foul {
                     by, on, thrower, ..
                 } => {
@@ -931,6 +960,7 @@ impl RawPlay {
             | Kind::React { by, .. }
             | Kind::Touch { by, .. }
             | Kind::Foul { by, .. }
+            | Kind::Passive { by, .. }
             | Kind::Throw(Throw { by, .. }) = &kind
             {
                 self.body(*by)?;
@@ -983,6 +1013,14 @@ impl RawPlay {
             })
         });
         let signals = signals.collect::<Result<_, String>>()?;
+        let forewarnings = self.forewarnings.iter().map(|f| {
+            let [from, to] = [self.time(&f.from, DEPTH)?, self.time(&f.to, DEPTH)?];
+            if to < from {
+                return Err(format!("forewarnings の to は from の後（{from:.2} 秒）"));
+            }
+            Ok([from, to])
+        });
+        let forewarnings = forewarnings.collect::<Result<_, String>>()?;
         let ball_from = match &self.ball_from {
             Some(b) => Some((self.time(&b.at, DEPTH)?, b.point)),
             None => None,
@@ -999,6 +1037,7 @@ impl RawPlay {
             people,
             referees,
             signals,
+            forewarnings,
             actions,
             ball_from,
             marks,
@@ -1039,7 +1078,8 @@ impl RawPlay {
 }
 
 impl Play {
-    /// シュートの後、攻守が入れ替わった時刻。ボールが最後に線を越えたか、体に当たった時で、次に受けるか拾うのがどちらのチームかで分かる。
+    /// 攻守が入れ替わった時刻。パッシブプレーなら、笛が鳴った時。シュートの後なら、ボールが最後に線を越えたか、体に当たった時で、
+    /// 次に受けるか拾うのがどちらのチームかで分かる。
     pub fn turns(&self) -> Vec<f64> {
         let mut actions: Vec<(f64, &Kind)> = self
             .actions
@@ -1049,7 +1089,8 @@ impl Play {
                 Kind::Catch { at, .. }
                 | Kind::Touch { at, .. }
                 | Kind::BallInGoal { at, .. }
-                | Kind::BallOut { at, .. } => Some((*at, &a.kind)),
+                | Kind::BallOut { at, .. }
+                | Kind::Passive { at, .. } => Some((*at, &a.kind)),
                 Kind::Block { .. }
                 | Kind::Save { .. }
                 | Kind::Feint { .. }
@@ -1064,6 +1105,7 @@ impl Play {
         let mut shot: Option<(Person, Option<f64>, bool)> = None;
         for (at, kind) in actions {
             match (kind, &mut shot) {
+                (Kind::Passive { .. }, _) => turns.push(at),
                 (Kind::Throw(t), _) if t.to == Target::Goal => shot = Some((t.by, None, false)),
                 (Kind::Touch { by, .. }, Some((_, over, turned))) => {
                     (*over, *turned) = (Some(at), self.state.is_goalkeeper(*by));

@@ -305,9 +305,18 @@ pub struct Rush {
     pub v: Point,
     /// 走り出すまでの残り（秒）。宙にいる間なら、それまでの勢いのまま進む。
     pub wait: f64,
+    /// その間に、止まろうとするか。
+    pub halts: bool,
 }
 
 impl Rush {
+    pub fn going(v: Point) -> Self {
+        Rush {
+            v,
+            ..Rush::default()
+        }
+    }
+
     /// 反対のゴールから見た勢い。
     pub fn flipped(self) -> Self {
         Rush {
@@ -320,6 +329,9 @@ impl Rush {
     pub fn on(&mut self, at: &mut Point, dir: Point, long: f64, pace: Pace, dt: f64) {
         if self.wait > 0.0 {
             self.wait -= dt;
+            if self.halts {
+                return self.brake(at, dt);
+            }
         } else {
             let speed = pace.top.min((2.0 * pace.ease * long).sqrt());
             let most = if long == 0.0 || dot(self.v, dir) < 0.0 {
@@ -339,10 +351,15 @@ impl Rush {
     }
 }
 
+/// `at` を `v` で走る人が、今から止まろうとして、止まる所。
+pub fn halted(at: Point, v: Point) -> Point {
+    ahead(at, v, length(v) / (2.0 * STOP))
+}
+
 /// `to` へ向かって `at` を `v` で走る人が、今から止まれば、足がコートの線もゴールエリアの縁も越えないか。
 /// もう縁のすぐそばにいるか、すぐそばへ行く人は、それより近づかなければよい。
 pub fn stops_inside(at: Point, v: Point, to: Point) -> bool {
-    let there = ahead(at, v, length(v) / (2.0 * STOP));
+    let there = halted(at, v);
     edge(there) >= edge(at).min(edge(to)).min(CLEAR) - 1e-6
 }
 

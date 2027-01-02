@@ -324,10 +324,12 @@ mod tests {
         let toward = Rush {
             v: [0.0, -3.0],
             wait: 0.4,
+            ..Rush::default()
         };
         let landing = Rush {
             v: [0.0, 0.0],
             wait: 0.8,
+            ..Rush::default()
         };
         assert_eq!(first(2.0, still, 3.0), (2, true));
         assert_eq!(first(3.0, still, 2.0), (4, false));

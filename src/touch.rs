@@ -57,6 +57,7 @@ impl Solo {
             people: BTreeMap::from([(who, body)]),
             referees: vec![],
             signals: vec![],
+            forewarnings: vec![],
             actions: vec![Action {
                 id: "move".to_string(),
                 kind: kind(BEFORE),

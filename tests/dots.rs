@@ -2142,7 +2142,7 @@ fn a_referee_shows_who_has_the_ball_next() {
                     assert_eq!(reach(1.1, &area), 1, "{what}");
                     assert!(!blows(1.1, by), "{what}");
                 }
-                Sign::FreeThrow => panic!("{what}"),
+                Sign::FreeThrow | Sign::PassivePlay => panic!("{what}"),
             }
             for t in [0.2, 0.95, 1.2, 1.95] {
                 assert!(up(t, other) == 0 && !blows(t, other), "{what}");

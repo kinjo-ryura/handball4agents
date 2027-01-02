@@ -200,6 +200,41 @@ fn passive_play_allows_four_passes() {
     assert_eq!(r["restart"]["spot"], "ball");
 }
 
+/// 打ったボールが守る側に当たって、自分のキーパーが持てば、止まっても 1 本に数える（解釈 4 D）。
+#[test]
+fn a_blocked_shot_kept_by_the_own_goalkeeper_counts_as_a_pass() {
+    for (passes, counted, extra) in [(1, 2, false), (3, 4, true), (4, 4, true)] {
+        let out = run(
+            json!({"ball": {"possession": "white"}, "forewarning": {"passes": passes}}),
+            json!([
+                {"type": "catch", "by": "white:7"},
+                {"type": "shot", "by": "white:7"},
+                {"type": "touch", "by": "black:4"},
+                {"type": "goalkeeper_controls", "by": "white:1"}
+            ]),
+            json!({}),
+        );
+        let forewarning = &out["state"]["forewarning"];
+        assert_eq!(forewarning["passes"], counted, "{out:#}");
+        assert_eq!(forewarning["extra_pass"], extra, "{out:#}");
+    }
+}
+
+#[test]
+fn a_shot_off_the_goalkeeper_ends_the_forewarning_even_if_the_own_goalkeeper_takes_it() {
+    let out = run(
+        json!({"ball": {"possession": "white"}, "forewarning": {"passes": 2}}),
+        json!([
+            {"type": "catch", "by": "white:7"},
+            {"type": "shot", "by": "white:7"},
+            {"type": "touch", "by": "black:1"},
+            {"type": "goalkeeper_controls", "by": "white:1"}
+        ]),
+        json!({}),
+    );
+    assert!(out["state"].get("forewarning").is_none(), "{out:#}");
+}
+
 #[test]
 fn losing_the_ball_ends_the_forewarning() {
     let out = run(

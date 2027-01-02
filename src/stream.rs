@@ -106,7 +106,7 @@ impl Part {
     }
 
     /// コマごとに、示している審判の番号（1 から。いなければ 0）・何を示しているか（1 から、フリースロー・得点・スローオフ・
-    /// スローイン・ゴールキーパースロー）・笛が鳴っているか（1 か 0）・起きてからの秒。示していなければ、全部 0。
+    /// スローイン・ゴールキーパースロー・パッシブプレー）・笛が鳴っているか（1 か 0）・起きてからの秒。示していなければ、全部 0。
     pub fn call_numbers(&self) -> Vec<f32> {
         let call = |call: &Option<Call>| {
             call.map_or(
@@ -122,6 +122,7 @@ impl Part {
                         Sign::ThrowOff => 3.0,
                         Sign::ThrowIn => 4.0,
                         Sign::GoalkeeperThrow => 5.0,
+                        Sign::PassivePlay => 6.0,
                     };
                     let by = (signal.referee + 1) as f32;
                     [by, shows, f32::from(blows), since as f32]
@@ -129,6 +130,12 @@ impl Part {
             )
         };
         self.calls.iter().flat_map(call).collect()
+    }
+
+    /// コマごとに、パッシブプレーの予告合図が出ていれば、あと何本のパスを通せるかに 1 を足した数。出ていなければ 0。
+    pub fn passive_numbers(&self) -> Vec<f32> {
+        let left = |now: &Now| now.passes_left.map_or(0.0, |left| f32::from(left) + 1.0);
+        self.shown.iter().map(left).collect()
     }
 
     /// コマごとに、今頼んだ動きが、すぐ始まるなら 0、打つ動きだけが間に合うなら 1（`Now::committed`）、どれも間に合わないなら 2（`Now::shooting`）。
@@ -163,6 +170,7 @@ impl Stream {
     /// パスを回している所から始める。
     pub fn new(mut floor: Floor) -> Result<Self, String> {
         floor.order(&Order::Circulate)?;
+        floor.call_passive();
         let mut stream = Stream {
             floor,
             next: FIRST,
