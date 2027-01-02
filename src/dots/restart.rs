@@ -3,6 +3,7 @@
 //! 前の守りに当たったなら、行き先は loose.rs が決める。誰かが拾えば、競技は止まらない。線を越えれば、打った側のスローインから。
 //! 打った側が守るゴールラインを越えれば、攻守は入れ替わらずに、打った側のキーパーが拾って投げるか、スローオフをする。
 //! 守りがつかんで止めたなら、打った側のフリースローから。
+//! 打たずに攻め続けて笛が鳴ったなら、持っていた人が床へ落としたボールを、守っていた側が拾って、そこからフリースロー。
 //! 守っていた側が拾うなら、シュートが終わった瞬間に攻守が入れ替わるので、ここでの攻めは、いつも拾う側。秒数の出どころは docs/formation.md。
 
 use super::attack::{Attack, How, IN_REACH, PASS, THROW};
@@ -15,7 +16,7 @@ use super::squad::{CROSS, Pace, Rush};
 use crate::court::{FREE_THROW, GOAL_AREA, HALF_GOAL, LENGTH, THROW_OFF_AREA, WIDTH};
 use crate::formation::PEOPLE;
 use crate::gait::PASS_OPEN;
-use crate::play::{BALL_RADIUS, GRAVITY, Point3};
+use crate::play::{BALL_RADIUS, GRAVITY, PUT_DOWN, Point3};
 use crate::rebound::{Line, Path};
 
 /// シュートが終わってから、守っていた側と、落ちたボールを拾う人が動き出すまで（秒）。走り出す時刻の実測から。
@@ -32,6 +33,8 @@ pub const REACH: f64 = 0.42;
 /// キーパーの体に当たったボールが、コートの側へ跳ね返って止まるまでの長さ（m）と、時間（秒）。仮の値。
 const REBOUND: f64 = 0.5;
 const ROLL: f64 = 0.4;
+/// 胸の前で持っていたボールの高さ（m。仮の値）。
+const HELD_HIGH: f64 = 1.2;
 /// キーパーが拾いに行く走り方と、拾えた近さ（m）。仮の値。
 const FETCH: Pace = Pace {
     top: 2.0,
@@ -116,6 +119,8 @@ enum Fall {
         /// 攻守が入れ替わって、反対のゴールから見るか。
         turned: bool,
     },
+    /// 持っていた人の手から、真下へ落ちる。
+    Drop(Point),
 }
 
 impl Fall {
@@ -125,6 +130,7 @@ impl Fall {
                 let [x, y] = mix(*from, *to, (since / ROLL).min(1.0));
                 return [x, y, BALL_RADIUS];
             }
+            Fall::Drop([x, y]) => return [*x, *y, BALL_RADIUS],
             Fall::Off {
                 path,
                 until,
@@ -154,6 +160,7 @@ impl Fall {
         match self {
             Fall::Roll([from, to]) if from == to => 0.0,
             Fall::Roll(_) => ROLL,
+            Fall::Drop(_) => PUT_DOWN + drop_time(HELD_HIGH),
             Fall::Off {
                 path, until, rest, ..
             } => until + rest.map_or(0.0, |_| drop_time(path.at(*until)[2])),
@@ -313,6 +320,17 @@ impl Restart {
         }
     }
 
+    /// パッシブプレーの笛が鳴って、落ちたボールを、守っていた側が拾い、そこからフリースローをする。競技が止まっても、笛を待たない（13:1a）。
+    /// `ball` は落ちる所。6 人とも、入れ替わった後の側から見た、今いる所。
+    pub fn passive(ball: Point, six: &[Point; PEOPLE]) -> Self {
+        let by = nearest(ball, six, None);
+        let stand = beside(ball, six[by]);
+        Restart {
+            spot: Some(stand),
+            ..Restart::falling(Fall::Drop(ball), stand, Some(by))
+        }
+    }
+
     fn falling(fall: Fall, stand: Point, runner: Option<usize>) -> Self {
         let [x, y, high] = fall.at(0.0);
         Restart {
@@ -359,6 +377,26 @@ impl Restart {
         self.again && matches!(self.stage, Stage::Loose) && self.since < NOTICE
     }
 
+    /// 始めのスローが飛んでいるか。
+    pub fn thrown(&self) -> bool {
+        matches!(self.stage, Stage::Thrown(_))
+    }
+
+    /// 打った側が、線を越えて止まったボールから始めるか。
+    pub fn out(&self) -> bool {
+        self.fall.goes_out()
+    }
+
+    /// 打った側が、線を越えたか、自分のゴールエリアでキーパーが持って、止まったボールから始めるか（12:1）。
+    pub fn stops(&self) -> bool {
+        self.fall.goes_out() || out(flip(self.stand)) < GOAL_AREA
+    }
+
+    /// 入って、スローオフから始まるか。
+    pub fn scored(&self) -> bool {
+        self.throw_off
+    }
+
     /// 笛が鳴ったか。
     pub fn whistled(&self) -> bool {
         self.whistled.is_some()
@@ -374,10 +412,9 @@ impl Restart {
         self.throw_off && self.landed() && !matches!(self.stage, Stage::Thrown(_) | Stage::Taken)
     }
 
-    /// キーパーが、競技の止まらないまま持っているか。線を越えたか、ゴールエリアの中で拾えば、止まる（12:1）。
+    /// キーパーが、競技の止まらないまま持っているか。
     pub fn kept_live(&self) -> bool {
-        let stopped = self.fall.goes_out() || out(flip(self.stand)) < GOAL_AREA;
-        self.again && matches!(self.stage, Stage::Kept) && !stopped
+        self.again && matches!(self.stage, Stage::Kept) && !self.stops()
     }
 
     pub fn taken(&self) -> bool {
@@ -444,7 +481,9 @@ impl Restart {
                 };
                 if attack.throw.is_none() && self.since >= THROW - PASS_OPEN && clear {
                     let out = |w| {
-                        let close = self.free_throw && between(six[w], six[by]) < IN_REACH;
+                        // コートの中から投げるときは、すぐ隣に味方がいることがある。
+                        let inside = self.free_throw || matches!(self.fall, Fall::Drop(_));
+                        let close = inside && between(six[w], six[by]) < IN_REACH;
                         w == by || close || is_pivot(attack.squad.at[w])
                     };
                     attack.wind_up(nearest_but(six[by], &six, out));

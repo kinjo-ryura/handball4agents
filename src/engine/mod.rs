@@ -27,7 +27,7 @@ pub fn judge(scene: &Scene) -> Result<Outcome, String> {
     read(scene, false).map(|(outcome, _)| outcome)
 }
 
-/// 競技が止まる判定が出たら、その後の出来事を読まずに終える。得点の後の笛か、笛を待たないスロー（フリースローは、相手への反則の後だけ）を投げる所が後にあれば、続ける。
+/// 競技が止まる判定が出たら、その後の出来事を読まずに終える。得点の後の笛か、笛を待たないスロー（フリースローは、相手への反則か、パッシブプレーの後だけ）を投げる所が後にあれば、続ける。
 /// 読んだ出来事の数も返す。
 pub(crate) fn judge_until_stop(scene: &Scene) -> Result<(Outcome, usize), String> {
     read(scene, true)
@@ -58,9 +58,25 @@ fn read(scene: &Scene, until_stop: bool) -> Result<(Outcome, usize), String> {
                 let r = e.finish(r);
                 // 違反の後の動きは、競技が続くつもりで書かれているので、続けない。
                 let fouled = matches!(event, Event::Foul { .. });
+                // 笛が鳴ったと分かって書かれた動きなら、次に触るのは、フリースローを投げる人。
+                let passive = ["7:11", "7:12"].iter().any(|a| r.articles.contains(a));
+                let next = scene.events[count..].iter().find(|e| {
+                    use Event::{BallInGoal, BallOut, Catch, Foul, Pass, Shot, TakeThrow};
+                    matches!(
+                        e,
+                        TakeThrow { .. }
+                            | Catch { .. }
+                            | Pass { .. }
+                            | Shot { .. }
+                            | Foul { .. }
+                            | BallOut { .. }
+                            | BallInGoal { .. }
+                    )
+                });
+                let called = passive && matches!(next, Some(Event::TakeThrow { .. }));
                 let thrown = |s: &Restart| match s.throw {
                     Throw::GoalkeeperThrow | Throw::ThrowIn => !s.whistle,
-                    Throw::FreeThrow => fouled && !s.whistle,
+                    Throw::FreeThrow => (fouled || called) && !s.whistle,
                     _ => false,
                 };
                 let thrown = r.restart.as_ref().is_some_and(thrown);
@@ -327,10 +343,7 @@ impl Engine<'_> {
         };
         match restart.throw {
             Throw::FreeThrow | Throw::ThrowIn | Throw::GoalkeeperThrow if same_team => {
-                if f.passes >= max {
-                    f.passes = max;
-                    f.extra_pass = true;
-                }
+                f.restarted(max);
             }
             _ => self.state.forewarning = None,
         }

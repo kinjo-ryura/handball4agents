@@ -668,3 +668,122 @@ fn a_move_asked_while_committed_does_not_start() {
     }
     assert!(shots > 1, "{shots}");
 }
+
+/// 始めからのコマと、`Part` の中身。
+#[derive(Default)]
+struct Seen {
+    frames: Vec<Frame>,
+    shown: Vec<Now>,
+    ball: Vec<[f64; 3]>,
+    calls: Vec<Option<Call>>,
+}
+
+impl Seen {
+    fn add(&mut self, part: Part) {
+        self.frames.extend(part.frames);
+        self.shown.extend(part.shown);
+        self.ball.extend(part.ball);
+        self.calls.extend(part.calls);
+    }
+
+    /// 予告合図の後、あと `left` 本になったコマ。
+    fn left(&self, left: u8) -> Option<usize> {
+        let same = |now: &Now| now.passes_left == Some(left);
+        self.shown.iter().position(same)
+    }
+}
+
+/// 何も頼まなければ、並んで 20 秒で審判が 2 人とも片腕を上げ、5 本目のパスが通ると笛が鳴って、相手の番になる。
+#[test]
+fn an_idle_attack_is_forewarned_and_loses_the_ball() {
+    for part in [PART, 1.7] {
+        let mut stream = stream();
+        let mut seen = Seen::default();
+        while seen.frames.len() < 36 * RATE as usize {
+            let more = stream.more(&[], part).unwrap();
+            let left = more.passive_numbers();
+            assert_eq!(left.len(), more.frames.len());
+            for (now, left) in more.shown.iter().zip(left) {
+                assert_eq!(now.passes_left.map_or(0, |n| n + 1), left as u8);
+            }
+            // 反則の笛だけを知っている古いページには、鳴ったと伝えない。
+            assert!(fouls_called(&more).iter().all(Option::is_none));
+            seen.add(more);
+        }
+        unbroken(&seen.frames);
+        let lefts = seen.shown.chunk_by(|a, b| a.passes_left == b.passes_left);
+        let lefts: Vec<_> = lefts.map(|same| same[0].passes_left).collect();
+        let down = [4, 3, 2, 1, 0].map(Some);
+        assert_eq!(lefts, [&[None], &down[..], &[None]].concat(), "{part}");
+        let warned = seen.left(4).unwrap();
+        let ends = seen.shown.iter().rposition(|now| now.passes_left.is_some());
+        let ends = ends.unwrap() + 1;
+        assert!((16.0..20.0).contains(&(warned as f64 / RATE)), "{warned}");
+        let turned = |now: &Now| now.attacker == Team::Black;
+        let turned = seen.shown.iter().position(turned).unwrap();
+        assert!(turned.abs_diff(ends) <= 1, "{turned}・{ends}");
+        let raised = |j: &Joints| j.hand.iter().filter(|h| h[2] > j.head[2] - 0.15).count();
+        let up = |n: usize| [0, 1].map(|by| raised(&seen.frames[n].referees[by]));
+        assert_eq!(up(warned - 20), [0, 0]);
+        for n in warned + 10..ends - 10 {
+            // 笛を吹く人は、鳴る前に、もう片方の手を口へ運ぶ。
+            assert!(up(n).iter().all(|up| *up >= 1), "{n}: 腕が下りている");
+        }
+        let called = seen.calls.iter().position(Option::is_some).unwrap();
+        assert!(called.abs_diff(ends) <= 1, "{called}・{ends}");
+        let first = seen.calls[called].unwrap();
+        assert_eq!(first.signal.shows, Sign::PassivePlay);
+        let (by, [from, to]) = (first.signal.referee, first.signal.shows.span());
+        let same = |call: &&Option<Call>| call.is_some_and(|c| c.signal.referee == by);
+        let long = seen.calls[called..].iter().take_while(same).count();
+        assert!((long as f64 / RATE - (to - from)).abs() < 0.06, "{long}");
+        // 方向を指してから、頭の上で手首を交差させる。
+        let crossed = &seen.frames[called + (3.1 * RATE) as usize].referees[by];
+        assert_eq!(raised(crossed), 2);
+        let across = |points: [[f64; 3]; 2]| [0, 1].map(|k| points[1][k] - points[0][k]);
+        let [hands, shoulders] = [crossed.hand, crossed.shoulder].map(across);
+        let over = hands[0] * shoulders[0] + hands[1] * shoulders[1];
+        assert!(over < 0.0, "手首が交差していない: {hands:?}");
+        // 持っていた人は、ボールを床へ落とす。
+        let fell = seen.ball[2 * (called + (1.3 * RATE) as usize)];
+        assert!(fell[2] < 0.15, "{fell:?}");
+    }
+}
+
+/// 予告合図が出てから動きを頼んでも、間に合う本数が残っていれば、打って終わる。遅すぎれば、取られる。
+#[test]
+fn a_move_asked_after_the_forewarning_races_the_passes() {
+    // 出てすぐならどれも間に合い、あと 1 本でも、1 本のパスで打つ動きは間に合う。
+    let quick = ["すぐ打つ", "スクリーン"];
+    let asks = MOVES.map(|name| (name, 4, true)).into_iter();
+    let asks = asks.chain(quick.map(|name| (name, 1, true)));
+    // ページは、足りない本数になった動きのボタンを消す。
+    let needs = [(MOVES[0], 2), (MOVES[1], 3)];
+    let asks = asks.chain(needs.map(|(name, needs)| (name, needs, true)));
+    let asks = asks.chain(needs.map(|(name, needs)| (name, needs - 1, false)));
+    for (name, left, shoots) in asks {
+        for wall in ["6-0", "3-2-1"] {
+            let mut stream = stream();
+            let mut seen = Seen::default();
+            seen.add(stream.more(&[defend(wall)], 17.0).unwrap());
+            while seen.left(left).is_none() {
+                seen.add(stream.more(&[], PART).unwrap());
+            }
+            let from = seen.left(left).unwrap() + 1;
+            seen.frames.truncate(from);
+            stream.back(from as u64);
+            let mut part = stream.more(&[move_by(name, Team::White)], PART).unwrap();
+            let (mut shot, mut lost) = (false, false);
+            while !shot && !lost {
+                shot = part.shown.iter().any(|now| now.shooting);
+                let passive = |call: &Call| call.signal.shows == Sign::PassivePlay;
+                lost = part.calls.iter().flatten().any(passive);
+                seen.frames.extend(part.frames);
+                assert!(seen.frames.len() as f64 / RATE < 60.0, "{wall}・{name}");
+                part = stream.more(&[], PART).unwrap();
+            }
+            assert_eq!(shot, shoots, "{wall}・{name}・あと {left} 本");
+            unbroken(&seen.frames);
+        }
+    }
+}

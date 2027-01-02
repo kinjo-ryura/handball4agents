@@ -11,6 +11,7 @@ mod hold;
 mod jump_pass;
 mod keeper;
 mod loose;
+mod passive;
 mod place;
 mod referees;
 mod restart;
@@ -25,22 +26,23 @@ use crate::court::{End, GOAL_AREA, HALF_GOAL, LENGTH, WIDTH};
 use crate::formation::{self, Formations, PEOPLE};
 use crate::gait::jump;
 use crate::moves::{CastMove, MOST_STEPS};
-use crate::play::Point3;
+use crate::play::{PUT_DOWN, Point3};
 use crate::rebound::Line;
 use crate::saving::Cue;
 use crate::scene::{Id, Person, Team};
-use crate::steps::{self, Blocked, Dots, Ending, Foul, Leap, Pass, Shot};
+use crate::steps::{self, Blocked, Dots, Ending, Forewarning, Foul, Leap, Pass, Shot};
 pub use attack::Aim;
 use attack::{Attack, How};
 use block::Block;
 use defense::{Defense, Duty};
 use jump_pass::JumpPass;
 use keeper::Keeper;
-use loose::{Chasers, Loose, Then};
-use place::{Point, flip, from_court, is_pivot, mix, on_court, to_court, to_spot};
+use loose::{CLEAR, Chasers, Loose, Then};
+use passive::Passive;
+use place::{Point, ahead, flip, from_court, heading, is_pivot, mix, on_court, to_court, to_spot};
 use referees::Referees;
 use restart::{Restart, Stage};
-use squad::{Rush, Squad};
+use squad::{Rush, Squad, halted};
 pub use stream::Now;
 
 /// パス回しを棒人形で見せる長さ（秒）。駒の画面で、直前の動きを覚えておく長さも同じ。
@@ -53,6 +55,10 @@ const LONGEST: f64 = 90.0;
 const TICK: f64 = 1.0 / 60.0;
 /// 点の動きに書き出す間隔（秒）。
 const EVERY: f64 = 0.04;
+/// 点の動きの外まで続いている予告合図を、始めと終わりからどれだけ先まで延ばして書くか（秒）。
+const EVER: f64 = 1.0;
+/// 持っているボールの、体の中心から前への長さ（m。仮の値）。
+const AHEAD_OF_BODY: f64 = 0.35;
 
 /// 図の中の、両チームとボール。
 #[derive(Clone)]
@@ -74,6 +80,8 @@ pub struct Floor {
     restart: Option<Restart>,
     /// 攻守が入れ替わったら、守っていた側が返す動き（`moves` の番号）。
     answer: Option<usize>,
+    /// 打たずに攻め続けると、審判が笛を吹くか。図では吹かない。
+    passive: Option<Passive>,
     moves: Vec<CastMove>,
     clock: f64,
     /// 棒人形で見るために覚えておく、これまでの動き。
@@ -101,6 +109,8 @@ struct Moment {
     /// フリースローを待つ間、その笛を吹いた審判。`referees` の順。
     called: Option<usize>,
     whistled: bool,
+    /// パッシブプレーの笛が鳴ったなら、吹いた審判。`referees` の順。
+    passive: Option<usize>,
 }
 
 impl Moment {
@@ -261,6 +271,7 @@ impl Floor {
             guard: Aim::NearHigh,
             restart: None,
             answer: None,
+            passive: None,
             moves,
             clock: 0.0,
             seen: VecDeque::new(),
@@ -387,8 +398,8 @@ impl Floor {
         );
         // シュートが終わると、始めた動きは消えるので、走り込んでいる間も待つ。
         // 必ず打つなら、もうボールを持った人が決めるまでだけ待つ。途中で決め直させると、もう見せた足と合わなくなる。
-        let must = matches!(order, Order::Move { by, must_shoot: true, .. }
-            if by.is_none_or(|by| by == self.attacker));
+        let must = matches!(order, Order::Move { by, must_shoot, .. }
+            if (*must_shoot || self.hurries()) && by.is_none_or(|by| by == self.attacker));
         let waits = |a: &Attack| match order {
             Order::Move { .. } if !must => a.committed(),
             _ => a.leap().is_some() || (must && a.choosing()),
@@ -446,15 +457,17 @@ impl Floor {
                 must_shoot,
                 ..
             } => {
+                // 予告合図の後は、打てないと見て回し直している間に、通せるパスが尽きる。
+                let must_shoot = *must_shoot || self.hurries();
                 let attack = self.attack.as_mut().ok_or(ALONE)?;
                 let fits = self.moves.iter().enumerate().filter(|(_, m)| m.is(name));
-                let far = |m: &CastMove| *must_shoot && !attack.can_run(m);
+                let far = |m: &CastMove| must_shoot && !attack.can_run(m);
                 let found = fits.min_by_key(|(_, m)| (far(m), attack.wait_for(m)));
                 let (n, found) = found.ok_or_else(|| format!("動き {name} がありません"))?;
-                if !(*must_shoot && attack.can_insist()) {
+                if !(must_shoot && attack.can_insist()) {
                     attack.start(found)?;
                 }
-                if *must_shoot {
+                if must_shoot {
                     attack.insist();
                 }
                 self.answer = back.then_some(n);
@@ -514,6 +527,7 @@ impl Floor {
     /// 守りは、攻めが動いた後の所を見て寄る。
     fn advance(&mut self, dt: f64) {
         let mut v = [[0.0; 2]; PEOPLE];
+        let (passed, hurried) = (self.passing(), self.hurries());
         if let Some(attack) = &mut self.attack {
             let was = attack.squad.shown;
             // 守りが戻る途中か、決まった相手につくだけなら、守りの間は無い。
@@ -523,7 +537,7 @@ impl Floor {
             let foes = &self.defense.squad.shown;
             match &mut self.restart {
                 Some(restart) => restart.step(dt, attack, &mut self.keepers[1], foes),
-                None => attack.step(dt, foes, marks.as_ref()),
+                None => attack.step(dt, foes, marks.as_ref(), hurried),
             }
             let now = attack.squad.shown;
             v = std::array::from_fn(|w| [0, 1].map(|i| (now[w][i] - was[w][i]) / dt));
@@ -543,7 +557,11 @@ impl Floor {
         self.keep(dt, v);
         self.watch(dt);
         self.seize();
+        self.count(dt, passed && !self.passing());
         self.remember(dt);
+        if self.passive.as_ref().is_some_and(Passive::called) {
+            self.end_passive(v);
+        }
         if self.attack.as_ref().is_some_and(Attack::stopped) {
             self.end_hold(v);
         }
@@ -553,6 +571,32 @@ impl Floor {
         }
         if self.restart.as_ref().is_some_and(Restart::taken) {
             self.restart = None;
+        }
+    }
+
+    /// 数えるパスが飛んでいるか。競技が止まっている間に渡すのは、数えない。
+    fn passing(&self) -> bool {
+        self.flying() || self.restart.as_ref().is_some_and(Restart::thrown)
+    }
+
+    /// 予告合図が出ていて、打つまでに通せるパスが限られているか。
+    fn hurries(&self) -> bool {
+        self.passive.as_ref().is_some_and(|p| p.left().is_some())
+    }
+
+    /// 打たずにいる時間と、予告合図の後のパスを数える。
+    fn count(&mut self, dt: f64, caught: bool) {
+        let (Some(passive), Some(attack)) = (&mut self.passive, &mut self.attack) else {
+            return;
+        };
+        if caught {
+            passive.caught();
+        }
+        if self.restart.is_none() && !attack.squad.still_crossing() {
+            passive.wait(dt, attack.idles());
+        }
+        if passive.left().is_some() {
+            attack.insist();
         }
     }
 
@@ -729,7 +773,10 @@ impl Floor {
             return;
         };
         let on = attack.holder;
-        attack.win_back(v.map(|v| Rush { v, wait: 0.0 }), on);
+        attack.win_back(v.map(Rush::going), on);
+        if let Some(passive) = &mut self.passive {
+            passive.fouled();
+        }
         self.restart = Some(Restart::free_throw(attack, on, referees));
         if let Some((cast, must_shoot)) = hold.again {
             let started = attack.start(&cast);
@@ -751,12 +798,19 @@ impl Floor {
         };
         let Some(ended) = shot.ended else { return };
         let rush = momentum(&shot, attack.holder, v);
-        let (ours, foes) = (&attack.squad.shown, &self.defense.squad.shown);
+        let ours = &attack.squad.shown;
         let loose = shot.off.filter(|_| matches!(ended.how, How::Block(_)));
         let since = shot.t - ended.at;
         let again = loose.as_ref();
         let again = again.and_then(|loose| Restart::again(loose, since, ours));
         if let Some(restart) = again {
+            if let Some(passive) = &mut self.passive {
+                if restart.scored() {
+                    *passive = Passive::default();
+                } else {
+                    passive.rebounded(restart.out(), restart.stops());
+                }
+            }
             match restart.runner {
                 Some(who) => attack.win_back(rush, who),
                 None => {
@@ -771,12 +825,41 @@ impl Floor {
             }
             return;
         }
-        // 攻守が入れ替わる。
-        let (back, forth) = turned(foes, ours, becomes);
-        let running = becomes.map(|a| Rush {
-            v: v[a].map(|v| -v),
-            ..rush[a]
+        self.turn_over(rush, |_, keeper| match &loose {
+            Some(loose) => Restart::lost(loose, since, becomes),
+            None => Restart::new(ended.how, ended.point, keeper),
         });
+    }
+
+    /// パッシブプレーの笛が鳴ったので、持っていた人は止まってボールを落とし、守っていた側がそこから始める。`v` は、攻めの 6 人の勢い。
+    fn end_passive(&mut self, v: [Point; PEOPLE]) {
+        let Some(attack) = &self.attack else { return };
+        let by = attack.holder;
+        let mut rush = v.map(Rush::going);
+        // 宙から最後のパスを出した人は、着地するまで向きを変えられない。
+        if let Some(pass) = &attack.jump_pass {
+            rush[pass.by].wait = pass.shot.airborne();
+        }
+        (rush[by].wait, rush[by].halts) = (PUT_DOWN, true);
+        let stops = halted(attack.squad.shown[by], v[by]);
+        let ball = ahead(stops, heading(stops, [0.0; 2]), AHEAD_OF_BODY);
+        let ball = flip(loose::outside(ball, GOAL_AREA + CLEAR));
+        self.turn_over(rush, |six, _| Restart::passive(ball, six));
+    }
+
+    /// 攻守が入れ替わる。`rush` は攻めていた 6 人の勢いで、`next` は、新しく攻める 6 人のいる所と、そのキーパーから、始め方を決める。
+    fn turn_over(
+        &mut self,
+        rush: [Rush; PEOPLE],
+        next: impl FnOnce(&[Point; PEOPLE], &Keeper) -> Restart,
+    ) {
+        let becomes = self.becomes().expect("check_against で確かめた");
+        let Some(attack) = &mut self.attack else {
+            return;
+        };
+        let (ours, foes) = (&attack.squad.shown, &self.defense.squad.shown);
+        let (back, forth) = turned(foes, ours, becomes);
+        let running = becomes.map(|a| rush[a].flipped());
         self.defense.squad.enter(back, running);
         let thrower = restart::thrower(&forth);
         attack.line_up(forth, [restart::seen(); PEOPLE], thrower);
@@ -785,10 +868,7 @@ impl Floor {
             started.expect("打った側が、同じ並びからした動き");
         }
         self.change_ends();
-        let restart = match &loose {
-            Some(loose) => Restart::lost(loose, since, becomes),
-            None => Restart::new(ended.how, ended.point, &self.keepers[1]),
-        };
+        let restart = next(&forth, &self.keepers[1]);
         if let (Some(w), Some(attack)) = (restart.runner, &mut self.attack) {
             attack.hand_to(w);
         }
@@ -797,6 +877,7 @@ impl Floor {
     }
 
     fn change_ends(&mut self) {
+        self.passive = self.passive.as_ref().map(|_| Passive::default());
         self.defense.forget_pairs();
         let [defending, attacking] = self.keepers;
         self.keepers = [attacking.flipped(), defending.flipped()];
@@ -915,10 +996,14 @@ impl Floor {
         let jump_pass = jump_pass.filter(|pass| self.clock < pass.leap.landing + EVERY);
         let awaited = self.restart.as_ref().and_then(Restart::awaited);
         let mut called = awaited.map(|(_, called)| called);
+        let passive = self.passive.as_ref();
+        let mut stopped = passive
+            .filter(|p| p.called())
+            .map(|_| referees.nearer(attack.ball()));
         let mut referees = referees.at;
         if self.attacker == Team::Black {
             referees.reverse();
-            called = called.map(|n| 1 - n);
+            [called, stopped] = [called, stopped].map(|by| by.map(|n| 1 - n));
         }
         self.seen.push_back(Moment {
             t: self.clock,
@@ -928,6 +1013,7 @@ impl Floor {
                 aiming: attack.aiming().then(|| self.number(true, attack.holder)),
                 committed: attack.hold.is_none() && attack.committed(),
                 shooting: attack.shooting(),
+                passes_left: passive.and_then(Passive::left),
             },
             people: [white, black],
             referees: referees.map(|p| on_court(end, p)),
@@ -943,6 +1029,7 @@ impl Floor {
             }),
             called,
             whistled: self.restart.as_ref().is_some_and(Restart::whistled),
+            passive: stopped,
         });
     }
 
@@ -1021,6 +1108,12 @@ impl Floor {
             shot.restart.take_if(|r| r.at > end);
         }
         fouls.retain(|f| f.at <= end);
+        let mut forewarnings = forewarnings(&part);
+        if let Some(last) = forewarnings.last_mut() {
+            last.passive.take_if(|_| last.to > end);
+            let passive = last.passive.as_mut();
+            passive.and_then(|p| p.restart.take_if(|r| r.at > end));
+        }
         let attacks_as = |who: &Person| match who.id {
             Id::Player(n) if n > 1 => Some(NAMES[usize::from(n) - 2]),
             _ => None,
@@ -1057,6 +1150,7 @@ impl Floor {
             shots,
             fouls,
             screens: screens(&part),
+            forewarnings,
             before: None,
         })
     }
@@ -1087,11 +1181,9 @@ fn shown_end(team: Team) -> End {
 
 /// シュートが終わったときの、攻めの 6 人の勢い。打った人は、着地するまで向きを変えられない。
 fn momentum(shot: &attack::Shot, shooter: usize, v: [Point; PEOPLE]) -> [Rush; PEOPLE] {
-    let landing = (shot.landing.unwrap_or(0.0) - shot.t).max(0.0);
-    std::array::from_fn(|a| Rush {
-        v: v[a],
-        wait: if a == shooter { landing } else { 0.0 },
-    })
+    let mut rush = v.map(Rush::going);
+    rush[shooter].wait = shot.airborne();
+    rush
 }
 
 /// 攻守が入れ替わった後の、新しい守りと攻めの、今いる所。
@@ -1133,6 +1225,52 @@ fn screens(part: &[&Moment]) -> Vec<Blocked> {
         Some(Blocked { by, on, from, to })
     });
     blocked.collect()
+}
+
+/// 予告合図が出ている間と、その終わりに笛が鳴ったなら、その後に拾った人と所。
+fn forewarnings(part: &[&Moment]) -> Vec<Forewarning> {
+    let start = part[0].t;
+    let warned = |m: &Moment| m.now.passes_left.is_some();
+    let mut next = 0;
+    let runs = part.chunk_by(|a, b| warned(a) == warned(b));
+    let all = runs.filter_map(|run| {
+        let first = next;
+        next += run.len();
+        let last = run[run.len() - 1];
+        if !warned(last) {
+            return None;
+        }
+        let passive = match (last.passive, &last.ball) {
+            (Some(referee), Ball::Held(by)) => Some(steps::Passive {
+                by: *by,
+                referee: Some(referee),
+                restart: part[next - 1..]
+                    .windows(2)
+                    .find_map(|w| picked_up(w, start)),
+            }),
+            _ => None,
+        };
+        let goes_on = next == part.len() && passive.is_none();
+        Some(Forewarning {
+            from: if first == 0 { -EVER } else { run[0].t - start },
+            to: last.t - start + if goes_on { EVER } else { 0.0 },
+            passive,
+        })
+    });
+    all.collect()
+}
+
+/// 続く 2 つの間に、誰も持っていないボールを拾ったなら、その人と所。
+fn picked_up(pair: &[&Moment], start: f64) -> Option<steps::Restart> {
+    match (&pair[0].ball, &pair[1].ball) {
+        (Ball::Loose(point), Ball::Dead(by) | Ball::Held(by)) => Some(steps::Restart {
+            by: *by,
+            at: pair[1].t - start,
+            point: *point,
+            whistle: None,
+        }),
+        _ => None,
+    }
 }
 
 fn passes(part: &[&Moment]) -> Vec<Pass> {
@@ -1291,17 +1429,12 @@ fn shots(part: &[&Moment]) -> Vec<Shot> {
                 }
                 shots.push(flown.written(t - flown.shot.t));
             }
-            (Ball::Loose(point), Ball::Dead(by) | Ball::Held(by)) => {
-                if let Some(shot) = shots.last_mut() {
-                    shot.restart = Some(steps::Restart {
-                        by: *by,
-                        at: t,
-                        point: *point,
-                        whistle: None,
-                    });
+            // 拾った後に、パッシブプレーの笛で落としたボールを拾うのは、このシュートの続きではない。
+            _ => {
+                if let Some(shot) = shots.last_mut().filter(|s| s.restart.is_none()) {
+                    shot.restart = picked_up(w, start);
                 }
             }
-            _ => {}
         }
         let restart = shots.last_mut().and_then(|s| s.restart.as_mut());
         if let Some(restart) = restart
@@ -1321,14 +1454,18 @@ mod tests {
     use crate::rebound::{Path, Surface};
     use crate::{moves, play, play_scene};
 
-    /// 中央の人が跳んで打ち、前の守りも跳んだ所まで。
-    fn blocking() -> Floor {
+    fn opened() -> Floor {
         let read = |text| formation::parse(text).unwrap();
         let defense = read(include_str!("../../formations/defense.json"));
         let attack = read(include_str!("../../formations/attack.json"));
         let all = moves::parse(include_str!("../../formations/moves.json")).unwrap();
         let moves = moves::cast_all(&all, &attack).unwrap();
-        let mut floor = Floor::new(vec![defense, attack], moves).unwrap();
+        Floor::new(vec![defense, attack], moves).unwrap()
+    }
+
+    /// 中央の人が跳んで打ち、前の守りも跳んだ所まで。
+    fn blocking() -> Floor {
+        let mut floor = opened();
         let (side, name) = (Side::Defense, "6-0".into());
         floor.foresee(&Order::Formation { side, name }).unwrap();
         floor.foresee(&Order::Circulate).unwrap();
@@ -1383,11 +1520,23 @@ mod tests {
         (floor, dots)
     }
 
+    /// 守りが `wall` で、打たずにパスを回し続け、パッシブプレーを取られる。
+    fn circling(wall: &str) -> Floor {
+        let mut floor = opened();
+        let (side, name) = (Side::Defense, wall.into());
+        floor.order(&Order::Formation { side, name }).unwrap();
+        floor.order(&Order::Circulate).unwrap();
+        floor.call_passive();
+        floor
+    }
+
     /// 裁いて出た、再開のスローと投げるチーム。
     fn restarts(dots: &Dots) -> Vec<[serde_json::Value; 2]> {
         let mut play = play::parse(&dots.play().to_string()).unwrap();
+        let events = play_scene::events(&play);
         loop {
-            let outcome = play_scene::judge(&play).unwrap().outcome;
+            let judged = play_scene::judge_events(&play, events.clone());
+            let outcome = judged.unwrap().outcome;
             let outcome = serde_json::to_value(&outcome).unwrap();
             if outcome["status"] == "decided" {
                 let rulings = outcome["rulings"].as_array().unwrap().iter();
@@ -1395,8 +1544,16 @@ mod tests {
                 return given.collect();
             }
             let key = outcome["question"]["key"].as_str().unwrap();
-            assert!(key.ends_with(".gains_advantage"), "{outcome}");
-            play.judgments.insert(key.into(), false.into());
+            // 笛が鳴った後なので、有利にも、相手のボールにもなっていない。つかんでも、罰則は付けない。
+            let (_, asks) = key.split_once('.').unwrap();
+            let answer = match asks {
+                "gains_advantage" | "loses_ball" | "attack_continues" | "clear_chance" => {
+                    false.into()
+                }
+                "severity" => "none".into(),
+                _ => panic!("{outcome}"),
+            };
+            play.judgments.insert(key.into(), answer);
         }
     }
 
@@ -1459,5 +1616,144 @@ mod tests {
                 assert!(fast < 10.0, "{x}: {who} が {fast:.1} m/秒");
             }
         }
+    }
+
+    /// 打たずにパスを回し続けると、どちらのチームも、並んで 20 秒で予告合図が出て、5 本目のパスが通った時に笛が鳴り、相手がそこから投げる。
+    /// 裁いても、同じパスで、同じフリースローになる（7:12）。
+    #[test]
+    fn an_idle_attack_loses_the_ball() {
+        for wall in ["6-0", "5-1", "4-2", "3-2-1", "3-3"] {
+            let mut floor = circling(wall);
+            while floor.clock < 80.0 || floor.restart.is_some() {
+                floor.advance(TICK);
+            }
+            let dots = floor.recorded("打たない").unwrap();
+            steps::parse(&serde_json::to_string(&dots).unwrap()).unwrap();
+            assert!(dots.shots.is_empty() && dots.fouls.is_empty(), "{wall}");
+            let called = &dots.forewarnings;
+            assert!(called.len() >= 2, "{wall}: {called:?}");
+            for (n, warning) in called.iter().enumerate() {
+                let Some(passive) = &warning.passive else {
+                    assert_eq!(n + 1, called.len(), "{wall}");
+                    continue;
+                };
+                let (team, other) = if n % 2 == 0 {
+                    (Team::White, Team::Black)
+                } else {
+                    (Team::Black, Team::White)
+                };
+                assert_eq!(passive.by.team, team, "{wall}");
+                let caught = |p: &&Pass| warning.from < p.catch && p.catch <= warning.to;
+                let caught: Vec<&Pass> = dots.passes.iter().filter(caught).collect();
+                assert_eq!(caught.len(), 5, "{wall}");
+                let last = caught[4];
+                assert_eq!((last.to, last.catch), (passive.by, warning.to), "{wall}");
+                let restart = passive.restart.as_ref().unwrap();
+                assert_eq!(restart.by.team, other, "{wall}");
+                let late = restart.at - warning.to;
+                assert!((0.9..3.0).contains(&late), "{wall}: {late:.1} 秒後に拾う");
+                let at = |who: &Person, t: f64| dots.people[who][(t / EVERY) as usize];
+                let [x, y, _] = restart.point;
+                let rolled = between(at(&passive.by, warning.to), [x, y]);
+                assert!(rolled < 1.5, "{wall}: {rolled:.1} m 先に落ちる");
+                let next = dots.passes.iter().find(|p| p.release > restart.at).unwrap();
+                assert_eq!(next.by, restart.by, "{wall}");
+                assert!(between(at(&next.by, next.release), [x, y]) < 1.0, "{wall}");
+                assert!(next.release - restart.at < 3.0, "{wall}");
+            }
+            assert!((19.9..23.0).contains(&called[0].from), "{wall}");
+            let lost = called.iter().filter(|w| w.passive.is_some());
+            let lost: Vec<f64> = lost.map(|w| w.to).collect();
+            assert_eq!(dots.turns(), lost, "{wall}");
+            let given = restarts(&dots);
+            let teams = ["black", "white"].into_iter().cycle();
+            let expected: Vec<[serde_json::Value; 2]> = teams
+                .map(|team| ["free_throw".into(), team.into()])
+                .take(lost.len())
+                .collect();
+            assert_eq!(given, expected, "{wall}");
+            for (who, path) in &dots.people {
+                let fast = path.windows(2).map(|w| between(w[0], w[1]) / dots.every);
+                let fast = fast.fold(0.0, f64::max);
+                assert!(fast < 10.0, "{wall}: {who} が {fast:.1} m/秒");
+            }
+        }
+    }
+
+    /// 打って終わった次の攻めがパッシブプレーを取られても、落としたボールを拾うのは、前のシュートの続きにならない。
+    #[test]
+    fn a_lost_ball_after_a_shot_is_not_picked_up_for_the_shot() {
+        let mut floor = circling("6-0");
+        let ask = serde_json::json!({"do": "move", "name": "すぐ打つ（センター）", "by": "white"});
+        let ask: Order = serde_json::from_value(ask).unwrap();
+        floor.order(&ask).unwrap();
+        while floor.clock < 60.0 || floor.restart.is_some() {
+            floor.advance(TICK);
+        }
+        let dots = floor.recorded("打った後に取られる").unwrap();
+        steps::parse(&serde_json::to_string(&dots).unwrap()).unwrap();
+        let [shot] = &dots.shots[..] else {
+            panic!("{}", dots.shots.len());
+        };
+        let called = dots.forewarnings.iter().find(|w| w.passive.is_some());
+        let called = called.expect("黒が取られる");
+        assert_eq!(called.passive.as_ref().unwrap().by.team, Team::Black);
+        let picked = shot.restart.as_ref().unwrap();
+        assert!(picked.at < called.from, "{picked:?}");
+        assert_eq!(dots.turns().len(), 2);
+    }
+
+    /// 予告合図の後に、つかまれてフリースローになっても、数えは裁いたものと同じ。
+    #[test]
+    fn free_throws_after_the_signal_are_counted_as_judged() {
+        let (mut fouls, mut called) = (0, 0);
+        for wall in ["5-1", "3-2-1", "3-3"] {
+            for left in [4, 2, 1] {
+                for name in ["ユーゴ（右バックに預ける）", "すぐ打つ（センター）"]
+                {
+                    let what = format!("{wall}・{left}・{name}");
+                    let mut floor = circling(wall);
+                    let now = |f: &Floor| f.passive.as_ref().and_then(Passive::left);
+                    while now(&floor) != Some(left) {
+                        floor.advance(TICK);
+                    }
+                    let ask: Order = serde_json::from_value(
+                        serde_json::json!({"do": "move", "name": name, "by": "white"}),
+                    )
+                    .unwrap();
+                    floor.order(&ask).unwrap();
+                    let mut seized = false;
+                    while floor.attacker == Team::White || floor.restart.is_some() {
+                        floor.advance(TICK);
+                        assert!(floor.clock < 90.0, "{what}");
+                        let Some(attack) = floor.attack.as_mut().filter(|_| !seized) else {
+                            continue;
+                        };
+                        if attack.aiming() && floor.attacker == Team::White {
+                            let foes = &floor.defense.squad.shown;
+                            let far = |f: &usize| between(foes[*f], attack.ball());
+                            let by = (0..PEOPLE).min_by(|a, b| far(a).total_cmp(&far(b)));
+                            let by = by.unwrap();
+                            attack.seize(by, [0.0; 2]);
+                            seized = true;
+                        }
+                    }
+                    let dots = floor.recorded("予告の後").unwrap();
+                    let passives = dots.forewarnings.iter().filter(|w| w.passive.is_some());
+                    let passives = passives.count();
+                    let given = restarts(&dots);
+                    let free = |team: &str| {
+                        let same =
+                            |r: &&[serde_json::Value; 2]| r[0] == "free_throw" && r[1] == team;
+                        given.iter().filter(same).count()
+                    };
+                    assert_eq!(free("white"), dots.fouls.len(), "{what}: {given:?}");
+                    assert_eq!(free("black"), passives, "{what}: {given:?}");
+                    assert_eq!(dots.forewarnings.len(), 1, "{what}");
+                    (fouls, called) = (fouls + dots.fouls.len(), called + passives);
+                }
+            }
+        }
+        assert!(fouls > 3 && called > 3, "{fouls}・{called}");
     }
 }

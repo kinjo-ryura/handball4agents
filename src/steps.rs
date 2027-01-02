@@ -126,6 +126,8 @@ pub struct Dots {
     pub fouls: Vec<Foul>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub screens: Vec<Blocked>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forewarnings: Vec<Forewarning>,
     /// 前に出した動きの続きなら、そのときの足。
     #[serde(skip)]
     pub before: Option<Before>,
@@ -192,6 +194,33 @@ pub struct Foul {
     /// 笛を吹く審判。`referees` の何番目か（0 から）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub referee: Option<usize>,
+}
+
+/// 打たずに攻め続けて、審判がパッシブプレーの予告合図を出している間（7:11）。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Forewarning {
+    /// 出した時刻。点の動きが始まる前から出ていれば、0 より前。
+    pub from: f64,
+    /// 下ろした時刻。最後まで出ていれば、点の動きの終わりより後。
+    pub to: f64,
+    /// それでも打たずに、`to` で笛が鳴ったなら。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passive: Option<Passive>,
+}
+
+/// パッシブプレーの笛が鳴って、相手のフリースローになる。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Passive {
+    /// ボールを持っていて、床へ落とす人。
+    pub by: Person,
+    /// 笛を吹く審判。`referees` の何番目か（0 から）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referee: Option<usize>,
+    /// 後にパスかシュートが続くなら要る。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<Restart>,
 }
 
 /// 攻めの `by` が、守りの `on` の道を体でふさぐ。
@@ -334,7 +363,7 @@ pub struct Leap {
     pub landing: f64,
 }
 
-/// シュートの後、次に攻める側がボールを拾って、投げるまで。
+/// シュートかパッシブプレーの笛の後、次に攻める側がボールを拾って、投げるまで。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Restart {
@@ -347,20 +376,39 @@ pub struct Restart {
     pub whistle: Option<f64>,
 }
 
-/// シュートと、つかんで止めた所で区切った、片方のチームの攻め。
+/// シュートと、つかんで止めた所と、パッシブプレーの笛で区切った、片方のチームの攻め。
 struct Phase<'a> {
     team: Team,
     /// 始めに持っている人か、拾った人か、つかまれた人。
     holder: Person,
     /// 拾ったか、つかまれて笛が鳴った時刻。始めの攻めには無い。
     since: Option<f64>,
-    /// 前のシュートの後に拾う所。始めの攻めには無い。
+    /// 前のシュートか、パッシブプレーの笛の後に拾う所。始めの攻めには無い。
     restart: Option<&'a Restart>,
     start: Start,
     passes: &'a [Pass],
-    shot: Option<&'a Shot>,
-    /// 打つ前に、つかんで止められたなら。
-    foul: Option<&'a Foul>,
+    close: Option<Close<'a>>,
+}
+
+/// 攻めの終わり方。
+#[derive(Clone, Copy)]
+enum Close<'a> {
+    Shot(&'a Shot),
+    /// 打つ前に、つかんで止められた。
+    Foul(&'a Foul),
+    /// 打つ前に、パッシブプレーの笛が鳴った。その時刻と。
+    Passive(f64, &'a Passive),
+}
+
+impl Close<'_> {
+    /// 持っている人がボールを放すか、笛が鳴る時刻。
+    fn at(&self) -> f64 {
+        match self {
+            Close::Shot(s) => s.release,
+            Close::Foul(f) => f.at,
+            Close::Passive(at, _) => *at,
+        }
+    }
 }
 
 /// 攻めの始まり方。
@@ -375,6 +423,8 @@ enum Start {
     ThrowIn,
     /// 打つ前に、つかんで止められて、フリースローから。
     FreeThrow,
+    /// 相手がパッシブプレーを取られて、拾った人のフリースローから。
+    PassivePlay,
     /// 競技が止まっていない。始めの攻めか、前のシュートが跳んだ人に当たって、誰かが拾った後。
     Live,
 }
@@ -384,7 +434,7 @@ impl Start {
     fn dead(self) -> usize {
         match self {
             Start::ThrowOff | Start::FreeThrow => 2,
-            Start::GoalkeeperThrow | Start::ThrowIn => 1,
+            Start::GoalkeeperThrow | Start::ThrowIn | Start::PassivePlay => 1,
             Start::Live => 0,
         }
     }
@@ -479,6 +529,7 @@ impl Dots {
         let phases = self.phases();
         let mut ended = 0.0;
         for a in &phases {
+            let shoots = matches!(a.close, Some(Close::Shot(_)));
             if let Some(r) = a.restart
                 && (r.by.team != a.team || r.at <= ended || r.at > self.end())
             {
@@ -490,7 +541,7 @@ impl Dots {
             let (holder, since) = self.follow(a.holder, a.since, a.passes)?;
             if let Some(r) = a.restart
                 && a.start != Start::ThrowOff
-                && (r.whistle.is_some() || (a.shot.is_some() && a.passes.is_empty()))
+                && (r.whistle.is_some() || (shoots && a.passes.is_empty()))
             {
                 return Err(
                     "止めたか外れた後は、笛を待たずに、拾った人が味方へ出してから攻める"
@@ -504,43 +555,57 @@ impl Dots {
                 if whistled == Some(false) || (whistled.is_none() && a.passes.len() > 1) {
                     return Err("スローオフの笛は、中央の人が受けてから、投げるまで".to_string());
                 }
-                if a.shot.is_some() && a.passes.len() < 2 {
+                if shoots && a.passes.len() < 2 {
                     return Err("次に打つのは、スローオフの後".to_string());
                 }
             }
-            if a.start == Start::FreeThrow
-                && a.passes.len() < 2
-                && (a.shot.is_some() || a.foul.is_some())
-            {
+            if a.start == Start::FreeThrow && a.passes.len() < 2 && a.close.is_some() {
                 return Err("次に打つのは、フリースローの後".to_string());
             }
-            if let Some(f) = a.foul
-                && (f.on != holder
-                    || f.by.team == f.on.team
-                    || !self.people.contains_key(&f.by)
-                    || f.grab < since.unwrap_or(0.0)
-                    || f.at <= f.grab
-                    || f.at > self.end())
-            {
-                return Err(format!(
-                    "fouls は、守る人が、ボールを持っている {holder} をつかんで、笛が鳴る（{:.2} 秒）",
-                    f.at
-                ));
-            }
-            if let Some(s) = a.shot {
-                self.check_shot(s, holder, since)?;
-                ended = s.over();
+            match a.close {
+                Some(Close::Foul(f))
+                    if f.on != holder
+                        || f.by.team == f.on.team
+                        || !self.people.contains_key(&f.by)
+                        || f.grab < since.unwrap_or(0.0)
+                        || f.at <= f.grab
+                        || f.at > self.end() =>
+                {
+                    return Err(format!(
+                        "fouls は、守る人が、ボールを持っている {holder} をつかんで、笛が鳴る（{:.2} 秒）",
+                        f.at
+                    ));
+                }
+                Some(Close::Passive(at, p)) => {
+                    if p.by != holder || at < since.unwrap_or(0.0) || at > self.end() {
+                        return Err(format!(
+                            "パッシブプレーの笛は、{holder} がボールを持っている間に鳴る（{at:.2} 秒）"
+                        ));
+                    }
+                    ended = at;
+                }
+                Some(Close::Shot(s)) => {
+                    self.check_shot(s, holder, since)?;
+                    ended = s.over();
+                }
+                Some(Close::Foul(_)) | None => {}
             }
         }
         let passes: usize = phases.iter().map(|a| a.passes.len()).sum();
-        let shots = phases.iter().filter(|a| a.shot.is_some()).count();
-        let fouls = phases.iter().filter(|a| a.foul.is_some()).count();
-        let mut called = self.fouls.iter().filter_map(|f| f.referee);
+        let closed = phases.iter().filter(|a| a.close.is_some()).count();
+        let called = self.fouls.iter().filter_map(|f| f.referee);
+        let mut called = called.chain(self.passives().filter_map(|(_, p)| p.referee));
         if called.any(|n| n >= self.referees.len()) {
-            return Err("fouls の referee は、referees の何番目か（0 から）".to_string());
+            return Err(
+                "fouls と passive の referee は、referees の何番目か（0 から）".to_string(),
+            );
         }
-        if passes < self.passes.len() || shots < self.shots.len() || fouls < self.fouls.len() {
-            return Err("シュートの後に続けるには、拾う人（restart）が要る".to_string());
+        if passes < self.passes.len()
+            || closed < self.shots.len() + self.fouls.len() + self.passives().count()
+        {
+            return Err(
+                "シュートかパッシブプレーの後に続けるには、拾う人（restart）が要る".to_string(),
+            );
         }
         Ok(())
     }
@@ -627,23 +692,34 @@ impl Dots {
         Ok(())
     }
 
-    /// 拾う人のいないシュートの後は、入れない。
+    /// パッシブプレーの笛が鳴った時刻と、そのこと。時刻の順。
+    fn passives(&self) -> impl DoubleEndedIterator<Item = (f64, &Passive)> {
+        let all = self.forewarnings.iter();
+        all.filter_map(|f| Some((f.to, f.passive.as_ref()?)))
+    }
+
+    /// 拾う人のいないシュートかパッシブプレーの後は、入れない。
     fn phases(&self) -> Vec<Phase<'_>> {
         let mut phases = Vec::new();
         let mut passes = &self.passes[..];
-        let (mut shots, mut fouls) = (self.shots.iter().peekable(), self.fouls.iter());
-        let mut foul = fouls.next();
+        let mut shots = self.shots.iter().map(Close::Shot).peekable();
+        let mut fouls = self.fouls.iter().map(Close::Foul).peekable();
+        let passives = self.passives();
+        let mut passives = passives.map(|(at, p)| Close::Passive(at, p)).peekable();
+        let mut first = || {
+            let heads = [shots.peek(), passives.peek(), fouls.peek()];
+            let sooner = |a: &&Close, b: &&Close| a.at().total_cmp(&b.at());
+            match heads.into_iter().flatten().min_by(sooner)? {
+                Close::Shot(_) => shots.next(),
+                Close::Foul(_) => fouls.next(),
+                Close::Passive(..) => passives.next(),
+            }
+        };
         let mut next = Some((self.attack, self.holder, None, Start::Live));
         let mut since = None;
         while let Some((team, holder, restart, start)) = next {
-            let release = shots.peek().map_or(f64::MAX, |s| s.release);
-            let stopped = foul.filter(|f| f.at < release);
-            let shot = if stopped.is_none() {
-                shots.next()
-            } else {
-                None
-            };
-            let until = stopped.map_or(release, |f| f.at);
+            let close = first();
+            let until = close.map_or(f64::MAX, |close| close.at());
             let (before, after) = passes.split_at(passes.partition_point(|p| p.release < until));
             passes = after;
             phases.push(Phase {
@@ -653,21 +729,22 @@ impl Dots {
                 restart,
                 start,
                 passes: before,
-                shot,
-                foul: stopped,
+                close,
             });
-            if let Some(f) = stopped {
-                foul = fouls.next();
-                since = Some(f.at);
-                next = Some((team, f.on, None, Start::FreeThrow));
-                continue;
-            }
-            since = shot.and_then(|s| Some(s.restart.as_ref()?.at));
-            next = shot.and_then(|s| {
-                let r = s.restart.as_ref()?;
-                let (team, start) = self.resumes(team, s)?;
-                Some((team, r.by, Some(r), start))
+            next = close.and_then(|close| match close {
+                Close::Foul(f) => Some((team, f.on, None, Start::FreeThrow)),
+                Close::Passive(_, p) => {
+                    let r = p.restart.as_ref()?;
+                    Some((team.other(), r.by, Some(r), Start::PassivePlay))
+                }
+                Close::Shot(s) => {
+                    let r = s.restart.as_ref()?;
+                    let (team, start) = self.resumes(team, s)?;
+                    Some((team, r.by, Some(r), start))
+                }
             });
+            let picked = next.and_then(|(_, _, restart, _)| restart);
+            since = picked.map(|r| r.at).or(close.map(|close| close.at()));
         }
         phases
     }
@@ -715,14 +792,19 @@ impl Dots {
     }
 
     /// 攻守が入れ替わった時刻。
-    fn turns(&self) -> Vec<f64> {
+    pub(crate) fn turns(&self) -> Vec<f64> {
         let phases = self.phases();
         let nexts = phases.iter().skip(1).map(Some).chain([None]);
         let turned = phases
             .iter()
             .zip(nexts)
             .filter(|(a, next)| next.is_none_or(|next| next.team != a.team));
-        turned.filter_map(|(a, _)| Some(a.shot?.over())).collect()
+        let over = turned.filter_map(|(a, _)| match a.close? {
+            Close::Shot(s) => Some(s.over()),
+            Close::Passive(at, _) => Some(at),
+            Close::Foul(_) => None,
+        });
+        over.collect()
     }
 
     /// 持っている人から次の人へ、パスがつながっているか。終わりに持っている人と、受けた時刻を返す。
@@ -767,8 +849,7 @@ impl Dots {
     fn holds(&self) -> Vec<Hold> {
         let mut holds = Vec::new();
         for a in self.phases() {
-            let end = a.shot.map(|s| s.release).or(a.foul.map(|f| f.at));
-            let end = end.unwrap_or(f64::MAX);
+            let end = a.close.map_or(f64::MAX, |close| close.at());
             let mut hold = (a.holder, a.since.unwrap_or(0.0), None);
             let nexts = a.passes.iter().map(Some).chain([None]);
             for (n, pass) in nexts.enumerate() {
@@ -932,11 +1013,16 @@ impl Dots {
         }
         let phases = self.phases();
         for (n, a) in phases.iter().enumerate() {
-            if let Some(f) = a.foul {
+            if let Some(Close::Foul(f)) = a.close {
                 let toss = phases.get(n + 1).and_then(|next| next.passes.first());
                 actions.push(json!({
                     "id": format!("foul{}", n + 1), "type": "foul", "by": f.by, "on": f.on, "grab": f.grab, "at": f.at,
                     "thrower": toss.map(|p| p.to),
+                }));
+            }
+            if let Some(Close::Passive(at, p)) = a.close {
+                actions.push(json!({
+                    "id": format!("passive{}", n + 1), "type": "passive", "by": p.by, "at": at,
                 }));
             }
             if let Some(r) = a.restart {
@@ -947,7 +1033,9 @@ impl Dots {
                     actions.push(json!({"id": format!("whistle{n}"), "type": "whistle", "at": at}));
                 }
             }
-            let Some(s) = a.shot else { continue };
+            let Some(Close::Shot(s)) = a.close else {
+                continue;
+            };
             let n = n + 1;
             let mut shot = json!({
                 "id": format!("shot{n}"), "type": "throw", "by": s.by, "to": "goal", "aim": s.aim,
@@ -1033,6 +1121,7 @@ impl Dots {
             "people": people,
             "referees": referees,
             "signals": self.signals(),
+            "forewarnings": self.forewarnings.iter().map(|f| json!({"from": f.from, "to": f.to})).collect::<Vec<_>>(),
             "actions": actions,
         });
         let feet = Feet {
@@ -1900,14 +1989,19 @@ impl Dots {
         };
         for a in self.phases() {
             let attacked = a.team.other();
-            if let Some(f) = a.foul {
+            if let Some(Close::Foul(f)) = a.close {
                 add(f.referee, Sign::FreeThrow, f.at, attacked);
+            }
+            if let Some(Close::Passive(at, p)) = a.close {
+                add(p.referee, Sign::PassivePlay, at, a.team);
             }
             if let Some(at) = a.restart.and_then(|r| r.whistle) {
                 let court = self.referee_at(at, |p| -from_line(p, attacked));
                 add(court, Sign::ThrowOff, at, attacked);
             }
-            let Some(s) = a.shot else { continue };
+            let Some(Close::Shot(s)) = a.close else {
+                continue;
+            };
             let Some((next, start)) = self.resumes(a.team, s) else {
                 continue;
             };
@@ -1915,7 +2009,7 @@ impl Dots {
                 Start::ThrowOff => (Sign::Goal, next),
                 Start::ThrowIn => (Sign::ThrowIn, next.other()),
                 Start::GoalkeeperThrow => (Sign::GoalkeeperThrow, next),
-                Start::FreeThrow | Start::Live => continue,
+                Start::FreeThrow | Start::PassivePlay | Start::Live => continue,
             };
             let end = s.off.as_ref().and_then(|off| off.end);
             let how = end.map(|end| end.how);
@@ -2035,7 +2129,9 @@ impl Dots {
     /// `t` に追いかけているボールを走りながら拾うなら、その所。
     fn scoop(&self, who: Person, t: f64, paths: &BTreeMap<Person, Path>) -> Option<Point> {
         let after = self.shots.iter().filter(|s| s.ends <= t);
-        let mut picked = after.filter_map(|s| s.restart.as_ref());
+        let passives = self.passives().filter(|(at, _)| *at <= t);
+        let passives = passives.filter_map(|(_, p)| p.restart.as_ref());
+        let mut picked = after.filter_map(|s| s.restart.as_ref()).chain(passives);
         let r = picked.find(|r| r.by == who && t <= r.at)?;
         let running = length(paths[&who].velocity(r.at)) > SCOOPING;
         running.then_some([r.point[0], r.point[1]])
@@ -2049,6 +2145,16 @@ impl Dots {
         let pass = self.passes.iter().rfind(|p| p.release <= t);
         let shot = self.shots.iter().rfind(|s| s.release <= t);
         let threw = pass.map_or(f64::MIN, |p| p.release);
+        let passive = self.passives().rfind(|(at, _)| *at <= t);
+        if let Some((at, p)) = passive
+            && at > threw.max(shot.map_or(f64::MIN, |s| s.release))
+        {
+            return Some(match &p.restart {
+                Some(r) if r.at < t => paths[&r.by].at(t),
+                Some(Restart { point, .. }) => [point[0], point[1]],
+                None => paths[&p.by].at(at),
+            });
+        }
         if let Some(s) = shot.filter(|s| s.release > threw) {
             let [x, y, _] = s.point();
             if t >= s.ends {

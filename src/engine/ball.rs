@@ -41,30 +41,32 @@ impl Engine<'_> {
         if let Some(f) = flight
             && f.by.team == by.team
         {
-            if f.kind == FlightKind::Shot && f.rebounded {
-                self.state.forewarning = None;
-            } else if let Some(w) = &mut self.state.forewarning {
-                let max = self.state.settings.max_passes_after_forewarning;
-                if f.blocked && w.passes >= max {
-                    // 最後のパスの後に投げたボールが守る側に当たって戻れば、もう 1 本通せる（解釈 4 D）。
-                    w.passes = max;
-                    w.extra_pass = true;
-                } else {
-                    w.passes += 1;
+            self.count_pass(&f);
+            let max = self.state.settings.max_passes_after_forewarning;
+            let signal = self.state.forewarning.as_ref();
+            if signal.is_some_and(|w| w.left(max).is_none()) {
+                let mut r = self.free_throw_against(by.team, &["7:12", "解釈4"]);
+                if let Some(x) = &mut r.restart {
+                    x.spot = Spot::Ball;
                 }
-                let limit = max + u8::from(w.extra_pass);
-                if w.passes > limit {
-                    let mut r = self.free_throw_against(by.team, &["7:12", "解釈4"]);
-                    if let Some(x) = &mut r.restart {
-                        x.spot = Spot::Ball;
-                    }
-                    return Ok(Some(r));
-                }
+                return Ok(Some(r));
             }
         }
         self.clear_flight();
         self.state.ball.last_touch = Some(by);
         Ok(None)
+    }
+
+    /// 投げたチームに戻ったボールを、予告合図の後のパスに数える。ゴールキーパーかゴールに当たって戻ったシュートなら、予告合図が消える（解釈 4 D）。
+    pub(super) fn count_pass(&mut self, flight: &Flight) {
+        if flight.kind == FlightKind::Shot && flight.rebounded {
+            self.state.forewarning = None;
+        } else if let Some(w) = &mut self.state.forewarning {
+            w.caught(
+                flight.blocked,
+                self.state.settings.max_passes_after_forewarning,
+            );
+        }
     }
 
     pub(super) fn clear_flight(&mut self) {

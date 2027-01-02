@@ -19,6 +19,7 @@ thread_local! {
     static REFEREES: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
     static CALLS: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
     static COMMITTED: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
+    static PASSIVE: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
     static ANSWER: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
 }
 
@@ -181,6 +182,12 @@ pub extern "C" fn committed() -> *const u8 {
     answer(Ok(COMMITTED.take()))
 }
 
+/// 直前の `more` が出したコマの、パッシブプレーの予告合図。返す本文は `stream::Part::passive_numbers`。
+#[unsafe(no_mangle)]
+pub extern "C" fn passive() -> *const u8 {
+    answer(Ok(PASSIVE.take()))
+}
+
 fn with_stream(run: impl FnOnce(&mut Stream) -> Result<Part, String>) -> Result<Vec<u8>, String> {
     let bytes = |numbers: Vec<f32>| numbers.into_iter().flat_map(f32::to_le_bytes).collect();
     STREAM.with_borrow_mut(|stream| {
@@ -188,6 +195,7 @@ fn with_stream(run: impl FnOnce(&mut Stream) -> Result<Part, String>) -> Result<
         REFEREES.set(bytes(part.referee_numbers()));
         CALLS.set(bytes(part.call_numbers()));
         COMMITTED.set(bytes(part.committed_numbers()));
+        PASSIVE.set(bytes(part.passive_numbers()));
         Ok(bytes(part.numbers()))
     })
 }

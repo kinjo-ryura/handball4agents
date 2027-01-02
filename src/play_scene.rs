@@ -79,6 +79,8 @@ pub fn events(play: &Play) -> Vec<TimedEvent> {
     {
         held_since.insert(h.by, 0.0);
     }
+    // 始まる前に出ていた予告合図は、そこまでに通ったパスの数が分からないので、渡さない。
+    let forewarned = play.forewarnings.iter().filter(|[from, _]| *from >= 0.0);
     let mut actions: Vec<_> = play.actions.iter().map(|a| (happens(&a.kind), a)).collect();
     actions.sort_by(|a, b| a.0.total_cmp(&b.0));
     // 止まってから、次のスローまでは、拾う・渡すを出来事にしない。
@@ -159,10 +161,20 @@ pub fn events(play: &Play) -> Vec<TimedEvent> {
                 let again = thrower.map_or(Again::AtOnce, Again::By);
                 (stopped, whistled) = (Some(again), None);
             }
+            Kind::Passive { by, .. } => {
+                held_since.remove(by);
+                // 予告合図の後なら、渡したパスの数から、裁く側が決める（7:12）。
+                if !forewarned.clone().any(|[from, to]| *from < at && at <= *to) {
+                    found.push((at, Event::ObviousPassivePlay));
+                }
+                (stopped, whistled) = (Some(Again::AtOnce), None);
+            }
             // ボールに触れたことは、touch に書く。歩数は、足から数える。
             Kind::Block { .. } | Kind::Save { .. } | Kind::Feint { .. } | Kind::React { .. } => {}
         }
     }
+    // 同じ時刻に受けたパスは、予告合図の後のパスに数えないので、後に足す。
+    found.extend(forewarned.map(|[from, _]| (*from, Event::Forewarning)));
     // 同じ時刻なら、足が先。着いた瞬間に受けた足を、歩数に数えないため。
     found.sort_by(|a, b| a.0.total_cmp(&b.0));
     found
@@ -272,6 +284,7 @@ fn happens(kind: &Kind) -> f64 {
         | Kind::BallInGoal { at, .. }
         | Kind::BallOut { at, .. }
         | Kind::Foul { at, .. }
+        | Kind::Passive { at, .. }
         | Kind::Whistle { at } => *at,
         Kind::Throw(s) => s.release,
         Kind::Block { raise, .. } => *raise,

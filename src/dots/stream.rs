@@ -1,5 +1,6 @@
 //! 続けて見せるために、動きを少しずつ進める。
 
+use super::passive::Passive;
 use super::{Aloft, Ball, EVERY, Floor, Moment, TICK};
 use crate::scene::Team;
 use crate::steps::Dots;
@@ -17,9 +18,16 @@ pub struct Now {
     pub committed: bool,
     /// 打ったシュートが終わっていないか。`committed` でも、これが付くまでは、打つ動きを頼めば、走り込んでいる人が打つ。
     pub shooting: bool,
+    /// パッシブプレーの予告合図が出ていれば、あと何本のパスを通せるか。
+    pub passes_left: Option<u8>,
 }
 
 impl Floor {
+    /// 打たずに攻め続けると、審判がパッシブプレーの予告合図を出すようにする。
+    pub(crate) fn call_passive(&mut self) {
+        self.passive = Some(Passive::default());
+    }
+
     pub(crate) fn now(&self) -> f64 {
         self.clock
     }

@@ -108,7 +108,7 @@ impl Screen {
         self.left = between(*at, to);
         let least = nearest_to_goal(*at, to);
         let gap = between(*at, foe).min(TOUCH);
-        let mut rush = Rush { v, wait: 0.0 };
+        let mut rush = Rush::going(v);
         rush.on(at, heading(*at, to), self.left, LURE, dt);
         // 当たっている守りへ、さらに寄ると、攻めの反則になる（8:1）。
         *at = apart(*at, foe, gap);

@@ -130,15 +130,15 @@ impl Engine<'_> {
         if self.state.after_final_signal {
             return Ok(Some(Ruling::new(Play::PeriodOver, &["2:4"])));
         }
+        let flight = self.state.ball.flight.clone();
+        let ours = flight.filter(|f| f.by.team == by.team);
         // 味方がゴールエリアへ入れたボール（6:7b）。守る側に当たっただけなら 6:6 で続く。
-        let from_teammate = self
-            .state
-            .ball
-            .flight
-            .as_ref()
-            .is_some_and(|f| f.by.team == by.team && f.by != by && !f.blocked && !f.rebounded);
-        if from_teammate {
-            return Ok(Some(self.free_throw_against(by.team, &["6:7"])));
+        let back = ours.filter(|f| f.by != by || f.blocked || f.rebounded);
+        if let Some(f) = back {
+            if !f.blocked && !f.rebounded {
+                return Ok(Some(self.free_throw_against(by.team, &["6:7"])));
+            }
+            self.count_pass(&f);
         }
         self.set_possession(by.team);
         self.state.ball.last_touch = Some(by);

@@ -30,6 +30,8 @@ use crate::steps::{FRONT_FOOT, HEIGHT, IN_AIR};
 pub const PASS: f64 = 15.0;
 /// 走り込まない人の、受けるときの速さ（m/秒。実測の中央値）。ポストも、この速さで歩く。
 const WALK: f64 = 1.0;
+/// パスを使わずに持って待つ長さ（秒。仮の値）。放すまでが 3 秒を超えない（7:2）。
+const KEEP: f64 = 2.4;
 /// 放した後に、自分の所へ戻る走り方。遠いほど速くなる（試合で、遠くから戻る動きに合う値）。
 const RETURN: Pace = Pace {
     top: RUN_IN,
@@ -389,6 +391,12 @@ impl Attack {
         self.running_up() || self.leap().is_some()
     }
 
+    /// 誰かが持っていて、まだ仕掛けていないか。仕掛けている間は、予告合図を出さない（解釈 4）。
+    pub fn idles(&self) -> bool {
+        let started = self.running.as_ref().is_some_and(|r| r.next > 0);
+        self.flying.is_none() && self.hold.is_none() && !started && !self.committed()
+    }
+
     /// 打ったシュートが、まだ終わっていないか。
     pub fn shooting(&self) -> bool {
         self.shot.is_some()
@@ -631,7 +639,14 @@ impl Attack {
     }
 
     /// `foes` は、守る人が今いる所。`marks` は、守る人ごとの、見る相手。守りの間がまだ無ければ、無い。
-    pub fn step(&mut self, dt: f64, foes: &[Point; PEOPLE], marks: Option<&[usize; PEOPLE]>) {
+    /// `hurried` は、打つまでに通せるパスが限られているか。
+    pub fn step(
+        &mut self,
+        dt: f64,
+        foes: &[Point; PEOPLE],
+        marks: Option<&[usize; PEOPLE]>,
+        hurried: bool,
+    ) {
         let was = self.squad.at;
         let crossing = self.squad.still_crossing();
         if self.flying.is_none() && (crossing || self.squad.legs[self.holder].is_none()) {
@@ -641,7 +656,7 @@ impl Attack {
         if crossing {
             self.pass_up();
         } else if self.running.is_some() {
-            self.go_on(foes);
+            self.go_on(foes, hurried);
         } else if self.throw.is_some()
             || self.circulating && self.flying.is_none() && self.lines_up()
         {
@@ -903,7 +918,7 @@ impl Attack {
 
     /// 始める人にボールが来るまでは、パスを回して待つ。
     /// 次のパスは、出す人が歩数を進み終え、受ける人が着くのと同じ頃に届くように放す。
-    fn go_on(&mut self, foes: &[Point; PEOPLE]) {
+    fn go_on(&mut self, foes: &[Point; PEOPLE], hurried: bool) {
         let Some(running) = &self.running else { return };
         let yet = running.next == 0 && running.rushing.is_none();
         if self.flying.is_some() || yet && !self.lines_up() {
@@ -911,7 +926,12 @@ impl Attack {
         }
         let hides = self.screen.as_ref().is_none_or(Screen::hides);
         if yet && !(hides && self.regrouped(running)) {
-            self.pass_around(None);
+            let first = running.steps[0].from;
+            if !hurried || self.held >= KEEP {
+                self.pass_around(None);
+            } else if self.holder != first || self.throw.is_some() {
+                self.pass_around(Some(first));
+            }
             return;
         }
         let Some(step) = running.steps.get(running.next).cloned() else {
@@ -1165,7 +1185,7 @@ impl Attack {
                     *at = ahead(*at, slowed(v, dir.map(|d| d * speed), dt), dt);
                 } else {
                     let top = RETURN.top.min(long / dt);
-                    let mut rush = Rush { v, wait: 0.0 };
+                    let mut rush = Rush::going(v);
                     rush.on(at, dir, long, Pace { top, ..RETURN }, dt);
                 }
                 *at = outside(*at, least);
@@ -1553,6 +1573,11 @@ impl Shot {
         let up = (self.aim[2] - self.from[2]) / total + GRAVITY / 2.0 * total;
         let root = up * up + 2.0 * GRAVITY * (self.from[2] - high);
         self.release + (up + root.max(0.0).sqrt()) / GRAVITY
+    }
+
+    /// 着地するまでの残り（秒）。
+    pub fn airborne(&self) -> f64 {
+        (self.landing.unwrap_or(0.0) - self.t).max(0.0)
     }
 
     /// 今、踏み切ったところか。
