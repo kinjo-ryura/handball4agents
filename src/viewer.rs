@@ -97,7 +97,7 @@ pub struct Alone {
 }
 
 /// 1 人ずつ動かした人を、プレーと同じページで見る。`marks` は、時刻のボタンにする名前と時刻。
-/// `people` は名前とコマの並びで、最初の人を追う。`foes` は、その相手。
+/// `people` は名前とコマの並びで、最初の人を追う。`foes` は、その相手。相手がいれば、全員を真後ろから広く見るところから始める。
 pub fn alone_html<Name: AsRef<str>>(
     title: &str,
     marks: &[(&str, f64)],
@@ -139,7 +139,8 @@ pub fn alone_html<Name: AsRef<str>>(
         "whistles": [],
         "names": names,
         "fps": FRAMES_PER_SECOND,
-        "follow": who(0),
+        "follow": (0..people.len()).map(who).collect::<Vec<_>>(),
+        "wide": !foes.is_empty(),
         "frames": frames,
     });
     to_millimetres(&mut data);

@@ -4,9 +4,10 @@
 //! その後ろに「秒,速さ,向き」を並べると、決まった動きの代わりに、それをする（例: `numbers 0.5,1.3,0 3,0,0`）。
 //! `jump` は、走って跳んで打って降りる人を、今のプレーの再生と並べる。`speeds` は、助走の速さを変えた 3 人を並べる。
 //! `guard` は、相手を向いたまま動く守りを、今のプレーが点の動きから足を決めた人と並べる。
+//! `duel` は、走り込んで打つ攻めと、付いていく守りを、今のプレーの再生と並べる。`duels` は、その間と速さの数字を出す。
 //! `jumps` は、助走の速さごとの、跳んだ高さなどの数字を出す。どれも、後ろに助走の速さを並べられる（例: `jump 3.5`）。
 
-use handball4agents::footing::{Script, Shot, Walk, Wish, walk};
+use handball4agents::footing::{Eyes, Guard, Mover, Script, Shot, Walk, Wish, walk};
 use handball4agents::gait;
 use handball4agents::play;
 use handball4agents::pose::Motion;
@@ -224,7 +225,7 @@ const FOE: [f64; 2] = [27.5, 10.0];
 
 /// 守る人の動き。相手を向いたまま、ゴールから見て右へ寄り、下がり、詰めて止まる。最後は、間に合わない速さで左へ。
 fn guarding() -> Vec<(&'static str, Wish)> {
-    [
+    let list = [
         ("構える", 0.0, 0.0, 0.0),
         ("横へ寄る", 0.8, 2.5, 90.0),
         ("後ろへ下がる", 2.2, 2.5, 0.0),
@@ -232,9 +233,16 @@ fn guarding() -> Vec<(&'static str, Wish)> {
         ("止まる", 4.6, 0.0, 0.0),
         ("間に合わないので走る", 6.2, 4.5, -90.0),
         ("また相手を向く", 7.9, 0.0, 0.0),
-    ]
-    .map(|(name, at, speed, deg)| {
-        let watch = Some(FOE);
+    ];
+    told(&list, Some(FOE))
+}
+
+/// 「名前・秒・速さ・向き」の並びから、名前の付いた、したいこと。
+fn told(
+    list: &[(&'static str, f64, f64, f64)],
+    watch: Option<[f64; 2]>,
+) -> Vec<(&'static str, Wish)> {
+    let wish = |&(name, at, speed, deg)| {
         let wish = Wish {
             at,
             speed,
@@ -242,8 +250,8 @@ fn guarding() -> Vec<(&'static str, Wish)> {
             watch,
         };
         (name, wish)
-    })
-    .into()
+    };
+    list.iter().map(wish).collect()
 }
 
 fn guards() -> Walk {
@@ -271,10 +279,17 @@ fn as_dots(walked: &Walk, aside: f64, count: usize) -> [Vec<Alone>; 2] {
         "people": { foe: (vec![moved(FOE); points + 1]), guard: here },
         "passes": [],
     });
+    replayed_dots(&dots, [guard, foe], count)
+}
+
+/// 点の動きを、今のプレーの作り方で動かした、守りと相手。ボールは、相手と一緒に描く。
+fn replayed_dots(dots: &serde_json::Value, pair: [&str; 2], count: usize) -> [Vec<Alone>; 2] {
     let dots = steps::parse(&dots.to_string()).expect("点の動きとして読める");
     let parsed = play::parse(&dots.play().to_string()).expect("プレーとして読める");
     let motion = Motion::new(&parsed);
-    [guard, foe].map(|who| replayed(&motion, who.parse().expect("人の名前"), count))
+    let [mut guard, foe] = pair.map(|who| replayed(&motion, who.parse().expect("人の名前"), count));
+    guard.iter_mut().for_each(|frame| frame.ball = None);
+    [guard, foe]
 }
 
 /// 相手を向いたまま動く守りを、今のプレーが足を決めた守りと並べるページ。
@@ -283,11 +298,7 @@ fn guard_page() -> String {
     let w = guards();
     let count = (w.duration() * FRAMES_PER_SECOND) as usize - 5;
     let [_, foe] = as_dots(&w, 0.0, count);
-    let [mut guard, other] = as_dots(&w, APART, count);
-    // ボールは、相手と一緒に描く。
-    for frame in &mut guard {
-        frame.ball = None;
-    }
+    let [guard, other] = as_dots(&w, APART, count);
     let people = [
         ("新しい作り方", as_walked(&w, count)),
         ("今の作り方", guard),
@@ -295,6 +306,197 @@ fn guard_page() -> String {
     let foes = [("相手", foe), ("相手", other)];
     let marks: Vec<_> = guarding().iter().map(|(n, w)| (*n, w.at)).collect();
     alone_html("相手を向いたまま動く守り", &marks, &people, &foes)
+}
+
+type Point = [f64; 2];
+
+fn plus(a: Point, b: Point, k: f64) -> Point {
+    [a[0] + b[0] * k, a[1] + b[1] * k]
+}
+
+fn minus(a: Point, b: Point) -> Point {
+    plus(a, b, -1.0)
+}
+
+fn far(v: Point) -> f64 {
+    v[0].hypot(v[1])
+}
+
+/// 長さを `most` までにする。
+fn within(v: Point, most: f64) -> Point {
+    plus([0.0; 2], v, most / far(v).max(most))
+}
+
+/// 横へ動いてから斜めに走り込み、逆へ切り返して、跳んで打つ。
+fn rushing() -> Vec<(&'static str, Wish)> {
+    let list = [
+        ("攻めが横へ動く", 0.5, 2.6, -70.0),
+        ("斜めに走り込む", 1.4, 4.5, 40.0),
+        ("逆へ切り返す", 2.2, 4.5, -55.0),
+        ("守りの脇を抜ける", 2.8, 4.8, 12.0),
+    ];
+    told(&list, None)
+}
+
+/// `lane` を真ん中とするゴールへ、走り込んで打つ攻め。
+fn rusher(lane: f64) -> Walk {
+    walk(&Script {
+        height: HEIGHT,
+        start: [26.5, lane + 2.0],
+        facing: 0.0,
+        wishes: rushing().into_iter().map(|(_, w)| w).collect(),
+        shot: Some(Shot {
+            at: 2.75,
+            hand: 1,
+            aim: [40.0, lane.clamp(8.8, 11.2), 0.5],
+        }),
+        duration: 6.0,
+    })
+}
+
+/// 守りの 1 刻みごとの、攻めの所。打ち終わったと守りが気づいた後は、`true` が付く。
+fn watched(foe: &Walk) -> impl Iterator<Item = (Point, bool)> {
+    let over = foe.throw.expect("跳んで打つ").release + 0.2;
+    let count = (foe.duration() / Mover::STEP) as usize;
+    let times = (0..count).map(|n| n as f64 * Mover::STEP);
+    times.map(move |t| (foe.sample(t).at, t >= over))
+}
+
+/// 守りが始めに立つ所と、その後ろのゴールの真ん中。
+fn posted(foe: &Walk, lane: f64) -> [Point; 2] {
+    let goal = [40.0, lane];
+    let start = Eyes::new(goal).see(foe.sample(0.0).at, goal).place;
+    [start, goal]
+}
+
+/// 攻めに付いていく守り。
+fn follower(foe: &Walk, lane: f64) -> Walk {
+    let [start, goal] = posted(foe, lane);
+    let mut guard = Guard::new(HEIGHT, start, goal);
+    for (here, over) in watched(foe) {
+        if over {
+            guard.rest(here);
+        } else {
+            guard.step(here);
+        }
+    }
+    guard.finish()
+}
+
+/// 同じ行き先へ、並びの守りの踏み出し方（src/dots/defense.rs）で動かした、守りの点。
+fn dotted(foe: &Walk, lane: f64) -> Vec<Point> {
+    /// 行き先との違いの無くし方（1/秒）・踏み出しの強さの限り（m/秒²）・速さの限り（m/秒）。
+    const QUICK: f64 = 3.0;
+    const PUSH: f64 = 5.4;
+    const RUN: f64 = 3.0;
+    /// ぶつかった 2 人の間（m）。
+    const BODY: f64 = 0.4;
+    let [mut at, goal] = posted(foe, lane);
+    let mut eyes = Eyes::new(goal);
+    let mut v = [0.0; 2];
+    let mut dots = vec![at];
+    for (here, over) in watched(foe) {
+        let seen = eyes.see(here, at);
+        let (gap, drift) = if over {
+            ([0.0; 2], [0.0; 2])
+        } else {
+            (minus(seen.place, at), seen.drift)
+        };
+        let push = plus([0.0; 2], gap, QUICK * QUICK);
+        let push = within(plus(push, minus(drift, v), 2.0 * QUICK), PUSH);
+        v = within(plus(v, push, Mover::STEP), RUN);
+        at = plus(at, v, Mover::STEP);
+        // ぶつかった守りは、押されて離れる。
+        let off = minus(at, here);
+        if far(off) < BODY {
+            at = plus(here, off, BODY / far(off));
+        }
+        dots.push(at);
+    }
+    dots
+}
+
+/// 同じ 1 対 1 を、点の動きとして渡して、今のプレーが足と体を決めた守りと攻め。
+fn duel_as_dots(walked: &Walk, guard_at: &[Point], count: usize) -> [Vec<Alone>; 2] {
+    const EVERY: f64 = 0.04;
+    let points = (walked.duration() / EVERY) as usize;
+    let times = || (0..=points).map(|n| n as f64 * EVERY);
+    let s = walked.throw.expect("跳んで打つ");
+    let ball = |t: &f64| walked.ball(*t);
+    let balls = || (0..=count).map(|n| n as f64 / FRAMES_PER_SECOND);
+    let pass = balls().find(|t| ball(t).is_some()).expect("パスが来る");
+    let stood = |t: f64| guard_at[(t / Mover::STEP).round() as usize];
+    // 守りはボールを持つ人を向くので、出す人を、守りから見て攻めの後ろに置く。
+    let caught = walked.sample(s.caught).at;
+    let behind = minus(caught, stood(s.caught));
+    let passer = plus(caught, behind, 5.0 / far(behind));
+    let ends = balls().find(|t| ball(t).is_some_and(|b| b[0] >= s.aim[0]));
+    let [guard, foe, feeder] = ["black:4", "white:4", "white:2"];
+    let dots = serde_json::json!({
+        "title": "", "every": EVERY, "attack": "white", "goal": [40.0, 10.0], "holder": feeder,
+        "people": {
+            foe: times().map(|t| walked.sample(t).at).collect::<Vec<_>>(),
+            guard: times().map(stood).collect::<Vec<_>>(),
+            feeder: vec![passer; points + 1],
+        },
+        "passes": [{ "by": feeder, "to": foe, "release": pass, "catch": s.caught }],
+        "shots": [{
+            "by": foe, "release": s.release, "aim": s.aim, "ends": ends.expect("ゴールに入る"),
+            "leap": { "takeoff": s.takeoff, "landing": s.landing },
+        }],
+    });
+    let [guard, mut foe] = replayed_dots(&dots, [guard, foe], count);
+    // 出す人は描かないので、ボールは、パスが放されてから描く。
+    let hidden = (pass * FRAMES_PER_SECOND) as usize;
+    foe[..hidden].iter_mut().for_each(|frame| frame.ball = None);
+    [guard, foe]
+}
+
+/// 1 対 1 を、今のプレーの作り方と並べるページ。
+fn duel_page() -> String {
+    const APART: f64 = 4.5;
+    let [lane, other] = [-0.5, 0.5].map(|aside| 10.0 + aside * APART);
+    let (new, old) = (rusher(lane), rusher(other));
+    let count = (new.duration() * FRAMES_PER_SECOND) as usize - 5;
+    let [guard, foe] = duel_as_dots(&old, &dotted(&old, other), count);
+    let people = [
+        (
+            "守り・新しい作り方",
+            as_walked(&follower(&new, lane), count),
+        ),
+        ("守り・今の作り方", guard),
+    ];
+    let foes = [("攻め", as_walked(&new, count)), ("攻め", foe)];
+    let s = new.throw.expect("跳んで打つ");
+    let mut marks: Vec<_> = rushing().iter().map(|(n, w)| (*n, w.at)).collect();
+    marks.extend([("床を離れる", s.takeoff), ("放す", s.release)]);
+    alone_html("攻めと守りの 1 対 1", &marks, &people, &foes)
+}
+
+/// 1 対 1 の、0.2 秒ごとの速さと間。
+fn duel_numbers() {
+    let rusher = rusher(10.0);
+    let (follower, dotted) = (follower(&rusher, 10.0), dotted(&rusher, 10.0));
+    for n in 0..=(rusher.duration() * 5.0) as usize {
+        let t = n as f64 / 5.0;
+        let (foe, guard) = (rusher.sample(t), follower.sample(t));
+        println!(
+            "{t:.1} 秒 攻め [{:.2}, {:.2}] {:.1} m/秒・守り [{:.2}, {:.2}] {:.1} m/秒（{}）・間 {:.2} m（今の作り方 {:.2} m）",
+            foe.at[0],
+            foe.at[1],
+            far(foe.velocity),
+            guard.at[0],
+            guard.at[1],
+            far(guard.velocity),
+            if guard.square {
+                "向いたまま"
+            } else {
+                "走る"
+            },
+            far(minus(foe.at, guard.at)),
+            far(minus(foe.at, dotted[(t / Mover::STEP).round() as usize])),
+        );
+    }
 }
 
 /// 見せる動き。
@@ -342,6 +544,14 @@ fn named(text: &str) -> (String, Wish) {
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();
+    if mode == "duel" {
+        println!("{}", duel_page());
+        return;
+    }
+    if mode == "duels" {
+        duel_numbers();
+        return;
+    }
     if mode == "guard" {
         println!("{}", guard_page());
         return;

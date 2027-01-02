@@ -6,6 +6,7 @@
 //! 姿は src/footing/figure.rs。数字が測った値か仮の値かは docs/footing.md。
 
 mod figure;
+mod guarding;
 mod leap;
 mod throwing;
 mod vector;
@@ -14,6 +15,7 @@ use crate::gait;
 use crate::play::{FOOT_LENGTH, GRAVITY as G};
 use crate::pose::{Ball, HALF_HIPS, LOWEST, SHANK, THIGH, TOE_TO_ANKLE, ankle_from};
 use crate::pose::{going, waiting};
+pub use guarding::{Eyes, Guard, Seen};
 pub use leap::Shot;
 use leap::{Spring, airborne};
 pub use throwing::Throw;
@@ -46,6 +48,10 @@ const CROSS: f64 = 0.2;
 /// 相手を向いたまま動く人が、着く足をもう片方の足から横に離す、短い限り（m）。左足は、いつも右足の左に着く。
 /// 離れたばかりの足は体から遅れるので、その分も含む。
 const BETWEEN: f64 = 0.12;
+/// 床の足に脚が届かない長さが、ここを超えたら、足を離す（m）。
+const SLACK: f64 = 0.01;
+/// 押し終わるまでの残りがこれより短ければ、届かない足を先に離してよい（秒）。
+const EARLY: f64 = 0.05;
 /// 足の裏の中で、床を押す点を横へ動かせる幅（m）。
 const SOLE: f64 = 0.04;
 /// 足の裏の真ん中。足首から前への長さ（m）。
@@ -94,6 +100,8 @@ const TILTS: [f64; 3] = [1.0, 0.6, 0.35];
 const PUSHES: [f64; 3] = [1.525, 1.3, 1.05];
 /// 床を押す力の限り（体重の何倍か）。
 const MOST_PUSH: f64 = 3.0;
+/// 行きたい向きと速さがこれより変わったら、次の足を着くのを待たずに、いまの足の押し方を決め直す（m/秒）。
+const JOLT: f64 = 1.0;
 /// 望む速さとの違いがここまで開くと、できるだけ早く近づこうとする（m/秒）。
 const HURRY: f64 = 1.0;
 /// 落ちてくる速さがこれを超えたら、走る 1 歩ではなく、降りる 1 歩（m/秒）。
@@ -105,6 +113,8 @@ const LANDED: f64 = 0.38;
 const BRISK: f64 = 3.5;
 /// 相手を向いたまま動ける速さの限り（m/秒）。横と、後ろ。
 const SQUARE: [f64; 2] = [3.0, 3.5];
+/// 走っている人が相手を向けるのと、向いている人が向いたままでいられるのは、速さが上の限りの何倍までか。
+const SPARE: [f64; 2] = [1.3, 1.6];
 /// 相手を向いたまま `LOWERED` より速く動く人の、腰の高さ（身長に対する比）。
 const GUARD: f64 = 0.44;
 const LOWERED: f64 = 2.0;
@@ -125,6 +135,13 @@ pub struct Wish {
     pub speed: f64,
     pub deg: f64,
     /// 胸を向けておく相手の所。無ければ、進む向きを向く。
+    pub watch: Option<Point2>,
+}
+
+/// いま行きたい向きの速さ（m/秒）と、胸を向けておく相手の所。速さ 0 は、止まって立つ。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Want {
+    pub go: Point2,
     pub watch: Option<Point2>,
 }
 
@@ -432,10 +449,13 @@ enum Mode {
     Stop(usize),
 }
 
-struct Runner<'a> {
-    script: &'a Script,
+struct Runner {
+    height: f64,
+    shot: Option<Shot>,
     t: f64,
     body: Body,
+    /// 床から受けた加速。
+    gained: Point2,
     facing: f64,
     legs: [Leg; 2],
     /// 次に着く足と、その時刻。
@@ -443,7 +463,9 @@ struct Runner<'a> {
     mode: Mode,
     /// 立つ時に、体を置く所。
     home: Point2,
-    /// 今の、行きたい向きと速さ。
+    /// いちばん新しい、したいこと。
+    want: Want,
+    /// いまの 1 歩を決めた時の、行きたい向きと速さ。
     wish: Point2,
     /// 相手を向いたまま動いている間の、相手の向き（度）。
     square: Option<f64>,
@@ -456,80 +478,114 @@ struct Runner<'a> {
     contacts: Vec<Contact>,
 }
 
+/// 決めてあるとおりに、終わりまで動かす。
 pub fn walk(script: &Script) -> Walk {
-    let h = script.height;
-    let left = left_of(script.facing);
-    let leg = |sign: f64| Leg {
-        spot: add(
-            sub(script.start, scale(heading(script.facing), MIDFOOT)),
-            scale(left, sign * STANCE_WIDTH * h / 2.0),
-        ),
-        deg: script.facing,
-        down: true,
-        since: 0.0,
-        lifted: None,
-        dropped: false,
-    };
-    let mut r = Runner {
-        script,
-        t: 0.0,
-        body: Body {
-            at: script.start,
-            v: [0.0; 2],
-            z: waiting::HIPS * h,
-            vz: 0.0,
-            tilt: [0.0; 2],
-            tilting: [0.0; 2],
-        },
-        facing: script.facing,
-        legs: [leg(1.0), leg(-1.0)],
-        next: None,
-        mode: Mode::Stand(None),
-        home: script.start,
-        wish: [0.0; 2],
-        square: None,
-        tilt_to: [0.0; 2],
-        fresh: false,
-        ready: false,
-        throw: None,
-        contacts: vec![],
-    };
-    let count = (script.duration / DT).round() as usize;
-    let mut samples = Vec::with_capacity(count + 1);
-    let mut gained = [0.0; 2];
-    for n in 0..=count {
-        r.t = n as f64 * DT;
-        let changed = r.look();
+    let mut mover = Mover::new(script.height, script.start, script.facing, script.shot);
+    for _ in 0..(script.duration / DT).round() as usize {
+        let t = mover.runner.t;
+        let wish = script.wishes.iter().rfind(|w| w.at <= t);
+        // 跳んだ人は、その後にしたいことが書かれていなければ、降りて止まる。
+        let leapt = mover.runner.throw.map_or(f64::INFINITY, |s| s.takeoff);
+        let wish = wish.filter(|w| t < leapt || leapt < w.at);
+        mover.step(wish.map_or(Want::default(), |w| Want {
+            go: scale(heading(w.deg), w.speed),
+            watch: w.watch,
+        }));
+    }
+    mover.finish()
+}
+
+/// 1 人を、`STEP` 秒ずつ動かす。したいことは、そのたびに渡すので、周りを見て変えられる。
+pub struct Mover {
+    runner: Runner,
+    samples: Vec<Sample>,
+}
+
+impl Mover {
+    /// 1 回の `step` で進む長さ（秒）。
+    pub const STEP: f64 = DT;
+
+    /// 構えて立っている人。
+    pub fn new(height: f64, start: Point2, facing: f64, shot: Option<Shot>) -> Mover {
+        let left = left_of(facing);
+        let leg = |sign: f64| Leg {
+            spot: add(
+                sub(start, scale(heading(facing), MIDFOOT)),
+                scale(left, sign * STANCE_WIDTH * height / 2.0),
+            ),
+            deg: facing,
+            down: true,
+            since: 0.0,
+            lifted: None,
+            dropped: false,
+        };
+        let runner = Runner {
+            height,
+            shot,
+            t: 0.0,
+            body: Body {
+                at: start,
+                v: [0.0; 2],
+                z: waiting::HIPS * height,
+                vz: 0.0,
+                tilt: [0.0; 2],
+                tilting: [0.0; 2],
+            },
+            gained: [0.0; 2],
+            facing,
+            legs: [leg(1.0), leg(-1.0)],
+            next: None,
+            mode: Mode::Stand(None),
+            home: start,
+            want: Want::default(),
+            wish: [0.0; 2],
+            square: None,
+            tilt_to: [0.0; 2],
+            fresh: false,
+            ready: false,
+            throw: None,
+            contacts: vec![],
+        };
+        Mover {
+            runner,
+            samples: vec![],
+        }
+    }
+
+    pub fn step(&mut self, want: Want) {
+        let r = &mut self.runner;
+        let changed = r.look(want);
         r.face();
         r.decide(changed);
-        let b = r.body;
-        samples.push(Sample {
-            at: b.at,
-            velocity: b.v,
-            height: b.z,
-            facing: r.facing,
-            pelvis: r.facing,
-            tilt: b.tilt,
-            gained,
-            square: r.square.is_some(),
-        });
+        // 胸の向きと、相手を向いているかは、したいことを受けて変わった後のものを残す。
+        self.samples.push(r.sample());
+        let tilt = r.body.tilt;
         let push = r.push();
-        gained = r.body.advance(push, r.tilt_to, DT);
-        r.lean(b.tilt);
+        r.gained = r.body.advance(push, r.tilt_to, DT);
+        r.lean(tilt);
+        r.t = self.samples.len() as f64 * DT;
     }
-    for side in 0..2 {
-        if r.legs[side].down {
-            r.close(side, f64::INFINITY);
+
+    pub fn finish(self) -> Walk {
+        let Mover {
+            runner: mut r,
+            mut samples,
+        } = self;
+        samples.push(r.sample());
+        for side in 0..2 {
+            if r.legs[side].down {
+                r.close(side, f64::INFINITY);
+            }
         }
-    }
-    r.contacts.sort_by(|a, b| a.down.total_cmp(&b.down));
-    let throw = r.throw.filter(|s| s.plant.is_finite());
-    if let Some(s) = &throw {
-        for (n, sample) in samples.iter_mut().enumerate() {
-            sample.pelvis = s.pelvis(sample.facing, n as f64 * DT);
+        r.contacts.sort_by(|a, b| a.down.total_cmp(&b.down));
+        let throw = r.throw.filter(|s| s.plant.is_finite());
+        if let Some(s) = &throw {
+            for (n, sample) in samples.iter_mut().enumerate() {
+                sample.pelvis = s.pelvis(sample.facing, n as f64 * DT);
+            }
         }
+        Walk::new(r.height, samples, r.contacts, throw)
     }
-    Walk::new(h, samples, r.contacts, throw)
 }
 
 /// 走る 1 歩を試した結果。
@@ -598,6 +654,12 @@ fn cheapest(
     first.expect("当たりが 1 つはある")
 }
 
+/// `deg` を向いたまま動ける速さの限りに対して、`v` が何倍か。
+fn strain(v: Point2, deg: f64) -> f64 {
+    let [x, y] = [dot(v, heading(deg)), dot(v, left_of(deg))];
+    (x.min(0.0) / SQUARE[1]).hypot(y / SQUARE[0])
+}
+
 /// `long` 秒あとの胸の向き。進んでいる向きから、行きたい向きへ、先に回る。遅いほど、大きく先に回れる。
 fn turned(facing: f64, v: Point2, wish: Point2, long: f64) -> f64 {
     if length(wish) <= 0.1 {
@@ -633,37 +695,45 @@ fn by_way([faster, aside, slower]: [f64; 3], along: f64) -> f64 {
     }
 }
 
-impl Runner<'_> {
-    /// 今の、したいこと。
-    fn wanted(&self) -> Option<&Wish> {
-        let now = self.script.wishes.iter().rfind(|w| w.at <= self.t);
-        // 跳んだ人は、その後にしたいことが書かれていなければ、降りて止まる。
-        let leapt = self.throw.map_or(f64::INFINITY, |s| s.takeoff);
-        now.filter(|w| self.t < leapt || leapt < w.at)
+impl Runner {
+    fn sample(&self) -> Sample {
+        let b = self.body;
+        Sample {
+            at: b.at,
+            velocity: b.v,
+            height: b.z,
+            facing: self.facing,
+            pelvis: self.facing,
+            tilt: b.tilt,
+            gained: self.gained,
+            square: self.square.is_some(),
+        }
     }
 
-    /// 行きたい向きと速さを、今のものにする。変わったら true。
-    fn look(&mut self) -> bool {
-        let now = self.wanted();
-        let wish = now.map_or([0.0; 2], |w| scale(heading(w.deg), w.speed));
-        let watch = now.and_then(|w| w.watch);
-        let changed = std::mem::replace(&mut self.wish, wish) != wish;
+    /// したいことを、いまのものにする。床を押している途中の足も、予定を立て直すほど変わったら true。
+    fn look(&mut self, want: Want) -> bool {
+        self.want = want;
+        let changed = length(sub(want.go, self.wish)) > JOLT;
+        // 動いている間の小さな違いは、次の足を着く時に合わせる。
+        if changed || matches!(self.mode, Mode::Stand(_)) {
+            self.wish = want.go;
+        }
+        let watch = want.watch;
         self.square = watch.and_then(|at| self.squares(degrees(sub(at, self.body.at))));
-        if length(wish) < 0.1 {
+        if length(self.wish) < 0.1 {
             self.give_up();
         }
         changed
     }
 
     /// `deg` を向いたまま間に合うなら、`deg`。間に合わない速さで行きたければ、向きを変えて走る。
-    /// 走っている人が向き直るのは、遅くなってから。いちど向いた人は、1 歩ごとの速さの山では向きを変えない。
+    /// 走っている人が向き直るのは、遅くなってから。向いている人も、相手が回り込んで間に合わない向きになれば、走る向きへ向き直る。
+    /// 1 歩ごとの速さの山では、向きを変えない。
     fn squares(&self, deg: f64) -> Option<f64> {
-        let fits = |v: Point2, spare: f64| {
-            let [x, y] = [dot(v, heading(deg)), dot(v, left_of(deg))];
-            (x.min(0.0) / SQUARE[1]).hypot(y / SQUARE[0]) <= spare
-        };
-        let slow = self.square.is_some() || fits(self.body.v, 1.3);
-        (fits(self.wish, 1.0) && slow).then_some(deg)
+        let spare = SPARE[usize::from(self.square.is_some())];
+        // 限りいっぱいの速さを望む人を、計算の端数で走らせない。
+        let fits = strain(self.want.go, deg) <= 1.0 + 1e-9;
+        (fits && strain(self.body.v, deg) <= spare).then_some(deg)
     }
 
     /// `long` 秒あとの胸の向き。
@@ -680,7 +750,7 @@ impl Runner<'_> {
         let w = self.body.stiff();
         let left = left_of(self.facing);
         let aside = self.square.map_or(0.0, |_| dot(self.wish, left).abs());
-        let half = HALF_STEP_WIDTH * self.script.height + aside * long / 2.0;
+        let half = HALF_STEP_WIDTH * self.height + aside * long / 2.0;
         scale(left, outward(side) * (w * half * (w * long / 2.0).tanh()))
     }
 
@@ -770,14 +840,14 @@ impl Runner<'_> {
 
     /// `side` の股関節。
     fn hip(&self, side: usize) -> Point3 {
-        let (b, h) = (self.body, self.script.height);
+        let (b, h) = (self.body, self.height);
         hip_joint(hips(b.at, b.tilt, h), b.z, self.pelvis(), side, h)
     }
 
     /// `side` の足をここへ、足の裏を `pitch`（ラジアン）傾けて着くのに、脚が `most`（伸ばし切った脚に対する比）では足りない長さ。
     fn beyond(&self, side: usize, spot: Point2, pitch: f64, most: f64) -> f64 {
         let far = length3(sub3(ankle_on(spot, self.facing, pitch), self.hip(side)));
-        (far - (THIGH + SHANK) * most * self.script.height).max(0.0)
+        (far - (THIGH + SHANK) * most * self.height).max(0.0)
     }
 
     fn close(&mut self, side: usize, up: f64) {
@@ -917,16 +987,20 @@ impl Runner<'_> {
 
     /// 両足で立った所から、`first` の足を上げる。
     fn set_off(&mut self, since: f64, first: usize) {
-        self.fresh = self.wanted().is_some_and(|w| w.watch.is_some());
+        self.fresh = self.want.watch.is_some();
         let wish = self.wish;
         let waited = self.t - since;
+        // 着いたばかりの足は、すぐには上げられない。
+        if self.t - self.legs[first].since < CONTACT[0] {
+            return;
+        }
         if !self.strolls() {
             if waited < UNLOAD {
                 return;
             }
             let behind = dot(sub(self.body.at, self.legs[first].spot), unit(wish));
             let enough = match self.square {
-                Some(_) => BESIDE * self.script.height,
+                Some(_) => BESIDE * self.height,
                 None => BEHIND,
             };
             if behind > enough {
@@ -964,9 +1038,13 @@ impl Runner<'_> {
                 if spent {
                     self.lift(other);
                 }
-                if changed || spent {
+                if spent || changed && !self.stretched(side) {
                     self.rest_on(side);
-                } else if self.t - from >= load.long {
+                } else if self.t - from >= load.long
+                    || load.long - (self.t - from) < EARLY
+                        && self.t - self.legs[side].since >= CONTACT[0]
+                        && self.stretched(side)
+                {
                     self.lift(side);
                     if self.legs[other].down {
                         self.rest_on(other);
@@ -980,7 +1058,7 @@ impl Runner<'_> {
                 if t > leap::SPRUNG && self.load() <= 0.0 {
                     self.lift(side);
                     self.mode = Mode::Fly;
-                    let landing = self.t + airborne(&self.body, self.script.height);
+                    let landing = self.t + airborne(&self.body, self.height);
                     if let Some(throw) = &mut self.throw {
                         (throw.takeoff, throw.landing) = (self.t, landing);
                     }
@@ -988,8 +1066,15 @@ impl Runner<'_> {
                 }
             }
             Way::Stroll(stroll) => {
-                if self.legs[other].down && self.t - from >= stroll.both {
+                let apart = self.t - from >= stroll.both || self.stretched(other);
+                if self.legs[other].down && apart {
                     self.lift(other);
+                }
+                // 体が先へ行きすぎたら、振っている足をすぐ着いて受ける。
+                let swinging = self.legs[other];
+                let ready = !swinging.down && self.t - swinging.since >= MIN_SWING;
+                if ready && self.stretched(side) {
+                    self.next = Some((other, self.t));
                 }
                 // 歩いている人は、前の足へ体重を移し切ってから走り出す。
                 let moved = stroll.before.is_some() && self.t - from >= stroll.shift;
@@ -1001,12 +1086,19 @@ impl Runner<'_> {
         }
     }
 
+    /// かかとを上げても、脚が床の足に届かないか。
+    fn stretched(&self, side: usize) -> bool {
+        let leg = self.legs[side];
+        tiptoe(self.hip(side), leg.spot, leg.deg, self.height).1 > SLACK
+    }
+
     /// 体を任せていない足が、もう役に立たないか。脚が伸び切るか、押しても望む速さから遠ざかるとき。
     fn spent(&self, side: usize) -> bool {
         let (b, leg) = (self.body, self.legs[side]);
         let soon = add(b.at, scale(b.v, 0.3));
-        let (pitch, _) = tiptoe(self.hip(side), leg.spot, leg.deg, self.script.height);
-        pitch >= TIPTOE.to_radians() * 0.95 || dot(sub(self.wish, b.v), sub(soon, leg.spot)) <= 0.0
+        let (pitch, short) = tiptoe(self.hip(side), leg.spot, leg.deg, self.height);
+        let stretched = short > 0.0 || pitch >= TIPTOE.to_radians() * 0.95;
+        stretched || dot(sub(self.wish, b.v), sub(soon, leg.spot)) <= 0.0
     }
 
     /// 片足で立って、もう片方の足が着くのを待つ。
@@ -1025,14 +1117,14 @@ impl Runner<'_> {
                 shift: 0.0,
                 next: until,
                 speed: length(self.body.v),
-                top: top * self.script.height,
+                top: top * self.height,
             }),
         });
     }
 
     /// 走る 1 歩を、`long` 秒押すときの、押し方と宙に浮く長さ。
     fn shove(&self, side: usize, dropped: bool, long: f64) -> (Load, f64) {
-        let (b, h) = (self.body, self.script.height);
+        let (b, h) = (self.body, self.height);
         let other = self.legs[1 - side];
         let pace = length(b.v).max(length(self.wish));
         let (contact, usual) = self.cruising(pace);
@@ -1075,7 +1167,7 @@ impl Runner<'_> {
         if dropped {
             LANDED
         } else if self.throw.is_some_and(|s| s.landing <= self.t) {
-            LOWEST.min(self.body.z / self.script.height)
+            LOWEST.min(self.body.z / self.height)
         } else {
             LOWEST
         }
@@ -1159,7 +1251,7 @@ impl Runner<'_> {
 
     /// 走る 1 歩を試す。着いていられない長さか、`limit` より安くないなら `None`。
     fn trial(&self, side: usize, leg: Leg, long: f64, fixed: bool, limit: f64) -> Option<Trial> {
-        let (h, wish) = (self.script.height, self.wish);
+        let (h, wish) = (self.height, self.wish);
         let spent = self.t - leg.since;
         if long < (CONTACT[0] - spent).max(0.03) || long > CONTACT[1] {
             return None;
@@ -1212,7 +1304,7 @@ impl Runner<'_> {
             .fold(self.facing, |facing, v| self.turned(facing, *v, TICK));
         let end = hip_joint(hips(b.at, b.tilt, h), b.z, facing, side, h);
         let (_, short) = tiptoe(end, leg.spot, leg.deg, h);
-        let price = price + short * 200.0;
+        let price = price + short * 400.0;
         Some(Trial {
             body: b,
             facing,
@@ -1239,7 +1331,7 @@ impl Runner<'_> {
         self.crowded(side, spot).unwrap_or_else(|| {
             // 傾いた体の真ん中は、床では傾きの逆へずれている。脚が交わるかは、そこから測る。
             let b = &self.body;
-            let under = sub(hips(b.at, b.tilt, self.script.height), scale(b.tilt, b.z));
+            let under = sub(hips(b.at, b.tilt, self.height), scale(b.tilt, b.z));
             (-CROSS - dot(sub(spot, under), scale(left_of(self.facing), outward(side)))).max(0.0)
         })
     }
@@ -1306,6 +1398,7 @@ impl Runner<'_> {
 
     fn land(&mut self, side: usize) {
         self.fresh = false;
+        self.wish = self.want.go;
         let wish = self.wish;
         self.next = None;
         self.aim_tilt();
@@ -1359,7 +1452,7 @@ impl Runner<'_> {
 
     /// 歩く 1 歩。両足が着いている間に、床を押す点が、後ろの足から前の足へ移る。
     fn stroll(&mut self, side: usize) {
-        let (h, wish) = (self.script.height, self.wish);
+        let (h, wish) = (self.height, self.wish);
         let speed = length(wish).max(length(self.body.v)).max(0.4);
         let usual = self.tread(speed);
         let before = self.push().map(|(spot, _)| spot);
@@ -1429,7 +1522,7 @@ impl Runner<'_> {
 
     /// `side` の足をここに着いて止まるときに、体を置く所。もう片方の足との真ん中。
     fn beside(&self, side: usize, spot: Point2) -> Point2 {
-        let h = self.script.height;
+        let h = self.height;
         let inward = -outward(side) * STANCE_WIDTH * h / 2.0;
         add(
             add(spot, scale(heading(self.facing), MIDFOOT)),
@@ -1439,7 +1532,7 @@ impl Runner<'_> {
 
     /// この 1 歩で止まれるなら、足を着く所。
     fn last_step(&self, side: usize) -> Option<Point2> {
-        let h = self.script.height;
+        let h = self.height;
         let other = self.legs[1 - side];
         let wait = if other.down {
             FAST_SWING + 0.1
@@ -1470,7 +1563,7 @@ impl Runner<'_> {
 
     /// 止まる人が、もう片方の足を横に着いて、両足で立つ。それでは止まれないなら、着かずに false。
     fn stand_beside(&mut self, side: usize, front: usize) -> bool {
-        let h = self.script.height;
+        let h = self.height;
         let ahead = heading(self.facing);
         let other = self.legs[front].spot;
         // 体が倒れていく先が、両足の真ん中に来るように着く。
@@ -1495,7 +1588,7 @@ impl Runner<'_> {
 
     /// 床を押している点と、体重の何倍で押しているか。宙なら None。
     fn push(&self) -> Option<(Point2, f64)> {
-        let h = self.script.height;
+        let h = self.height;
         match &self.mode {
             Mode::Fly => None,
             Mode::Go(stance) => {
