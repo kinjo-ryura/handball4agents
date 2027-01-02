@@ -76,6 +76,15 @@ if (passes.length) {
   VIEWS['パスから広く'] = { yaw: -165, pitch: 22, far: 19 * back, at };
   VIEWS['真上から広く'] = { yaw: -90, pitch: 89, far: 24 * back, at };
 }
+// 1 人ずつ動かした人を相手と並べるなら、動いた所が全部入るように、真後ろから見る。
+if (data.wide) {
+  const [[x0, x1], [y0, y1]] = [0, 1].map((i) => {
+    const all = data.frames.flatMap((f) => Object.values(f.people).map((j) => j.hips[i])).sort((a, b) => a - b);
+    return [all[0], all.at(-1)];
+  });
+  const far = (x1 - x0) / 2 + (y1 - y0 + 2) * focalOf(canvas.clientWidth, canvas.clientHeight) / canvas.clientWidth;
+  VIEWS['全員を後ろから'] = { yaw: 180, pitch: 20, far, at: [(x0 + x1) / 2 - toward, (y0 + y1) / 2, 0.9] };
+}
 const turnRound = (cam) => { cam.yaw += 180; };
 if (toward < 0) Object.values(VIEWS).forEach(turnRound);
 // シュートの後も続くなら、攻守が入れ替わってから、全員の真ん中が動いた分だけ、付いていく。
@@ -92,11 +101,11 @@ const pans = data.frames.map((f, i) => (goesOn && i > turned * data.fps ? middle
 // シュートだけなら、その 1 人を見る。パスを回すだけなら、投げた人から選ぶ。
 const isShot = shot?.kind === 'shot';
 const throwers = new Set(releases.filter((r) => !isShot || r.at > over).map((r) => r.by));
-const followed = data.follow ? [data.follow] : [...(isShot ? new Set([shooter, ...throwers]) : throwers)];
-const state = { t: 0, playing: true, speed: isShot && !goesOn ? 0.25 : 0.5, follow: data.follow, view: '斜め後ろから' };
+const followed = data.follow ?? [...(isShot ? new Set([shooter, ...throwers]) : throwers)];
+const state = { t: 0, playing: true, speed: isShot && !goesOn ? 0.25 : 0.5, follow: data.wide ? undefined : data.follow?.[0], view: '斜め後ろから' };
 let cam;
 const look = (name) => { state.view = name; cam = structuredClone(VIEWS[name]); };
-look(passes.length ? 'パスから広く' : cut ? 'フェイントを後ろから' : state.view);
+look(data.wide ? '全員を後ろから' : passes.length ? 'パスから広く' : cut ? 'フェイントを後ろから' : state.view);
 // 並びの図の中では、次の動きに替わっても、カメラと速さを引き継ぐ。入れ物は viewer/formation.html が渡す。
 const kept = window.frameElement?.kept;
 if (kept?.cam) {
@@ -138,7 +147,12 @@ const speed = choice($('items'), '速さ');
 const pace = (s) => (s === 1 ? '等速' : `${s} 倍`);
 const speeds = [1, 0.5, 0.25, 0.1].map((s) => [button(speed.panel, pace(s), () => { state.speed = s; }), s]);
 const view = choice($('items'), '見る向き');
-const views = Object.keys(VIEWS).map((v) => [button(view.panel, v, () => look(v)), v]);
+// 全員が入る見え方のほかは近くから見るので、追わないと、見たい人が画面の外へ出る。
+const turnTo = (v) => {
+  if (data.wide) state.follow = v === '全員を後ろから' ? undefined : data.follow[0];
+  look(v);
+};
+const views = Object.keys(VIEWS).map((v) => [button(view.panel, v, () => turnTo(v)), v]);
 // 何度もパスを回すなら、受けると放すだけを並べる。
 const main = data.marks.filter(([name]) => releases.length < 3 || /\.(at|release)$/.test(name));
 const marks = main.map(([name, t]) => [button(clock.panel, `${label([name, t])} ${t.toFixed(2)}`, () => pause(t)), t]);
@@ -187,7 +201,7 @@ canvas.addEventListener('wheel', (e) => { e.preventDefault(); zoom(Math.exp(e.de
 
 // #t=2.51&view=真上から で、その瞬間を開く。follow=black:1 なら、その人を追う。
 const open = new URLSearchParams(decodeURIComponent(location.hash.slice(1)));
-if (VIEWS[open.get('view')]) look(open.get('view'));
+if (VIEWS[open.get('view')]) turnTo(open.get('view'));
 if (open.has('t')) pause(+open.get('t'));
 if (followed.includes(open.get('follow'))) follow.find(([, who]) => who === open.get('follow'))[0].click();
 

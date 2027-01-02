@@ -82,10 +82,10 @@ pub(super) fn airborne(b: &Body, h: f64) -> f64 {
     (b.vz + (b.vz * b.vz + 2.0 * G * drop).sqrt()) / G
 }
 
-impl Runner<'_> {
+impl Runner {
     /// いま着いた足で踏み切るなら、その歩をする。踏み切る前の 1 歩なら、腰を沈めておく。
     pub(super) fn takes_off(&mut self, side: usize) -> bool {
-        let Some(shot) = self.script.shot.filter(|s| s.at <= self.t) else {
+        let Some(shot) = self.shot.filter(|s| s.at <= self.t) else {
             return false;
         };
         if length(self.wish) < 0.1 {
@@ -110,7 +110,7 @@ impl Runner<'_> {
 
     /// この足で踏み切れなければ、いったんやめて、走る 1 歩に戻る。
     fn leap(&mut self, side: usize, throw: Throw) -> bool {
-        let h = self.script.height;
+        let h = self.height;
         let price = |c: Choice| {
             let leg = self.leg_at(side, c);
             let up = self.spring_up(side, leg, TICK);
@@ -184,13 +184,13 @@ impl Runner<'_> {
 
     fn sprung(&self, side: usize, leg: &Leg) -> (Roll, Spring) {
         let roll = self.roll(side, leg.spot, leg.deg, jump::PLANT_TO_TAKEOFF);
-        let spring = Spring::new(&self.body, roll.spot(leg, 0.0), self.script.height);
+        let spring = Spring::new(&self.body, roll.spot(leg, 0.0), self.height);
         (roll, spring)
     }
 
     /// この足で、`tick` 秒ずつ踏み切ってみる。
     fn spring_up(&self, side: usize, leg: Leg, tick: f64) -> Takeoff {
-        let h = self.script.height;
+        let h = self.height;
         let (roll, spring) = self.sprung(side, &leg);
         let mut b = self.body;
         let mut t = 0.0;

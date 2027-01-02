@@ -1,6 +1,6 @@
 //! 足から体を出す試し（src/footing.rs）。
 
-use handball4agents::footing::{Contact, Script, Shot, Walk, Wish, walk};
+use handball4agents::footing::{Contact, Eyes, Guard, Mover, Script, Shot, Walk, Wish, walk};
 use handball4agents::pose::Joints;
 
 const HEIGHT: f64 = 1.85;
@@ -11,20 +11,24 @@ fn walked(wishes: &[(f64, f64, f64)], duration: f64) -> Walk {
 
 /// `watch` を向いたまま動く。
 fn watching(watch: Option<[f64; 2]>, wishes: &[(f64, f64, f64)], duration: f64) -> Walk {
+    walk(&script(watch, wishes, duration))
+}
+
+fn script(watch: Option<[f64; 2]>, wishes: &[(f64, f64, f64)], duration: f64) -> Script {
     let wish = |&(at, speed, deg)| Wish {
         at,
         speed,
         deg,
         watch,
     };
-    walk(&Script {
+    Script {
         height: HEIGHT,
         start: [6.0, 12.0],
         facing: 0.0,
         wishes: wishes.iter().map(wish).collect(),
         shot: None,
         duration,
-    })
+    }
 }
 
 fn speed(w: &Walk, t: f64) -> f64 {
@@ -642,5 +646,127 @@ fn 相手を見て立っている人は_手を下げて構える() {
         // プレーの、立って構える守りの手は、肩から腕の長さの 0.80 倍だけ下にある。走る守りは 0.56 倍。
         let down = (j.shoulder[side][2] - j.hand[side][2]) / (0.402 * HEIGHT);
         assert!((0.77..0.83).contains(&down), "腕の長さの {down} 倍");
+    }
+}
+
+/// 守る人の、後ろのゴールの中央。
+const GOAL: [f64; 2] = [40.0, 10.0];
+
+/// ゴールの口からの長さ（m）。
+fn from_goal(at: [f64; 2]) -> f64 {
+    let wide = ((at[1] - GOAL[1]).abs() - 1.5).max(0.0);
+    (GOAL[0] - at[0]).hypot(wide)
+}
+
+/// `foe` とゴールの間に立っていた守りが、付いていく。
+fn guarded(foe: &Walk) -> Walk {
+    let start = Eyes::new(GOAL).see(foe.sample(0.0).at, GOAL).place;
+    let mut guard = Guard::new(HEIGHT, start, GOAL);
+    for n in 0..(foe.duration() / Mover::STEP) as usize {
+        guard.step(foe.sample(n as f64 * Mover::STEP).at);
+    }
+    guard.finish()
+}
+
+/// 守りの前を動く攻め。
+fn attacking(wishes: &[(f64, f64, f64)], duration: f64) -> Walk {
+    walk(&Script {
+        start: [26.5, 12.0],
+        ..script(None, wishes, duration)
+    })
+}
+
+/// 横へ動く → 走り込む → 切り返す → ゴールへ向かう。
+const RUSH: [(f64, f64, f64); 4] = [
+    (0.5, 2.6, -70.0),
+    (1.4, 4.5, 40.0),
+    (2.2, 4.5, -55.0),
+    (2.8, 4.8, 12.0),
+];
+
+#[test]
+fn 動く相手に付いていく守りも_骨の長さが変わらず_床に潜らず_腰は落ちない() {
+    let around = [(0.3, 4.5, 60.0), (1.5, 4.5, -60.0), (2.6, 4.5, 160.0)];
+    for wishes in [&RUSH[..], &around] {
+        let w = guarded(&attacking(wishes, 6.0));
+        whole(&w);
+        for c in &w.contacts {
+            let long = c.up - c.down;
+            assert!(long > 0.095, "{} 秒に着いた足が {long} 秒で離れる", c.down);
+            let body = w.sample(c.down).at;
+            let off = (c.spot[0] - body[0]).hypot(c.spot[1] - body[1]);
+            assert!(off < 0.85, "{} 秒に着く足が、体から {off} m", c.down);
+        }
+    }
+}
+
+#[test]
+fn 守りは_横へ動いた相手とゴールの間へ_付いていく() {
+    for deg in [80.0, -80.0] {
+        let foe = attacking(&[(0.5, 3.5, deg), (2.5, 0.0, 0.0)], 6.5);
+        let w = guarded(&foe);
+        let from_line = |at: [f64; 2]| {
+            let foe = foe.sample(6.5).at;
+            let line = [foe[0] - GOAL[0], foe[1] - GOAL[1]];
+            let across = (at[0] - GOAL[0]) * line[1] - (at[1] - GOAL[1]) * line[0];
+            across.abs() / line[0].hypot(line[1])
+        };
+        assert!(from_line(w.sample(0.0).at) > 2.0);
+        let at = w.sample(6.5).at;
+        assert!(from_line(at) < 0.5, "{deg} 度: 線から {} m", from_line(at));
+        let out = from_goal(at);
+        assert!((8.0..9.0).contains(&out), "{deg} 度: ゴールから {out} m");
+    }
+}
+
+#[test]
+fn 攻めがゴールへ近づいても_守りは_ゴールエリアに入らず_重ならない() {
+    // 正面からと、斜めから。攻めは 6m ラインの手前で止まる。
+    for (start, deg) in [([28.5, 10.2], 0.0), ([31.0, 19.0], -45.0)] {
+        let foe = walk(&Script {
+            start,
+            ..script(None, &[(0.5, 3.5, deg), (1.6, 0.0, 0.0)], 6.0)
+        });
+        let w = guarded(&foe);
+        for t in frames(&w) {
+            let at = w.sample(t).at;
+            let out = from_goal(at);
+            assert!(out > 5.8, "{start:?}: {t} 秒で、ゴールから {out} m");
+        }
+        let (foe, at) = (foe.sample(6.0).at, w.sample(6.0).at);
+        assert!(from_goal(foe) < 8.0, "ゴールから {} m", from_goal(foe));
+        let gap = (foe[0] - at[0]).hypot(foe[1] - at[1]);
+        assert!((0.6..1.6).contains(&gap), "{start:?}: 間が {gap} m");
+        assert!(from_goal(at) < from_goal(foe) + 0.2, "相手の後ろにいる");
+    }
+}
+
+#[test]
+fn 動き出す前に気が変われば_足を上げずに立ったまま() {
+    let w = watching(Some(FOE), &[(1.0, 0.8, 90.0), (1.05, 0.0, 0.0)], 3.0);
+    assert!(w.contacts.iter().all(|c| c.up.is_infinite()));
+}
+
+#[test]
+fn 守りは_見てから遅れて動き_相手が止まれば止まって立つ() {
+    let foe = attacking(&[(1.0, 4.0, 60.0), (2.0, 0.0, 0.0)], 7.0);
+    let w = guarded(&foe);
+    assert!(speed(&w, 1.2) < 0.05, "{} m/秒", speed(&w, 1.2));
+    assert!(speed(&w, 7.0) < 0.1, "{} m/秒", speed(&w, 7.0));
+    assert!(w.sample(7.0).square);
+    let steps = w.contacts.iter().filter(|c| c.down > 6.0).count();
+    assert_eq!(steps, 0, "止まった後も足を踏み替える");
+}
+
+#[test]
+fn 回り込まれた守りは_向いたまま速すぎる後ろ走りを続けない() {
+    // 相手が守りの横を抜けて、ゴールの側へ回り込む。
+    let wishes = [(0.3, 4.8, 30.0), (1.8, 4.8, -20.0), (3.2, 4.8, -100.0)];
+    let w = guarded(&attacking(&wishes, 6.0));
+    for t in frames(&w) {
+        let s = w.sample(t);
+        let (sin, cos) = s.facing.to_radians().sin_cos();
+        let back = -(s.velocity[0] * cos + s.velocity[1] * sin);
+        assert!(back < 4.5, "{t} 秒で、後ろへ {back} m/秒");
     }
 }
