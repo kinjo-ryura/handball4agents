@@ -470,6 +470,11 @@ impl Throw {
             l.takeoff - jump::PLANT_TO_TAKEOFF
         })
     }
+
+    /// これより後に着く足を、最後の足にする。
+    fn last_step_from(&self) -> f64 {
+        self.plant() - 0.6 * QUICK
+    }
 }
 
 impl Shot {
@@ -1301,6 +1306,18 @@ impl Dots {
                 })
                 .to_vec()
         });
+        let mut shots = self.throws_ahead(who).zip(tempos);
+        let mut shot = shots.next();
+        let mut blocks = self.blocks_by(who).filter(|raise| *raise > shown);
+        let mut block = blocks.next();
+        // 宙にある足の着く所まで決めた後で、打つことや止めに跳ぶことになったら、その足は、踏み切るために着く。
+        let plants = [
+            shot.map(|(s, _)| s.last_step_from()),
+            block.map(|raise| raise - GATHER),
+        ];
+        for from in plants.into_iter().flatten() {
+            done.retain(|c| c.down <= shown.max(from));
+        }
         let pace = |t: f64| length(path.velocity(t));
         // t に着いた足の、次の足が着くまで。横へは速さによらず細かく踏み、後ろへはその間を取る。
         let long = |t: f64, shoots: bool| {
@@ -1321,10 +1338,6 @@ impl Dots {
         let mut next = next.max(shown + IN_AIR);
         let mut saves = self.saves_by(who).filter(|(start, _)| *start > shown);
         let mut save = saves.next();
-        let mut blocks = self.blocks_by(who).filter(|raise| *raise > shown);
-        let mut block = blocks.next();
-        let mut shots = self.throws_ahead(who).zip(tempos);
-        let mut shot = shots.next();
         while next < end && (to_end || shot.is_some()) {
             let last = done[done.len() - 1];
             let standing = [Side::Left, Side::Right].map(|side| {
@@ -1336,7 +1349,7 @@ impl Dots {
             let aloft = [0, 1].into_iter().filter(|foot| up(foot) < f64::MAX);
             let aloft = aloft.min_by(|a, b| up(a).total_cmp(&up(b)));
             if let Some((s, _)) = shot
-                && next > s.plant() - 0.6 * QUICK
+                && next > s.last_step_from()
             {
                 shot = shots.next();
                 let plant = s.plant();

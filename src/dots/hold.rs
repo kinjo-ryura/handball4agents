@@ -1,6 +1,7 @@
 //! 守りが、打つ人をつかんで止める。手が届いてから、笛が鳴るまで。その後は restart.rs が続ける。
 //! 秒数と長さの出どころは docs/formation.md。
 
+use super::attack::Shoots;
 use super::loose::CLEAR;
 use super::place::{Point, ahead, out};
 use crate::court::GOAL_AREA;
@@ -21,13 +22,13 @@ pub struct Hold {
     t: f64,
     /// つかんだときの、2 人の勢い。
     v: Point,
-    /// していた動きと、必ず打つか。フリースローの後に、もう一度する。
-    pub again: Option<(moves::CastMove, bool)>,
+    /// していた動きと、打つか出すか。フリースローの後に、もう一度する。
+    pub again: Option<(moves::CastMove, Shoots)>,
 }
 
 impl Hold {
     /// 同じ重さの 2 人がつながるので、勢いは 2 人の平均になる。
-    pub fn new(by: usize, [on, foe]: [Point; 2], again: Option<(moves::CastMove, bool)>) -> Self {
+    pub fn new(by: usize, [on, foe]: [Point; 2], again: Option<(moves::CastMove, Shoots)>) -> Self {
         Hold {
             by,
             t: 0.0,

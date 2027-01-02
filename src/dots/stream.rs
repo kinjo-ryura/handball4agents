@@ -1,5 +1,6 @@
 //! 続けて見せるために、動きを少しずつ進める。
 
+use super::attack::Shoots;
 use super::passive::Passive;
 use super::{Aloft, Ball, EVERY, Floor, Moment, TICK};
 use crate::scene::Team;
@@ -20,6 +21,8 @@ pub struct Now {
     pub shooting: bool,
     /// パッシブプレーの予告合図が出ていれば、あと何本のパスを通せるか。
     pub passes_left: Option<u8>,
+    /// パッシブプレーの予告合図の後で、どの動きを頼んでも、打つ前に笛が鳴るか。
+    pub spent: bool,
 }
 
 impl Floor {
@@ -32,11 +35,11 @@ impl Floor {
         self.clock
     }
 
-    /// 1 コマ進める。つかまれても、同じ動きをくり返さない。
+    /// 1 コマ進める。つかまれても、打たせるまで続ける動きのほかは、くり返さない。
     pub(crate) fn tick(&mut self) {
         self.advance(TICK);
         if let Some(hold) = self.attack.as_mut().and_then(|a| a.hold.as_mut()) {
-            hold.again = None;
+            hold.again.take_if(|(_, shoots)| *shoots != Shoots::Never);
         }
     }
 

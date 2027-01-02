@@ -47,6 +47,10 @@ fn must_shoot(name: &str) -> Order {
     order(json!({"do": "move", "name": name, "by": "white", "must_shoot": true}))
 }
 
+fn no_shot(name: &str) -> Order {
+    order(json!({"do": "move", "name": name, "by": "white", "no_shot": true}))
+}
+
 /// 体の部分と、1 秒で動ける長さ（m）。
 fn parts(j: &Joints) -> [(&'static str, [f64; 3], f64); 7] {
     [
@@ -441,6 +445,149 @@ fn a_must_shoot_move_is_quick_from_anywhere() {
     }
 }
 
+/// 打たせないと頼めば、つかまれても、予告合図が出ても、同じ動きをくり返し、パッシブプレーを取られるまで誰も打たない。
+#[test]
+fn a_move_without_a_shot_goes_on_until_the_whistle() {
+    let mut fouls = 0;
+    for wall in ["6-0", "5-1", "4-2", "3-2-1", "3-3"] {
+        for name in MOVES {
+            let what = format!("{wall}・{name}");
+            let mut stream = stream();
+            let first = [defend(wall), no_shot(name)];
+            let mut seen = Seen::default();
+            seen.add(stream.more(&first, PART).unwrap());
+            // 細切れに頼むと遅いので、つなぎ目を見るのは 1 つの守りだけにする。
+            let long = if wall == "6-0" { PART } else { 1.0 };
+            while seen.shown.last().unwrap().attacker == Team::White {
+                assert!(seen.shown.len() < 60 * RATE as usize, "{what}: 終わらない");
+                seen.add(stream.more(&[], long).unwrap());
+            }
+            unbroken(&seen.frames);
+            let shots = |now: &Now| now.aiming.is_some() || now.shooting;
+            assert!(!seen.shown.iter().any(shots), "{what}: 打つ");
+            let from = seen.shown.iter().position(|now| now.playing).unwrap();
+            let white = seen
+                .shown
+                .iter()
+                .rposition(|now| now.attacker == Team::White);
+            let all = &seen.shown[from..white.unwrap()];
+            assert!(all.iter().all(|now| now.playing), "{what}: 途中で終わる");
+            let runs = all.chunk_by(|a, b| a.committed == b.committed);
+            let runs = runs.filter(|run| run[0].committed).count();
+            assert!(runs >= 2, "{what}: 走り込むのが {runs} 回");
+            let signs = same_signs(&seen.calls).filter_map(|same| Some(same[0]?.signal.shows));
+            let signs: Vec<Sign> = signs.collect();
+            assert_eq!(signs.last(), Some(&Sign::PassivePlay), "{what}");
+            fouls += signs.len() - 1;
+        }
+    }
+    assert!(fouls > 0);
+}
+
+/// 打たせないと頼んだ動きの、どこで「必ず打つ」を頼んでも、見えているコマから飛ばずに打つ。
+/// 打つ前にパスが尽きるときは、`Now::spent` が付いていて、打つときは、踏み切るまで付かない。
+#[test]
+fn a_shot_can_be_asked_at_any_moment() {
+    let mut caught = 0;
+    for name in MOVES {
+        let mut stream = stream();
+        let mut seen = Seen::default();
+        seen.add(stream.more(&[no_shot(name)], 1.0).unwrap());
+        let mut turn = 0;
+        while seen.shown.last().unwrap().attacker == Team::White {
+            seen.add(stream.more(&[], 2.0 / RATE).unwrap());
+            let pressed = seen.frames.len() - 5;
+            let now = seen.shown[pressed];
+            turn += 1;
+            // 走り込んでいる間は、足の着く間際まで細かく見る。
+            if !now.playing || now.attacker != Team::White || !now.committed && turn % 4 > 0 {
+                continue;
+            }
+            let what = format!("{name}・{pressed}");
+            let mut stream = stream.clone();
+            stream.back(pressed as u64);
+            let part = stream.more(&[must_shoot("すぐ打つ")], 5.0);
+            let part = part.unwrap_or_else(|e| panic!("{what}: {e}"));
+            let shot = part.shown.iter().position(|now| now.shooting);
+            assert_eq!(shot.is_none(), now.spent, "{what}");
+            let spent = part.shown.iter().take(shot.unwrap_or(0));
+            assert!(!spent.into_iter().any(|now| now.spent), "{what}");
+            // 受けてから踏み切るまでは 0.6 秒。
+            caught += usize::from(shot.is_some_and(|shot| shot < 15));
+            let before = &seen.frames[pressed - 1..pressed];
+            unbroken(&[before, &part.frames[..]].concat());
+        }
+        assert!(seen.shown.iter().any(|now| now.spent), "{name}");
+    }
+    assert!(caught > 10, "{caught}");
+}
+
+/// 足を下ろしかけていた守りも、「必ず打つ」を頼まれて打つ人を、止めに跳べる。
+#[test]
+fn a_defender_in_mid_step_can_jump_to_block() {
+    let mut stream = stream();
+    let mut seen = Seen::default();
+    seen.add(stream.more(&[defend("5-1")], 1.7).unwrap());
+    seen.add(stream.more(&[no_shot("スクリーン")], 1.0).unwrap());
+    let mut asked = 0;
+    while seen.shown.last().unwrap().attacker == Team::White {
+        seen.add(stream.more(&[], 1.0 / RATE).unwrap());
+        let pressed = seen.frames.len() - 5;
+        if seen.shown[pressed].passes_left.is_none() {
+            continue;
+        }
+        asked += 1;
+        let mut stream = stream.clone();
+        stream.back(pressed as u64);
+        let part = stream.more(&[must_shoot("すぐ打つ")], 2.0);
+        let part = part.unwrap_or_else(|e| panic!("{pressed}: {e}"));
+        let before = &seen.frames[pressed - 1..pressed];
+        unbroken(&[before, &part.frames[..]].concat());
+    }
+    assert!(asked > 50, "{asked}");
+}
+
+/// 打たせないと頼んだ動きでは、「ポストへ」を選んでから取り消しても、打たない。
+#[test]
+fn a_feed_taken_back_is_not_a_shot() {
+    let mut taken_back = 0;
+    for name in MOVES {
+        let mut stream = stream();
+        let mut seen = Seen::default();
+        seen.add(stream.more(&[no_shot(name)], 1.0).unwrap());
+        while seen.shown.len() < 12 * RATE as usize {
+            seen.add(stream.more(&[], 2.0 / RATE).unwrap());
+            let pressed = seen.frames.len() - 5;
+            if !seen.shown[pressed].committed {
+                continue;
+            }
+            let mut stream = stream.clone();
+            stream.back(pressed as u64);
+            let feed = order(json!({"do": "feed", "to": "PV"}));
+            let Ok(part) = stream.more(&[feed], 2.0 / RATE) else {
+                continue;
+            };
+            let holds = |now: &Now| now.committed && !now.shooting;
+            if !part.shown.iter().all(holds) {
+                continue;
+            }
+            taken_back += 1;
+            stream.back(pressed as u64 + 1);
+            let aim = order(json!({"do": "aim", "to": "near_high"}));
+            let part = stream.more(&[aim], 2.0).unwrap();
+            let shot = part.shown.iter().position(|now| now.shooting);
+            assert_eq!(shot, None, "{name}・{pressed}");
+        }
+    }
+    assert!(taken_back > 10, "{taken_back}");
+}
+
+#[test]
+fn a_move_cannot_both_shoot_and_not() {
+    let both = json!({"do": "move", "name": MOVES[2], "must_shoot": true, "no_shot": true});
+    assert!(stream().more(&[order(both)], PART).is_err());
+}
+
 /// 何も頼まずに戻しただけなら、同じ動きが続く。
 #[test]
 fn going_back_alone_changes_nothing() {
@@ -535,6 +682,12 @@ fn every_button_ends_in_a_shot() {
     }
 }
 
+/// 同じことを示している間ごとに分ける。
+fn same_signs(calls: &[Option<Call>]) -> impl Iterator<Item = &[Option<Call>]> {
+    let shows = |call: &Option<Call>| call.map(|c| c.signal.shows);
+    calls.chunk_by(move |a, b| shows(a) == shows(b))
+}
+
 /// 古いページにも渡す、反則の笛を吹いている審判。
 fn fouls_called(part: &Part) -> Vec<Option<usize>> {
     // 1 人に 15 の関節が 2 人分と、笛。
@@ -565,8 +718,7 @@ fn a_goal_is_called_without_calling_a_foul() {
     }
     // 同じことを示している間の、審判と秒数と、笛の鳴った回数。
     let mut all: Vec<(Sign, usize, f64, usize)> = vec![];
-    let shows = |call: &Option<Call>| call.map(|c| c.signal.shows);
-    for same in calls.chunk_by(|a, b| shows(a) == shows(b)) {
+    for same in same_signs(&calls) {
         if let Some(Call { signal, since, .. }) = same[0] {
             // 起きてからの秒で、示し始める。
             let late = since - signal.shows.span()[0];
