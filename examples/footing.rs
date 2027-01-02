@@ -3,12 +3,15 @@
 //! `compare` を付けると、同じ足の着き方を今のプレーの再生に渡した人を、横に並べる。
 //! その後ろに「秒,速さ,向き」を並べると、決まった動きの代わりに、それをする（例: `numbers 0.5,1.3,0 3,0,0`）。
 //! `jump` は、走って跳んで打って降りる人を、今のプレーの再生と並べる。`speeds` は、助走の速さを変えた 3 人を並べる。
+//! `guard` は、相手を向いたまま動く守りを、今のプレーが点の動きから足を決めた人と並べる。
 //! `jumps` は、助走の速さごとの、跳んだ高さなどの数字を出す。どれも、後ろに助走の速さを並べられる（例: `jump 3.5`）。
 
 use handball4agents::footing::{Script, Shot, Walk, Wish, walk};
 use handball4agents::gait;
 use handball4agents::play;
 use handball4agents::pose::Motion;
+use handball4agents::scene::Person;
+use handball4agents::steps;
 use handball4agents::viewer::{Alone, FRAMES_PER_SECOND, alone_html};
 
 /// 並べる人を横へ離す幅（m）。
@@ -86,6 +89,11 @@ fn as_play(walked: &Walk, count: usize) -> Vec<Alone> {
     let parsed = play::parse(&text.to_string()).expect("足の着き方がプレーとして読める");
     let motion = Motion::new(&parsed);
     let who = *parsed.people.keys().next().expect("1 人いる");
+    replayed(&motion, who, count)
+}
+
+/// プレーの再生から取り出した 1 人と、ボール。
+fn replayed(motion: &Motion, who: Person, count: usize) -> Vec<Alone> {
     (0..=count)
         .map(|n| {
             let mut frame = motion.at(n as f64 / FRAMES_PER_SECOND);
@@ -114,6 +122,7 @@ fn shoots(speed: f64, lane: f64) -> Walk {
             at: 0.3,
             speed,
             deg: 0.0,
+            watch: None,
         };
         let shot = Shot {
             at: 2.6,
@@ -165,7 +174,7 @@ fn jump_page(speed: f64) -> String {
         ("降りる", s.landing),
     ];
     let marks = marks.map(|(name, at)| (name, at - s.plant + SHOWN[0]));
-    alone_html(JUMP_TITLE, &marks, &people)
+    alone_html(JUMP_TITLE, &marks, &people, &[])
 }
 
 /// 助走の速さだけを変えた人を並べるページ。
@@ -186,7 +195,7 @@ fn speeds_page(speeds: &[f64]) -> String {
     // ページは最初の人を追うので、真ん中の人を先にする。
     let middle = people.len() / 2;
     people.swap(0, middle);
-    alone_html(JUMP_TITLE, &[("踏み切る足が着く", SHOWN[0])], &people)
+    alone_html(JUMP_TITLE, &[("踏み切る足が着く", SHOWN[0])], &people, &[])
 }
 
 /// 助走の速さごとの、跳び方の数字。
@@ -209,6 +218,85 @@ fn jump_numbers(speeds: &[f64]) {
     }
 }
 
+/// 守る人が立つ所と、ボールを持って立っている相手の所。守るゴールは、40 m の側。
+const GUARD: [f64; 2] = [32.5, 10.0];
+const FOE: [f64; 2] = [27.5, 10.0];
+
+/// 守る人の動き。相手を向いたまま、ゴールから見て右へ寄り、下がり、詰めて止まる。最後は、間に合わない速さで左へ。
+fn guarding() -> Vec<(&'static str, Wish)> {
+    [
+        ("構える", 0.0, 0.0, 0.0),
+        ("横へ寄る", 0.8, 2.5, 90.0),
+        ("後ろへ下がる", 2.2, 2.5, 0.0),
+        ("前へ詰める", 3.4, 3.0, 180.0),
+        ("止まる", 4.6, 0.0, 0.0),
+        ("間に合わないので走る", 6.2, 4.5, -90.0),
+        ("また相手を向く", 7.9, 0.0, 0.0),
+    ]
+    .map(|(name, at, speed, deg)| {
+        let watch = Some(FOE);
+        let wish = Wish {
+            at,
+            speed,
+            deg,
+            watch,
+        };
+        (name, wish)
+    })
+    .into()
+}
+
+fn guards() -> Walk {
+    walk(&Script {
+        height: HEIGHT,
+        start: GUARD,
+        facing: 180.0,
+        wishes: guarding().into_iter().map(|(_, w)| w).collect(),
+        shot: None,
+        duration: 9.9,
+    })
+}
+
+/// 同じ道筋を `aside` だけ横へずらし、点の動きとして渡して、今のプレーが足と体を決めた守りと、その相手。
+fn as_dots(walked: &Walk, aside: f64, count: usize) -> [Vec<Alone>; 2] {
+    const EVERY: f64 = 0.04;
+    let points = (walked.duration() / EVERY) as usize;
+    let moved = |[x, y]: [f64; 2]| [x, y + aside];
+    let here: Vec<_> = (0..=points)
+        .map(|n| moved(walked.sample(n as f64 * EVERY).at))
+        .collect();
+    let [guard, foe] = ["black:4", "white:4"];
+    let dots = serde_json::json!({
+        "title": "", "every": EVERY, "attack": "white", "goal": [40.0, 10.0], "holder": foe,
+        "people": { foe: (vec![moved(FOE); points + 1]), guard: here },
+        "passes": [],
+    });
+    let dots = steps::parse(&dots.to_string()).expect("点の動きとして読める");
+    let parsed = play::parse(&dots.play().to_string()).expect("プレーとして読める");
+    let motion = Motion::new(&parsed);
+    [guard, foe].map(|who| replayed(&motion, who.parse().expect("人の名前"), count))
+}
+
+/// 相手を向いたまま動く守りを、今のプレーが足を決めた守りと並べるページ。
+fn guard_page() -> String {
+    const APART: f64 = 3.0;
+    let w = guards();
+    let count = (w.duration() * FRAMES_PER_SECOND) as usize - 5;
+    let [_, foe] = as_dots(&w, 0.0, count);
+    let [mut guard, other] = as_dots(&w, APART, count);
+    // ボールは、相手と一緒に描く。
+    for frame in &mut guard {
+        frame.ball = None;
+    }
+    let people = [
+        ("新しい作り方", as_walked(&w, count)),
+        ("今の作り方", guard),
+    ];
+    let foes = [("相手", foe), ("相手", other)];
+    let marks: Vec<_> = guarding().iter().map(|(n, w)| (*n, w.at)).collect();
+    alone_html("相手を向いたまま動く守り", &marks, &people, &foes)
+}
+
 /// 見せる動き。
 fn story() -> Vec<(String, Wish)> {
     [
@@ -221,21 +309,43 @@ fn story() -> Vec<(String, Wish)> {
         ("歩く", 11.6, 1.3, 120.0),
         ("歩きから走る", 14.2, 4.5, 120.0),
     ]
-    .map(|(name, at, speed, deg)| (name.to_owned(), Wish { at, speed, deg }))
+    .map(|(name, at, speed, deg)| {
+        (
+            name.to_owned(),
+            Wish {
+                at,
+                speed,
+                deg,
+                watch: None,
+            },
+        )
+    })
     .into()
 }
 
 /// 「秒,速さ,向き」から、したいこと 1 つ。
 fn named(text: &str) -> (String, Wish) {
     let n: Vec<f64> = text.split(',').filter_map(|n| n.parse().ok()).collect();
-    let [at, speed, deg] = n[..] else {
-        panic!("{text}: 「秒,速さ,向き」で書く");
+    let (at, speed, deg, watch) = match n[..] {
+        [at, speed, deg] => (at, speed, deg, None),
+        [at, speed, deg, x, y] => (at, speed, deg, Some([x, y])),
+        _ => panic!("{text}: 「秒,速さ,向き」か「秒,速さ,向き,相手の x,相手の y」で書く"),
     };
-    (format!("{at} 秒"), Wish { at, speed, deg })
+    let wish = Wish {
+        at,
+        speed,
+        deg,
+        watch,
+    };
+    (format!("{at} 秒"), wish)
 }
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();
+    if mode == "guard" {
+        println!("{}", guard_page());
+        return;
+    }
     if let "jump" | "speeds" | "jumps" = mode.as_str() {
         let given = std::env::args().skip(2);
         let given: Vec<f64> = given.filter_map(|n| n.parse().ok()).collect();
@@ -292,5 +402,5 @@ fn main() {
     if mode == "compare" {
         people.push(("今の作り方", as_play(&walked, count)));
     }
-    println!("{}", alone_html(title, &marks, &people));
+    println!("{}", alone_html(title, &marks, &people, &[]));
 }

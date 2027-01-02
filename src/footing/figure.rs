@@ -9,10 +9,10 @@ use super::{
 use crate::gait;
 use crate::play::{FOOT_LENGTH, GRAVITY as G};
 use crate::pose::going::{CHEST_TWIST, HIPS_TWIST, RUNNING, WALKING};
-use crate::pose::waiting::HANGING;
+use crate::pose::waiting::{GUARDING, HANGING};
 use crate::pose::{
     Ball, FOREARM, HALF_SHOULDERS, HEAD, Joints, SHANK, THIGH, TOE_TO_ANKLE, TRUNK, UPPER_ARM,
-    ankle_from, bent, fast, leg_shape,
+    ankle_from, backward, bent, fast, leg_shape, shares, side_lift,
 };
 use crate::running;
 
@@ -32,24 +32,47 @@ const TOE_FIRST: f64 = 25.0;
 const HEEL_DOWN: f64 = 0.09;
 /// 跳んで打つ脚が、床を離れてから連動の形になるまでと、着く所へ寄り始めてから着くまでの短い限り（秒）。
 const LEAPT: f64 = 0.2;
+/// 横へ動く足の、着く時のつま先の下がりと、宙で足首をいちばん高く上げた時の下がり（度）。
+const SIDE_TOE: [f64; 2] = [10.0, 17.0];
 /// 1 歩の間、足が着いている長さの限り（秒）。これより長く着いている足は、その間は平らに立っている。
 const LONGEST_STEP: f64 = 0.7;
 
-/// 腕を走る形に上げている度合い（0〜1）と、床から受けている加速をならしたもの（m/秒²）を、`EVERY` ごとに。
-fn arms(samples: &[Sample]) -> Vec<(f64, Point2)> {
+/// 腕と構えの、ならした移り変わり。
+#[derive(Clone, Copy)]
+pub(super) struct Ease {
+    /// 腕を走る形に上げている度合い（0〜1）。
+    busy: f64,
+    /// 相手を向いて構えている度合い（0〜1）。
+    guard: f64,
+    /// 床から受けている加速（m/秒²）。
+    drag: Point2,
+}
+
+/// 腕と構えを、`EVERY` ごとに。
+fn eased(samples: &[Sample]) -> Vec<Ease> {
     let (mut busy, mut drag) = ((0.0, 0.0), [(0.0, 0.0); 2]);
+    let mut guard = samples
+        .first()
+        .map_or((0.0, 0.0), |s| (f64::from(s.square), 0.0));
     let step = (EVERY / DT).round() as usize;
     samples
         .iter()
         .step_by(step)
         .map(|s| {
-            // 腕は、速いときだけでなく、強く押すときも上げる。
-            let want = fast(flat(s.velocity, 0.0)).max(smooth(length(s.tilt) / 0.4));
+            // 腕は、速いときだけでなく、強く押すときも上げる。構えて前へ倒している分は、押しているのではない。
+            let ready = if s.square { GUARDING.lean.tan() } else { 0.0 };
+            let pushing = length(sub(s.tilt, scale(heading(s.facing), ready)));
+            let want = fast(flat(s.velocity, 0.0)).max(smooth(pushing / 0.4));
             follow(&mut busy.0, &mut busy.1, want, ARMS, EVERY);
             for (arm, gained) in drag.iter_mut().zip(s.gained) {
                 follow(&mut arm.0, &mut arm.1, gained, ARMS, EVERY);
             }
-            (busy.0, drag.map(|arm| arm.0))
+            follow(&mut guard.0, &mut guard.1, f64::from(s.square), ARMS, EVERY);
+            Ease {
+                busy: busy.0,
+                guard: guard.0,
+                drag: drag.map(|arm| arm.0),
+            }
         })
         .collect()
 }
@@ -75,7 +98,7 @@ impl Walk {
         let throw = throw.map(|s| s.catching(&contacts));
         let mut walk = Walk {
             height,
-            arms: arms(&samples),
+            eased: eased(&samples),
             thrown: None,
             ball: None,
             samples,
@@ -109,6 +132,19 @@ impl Walk {
         hip_joint(seat, s.height, s.pelvis, side, self.height)
     }
 
+    fn ease(&self, t: f64) -> Ease {
+        let n = (t / EVERY).round().max(0.0) as usize;
+        self.eased[n.min(self.eased.len() - 1)]
+    }
+
+    /// 腰の向きから見て、前・後ろ・横へ動いている割合（足して 1）。相手を向いていなければ、いつも前。
+    fn ways(&self, t: f64) -> [f64; 3] {
+        let (s, guard) = (self.sample(t), self.ease(t).guard);
+        let along = dot(unit(s.velocity), heading(s.pelvis));
+        let [ahead, back, aside] = shares(length(s.velocity), along).map(|way| way * guard);
+        [ahead + 1.0 - guard, back, aside]
+    }
+
     /// 踏み切る足の接地と、次に降りた足の接地。
     pub fn leap(&self) -> Option<[Contact; 2]> {
         let takeoff = self.throw?.takeoff;
@@ -134,7 +170,8 @@ impl Walk {
         } else if c.dropped {
             -TOE_FIRST
         } else {
-            (60.0 * ahead(c.down)).clamp(-20.0, 20.0)
+            let [_, _, aside] = self.ways(c.down);
+            (60.0 * ahead(c.down)).clamp(-20.0, 20.0) - SIDE_TOE[0] * aside
         };
         let leave = if c.up.is_finite() {
             (100.0 * ahead(c.up)).clamp(-TIPTOE, 0.0)
@@ -209,6 +246,7 @@ impl Walk {
             let speed = length(body.velocity).max(running::SLOWEST);
             let [thigh, knee, sole] = running::swing(speed, s);
             let run = (leg_shape(thigh, knee), sole);
+            let run = self.swung(run, speed, s, t);
             let (leg, sole) = leapt.map_or(run, |s| s.leg(side, t, run));
             let [ahead, out, up] = scale3(leg, h);
             let way = add(
@@ -269,6 +307,25 @@ impl Walk {
         (ankle, pitch, from.deg + wrap(end - from.deg) * turned)
     }
 
+    /// 相手を向いたまま動く人の、宙の脚（股関節から足首まで）と足の裏の角度。`run` は、前へ走る脚。
+    /// 後ろへは前へ走る脚を逆に回し、横へは床の近くを運ぶ。
+    fn swung(&self, run: (Point3, f64), speed: f64, s: f64, t: f64) -> (Point3, f64) {
+        let [ahead, back, aside] = self.ways(t);
+        if ahead >= 1.0 {
+            return run;
+        }
+        let high = (std::f64::consts::PI * s).sin();
+        let low = [0.0, 0.0, side_lift(s) - STRAIGHTEST * (THIGH + SHANK)];
+        let ways = [
+            (ahead, run),
+            (back, backward(speed, s)),
+            (aside, (low, -SIDE_TOE[1] * high)),
+        ];
+        ways.into_iter().fold(([0.0; 3], 0.0), |sum, (on, way)| {
+            (add3(sum.0, scale3(way.0, on)), sum.1 + on * way.1)
+        })
+    }
+
     /// 投げる人のボール。パスが放されるまでと、投げない人には無い。
     pub fn ball(&self, t: f64) -> Option<Point3> {
         let (ball, throw) = (self.ball.as_ref()?, self.throw?);
@@ -298,8 +355,7 @@ impl Walk {
             let [l, r] = [0, 1].map(|side| knee(side, self.hip(&now, side)));
             dot(sub([r[0], r[1]], [l[0], l[1]]), ahead)
         };
-        let n = ((t / EVERY).round() as usize).min(self.arms.len() - 1);
-        let (busy, drag) = self.arms[n];
+        let Ease { busy, guard, drag } = self.ease(t);
         let stride = STRIDES[0] + (STRIDES[1] - STRIDES[0]) * busy;
         let phase = 1.5 * (apart / stride / 1.5).tanh() * (1.0 - throwing);
         let pelvis = now.pelvis + HIPS_TWIST * phase * busy;
@@ -321,6 +377,8 @@ impl Walk {
             [0, 1].map(|side| add3(neck, scale3(across, outward(side) * HALF_SHOULDERS * h)));
         let moving = gait::moving(length(now.velocity));
         let hang = lerp3(lerp3(HANGING, WALKING[0], moving), RUNNING[0], busy);
+        let guarding = lerp3(GUARDING.hands[0], GUARDING.hands[1], busy);
+        let hang = lerp3(hang, guarding, guard);
         let swing = lerp3(scale3(WALKING[1], moving), RUNNING[1], busy);
         let (fore, side_way) = (heading(chest), left_of(chest));
         let hand = [0, 1].map(|side| {

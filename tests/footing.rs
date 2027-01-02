@@ -6,14 +6,22 @@ use handball4agents::pose::Joints;
 const HEIGHT: f64 = 1.85;
 
 fn walked(wishes: &[(f64, f64, f64)], duration: f64) -> Walk {
+    watching(None, wishes, duration)
+}
+
+/// `watch` を向いたまま動く。
+fn watching(watch: Option<[f64; 2]>, wishes: &[(f64, f64, f64)], duration: f64) -> Walk {
+    let wish = |&(at, speed, deg)| Wish {
+        at,
+        speed,
+        deg,
+        watch,
+    };
     walk(&Script {
         height: HEIGHT,
         start: [6.0, 12.0],
         facing: 0.0,
-        wishes: wishes
-            .iter()
-            .map(|&(at, speed, deg)| Wish { at, speed, deg })
-            .collect(),
+        wishes: wishes.iter().map(wish).collect(),
         shot: None,
         duration,
     })
@@ -88,6 +96,11 @@ fn story() -> Walk {
 /// 画面の 1 コマずつ。
 fn frames(w: &Walk) -> impl Iterator<Item = f64> {
     (0..=(w.duration() * 60.0) as usize).map(|n| n as f64 / 60.0)
+}
+
+/// 2 つの向きの間の角度（度）。
+fn turned(a: f64, b: f64) -> f64 {
+    ((b - a + 540.0).rem_euclid(360.0) - 180.0).abs()
 }
 
 fn apart(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -277,6 +290,7 @@ fn run_up(speed: f64, hand: usize) -> Script {
             at: 0.3,
             speed,
             deg: 0.0,
+            watch: None,
         }],
         shot: Some(Shot {
             at: 2.5,
@@ -365,6 +379,7 @@ fn 降りた後にしたいことがあれば_止まらずに走る() {
         at: 4.0,
         speed: 4.5,
         deg: 180.0,
+        watch: None,
     };
     let mut script = run_up(4.5, 1);
     script.wishes.push(back);
@@ -401,7 +416,7 @@ fn 跳んで打つ間も_関節は飛ばない() {
         for n in 0..(w.duration() / STEP) as usize {
             let t = n as f64 * STEP;
             let (a, b) = (w.sample(t).pelvis, w.sample(t + STEP).pelvis);
-            let v = ((b - a + 540.0).rem_euclid(360.0) - 180.0).abs() / STEP;
+            let v = turned(a, b) / STEP;
             assert!(
                 v < 1000.0,
                 "{speed} m/秒の {:.3} 秒で、腰が毎秒 {v} 度",
@@ -461,6 +476,7 @@ fn 降りた後に歩く人も_腰が落ちない() {
             at: takeoff + 0.1,
             speed: 1.3,
             deg: 0.0,
+            watch: None,
         });
         whole(&walk(&script));
     }
@@ -475,6 +491,7 @@ fn 踏み切る前に止まるか_遅すぎる人は_投げずに_ねじれず�
             at: plant - before,
             speed: 0.0,
             deg: 0.0,
+            watch: None,
         });
         let w = walk(&script);
         assert!(w.throw.is_none(), "踏み切る足が着く {before} 秒前に止まる");
@@ -491,5 +508,139 @@ fn 踏み切る前に止まるか_遅すぎる人は_投げずに_ねじれず�
         let body = w.sample(c.down).at;
         let off = (c.spot[0] - body[0]).hypot(c.spot[1] - body[1]);
         assert!(off < 0.5, "{} 秒で {off} m", c.down);
+    }
+}
+
+/// 守る人が見ている相手の所。
+const FOE: [f64; 2] = [11.0, 12.0];
+
+/// 胸の向きが、`to` への向きからずれている角度（度）。
+fn off(w: &Walk, t: f64, to: [f64; 2]) -> f64 {
+    let s = w.sample(t);
+    let deg = (to[1] - s.at[1]).atan2(to[0] - s.at[0]).to_degrees();
+    turned(s.facing, deg)
+}
+
+/// 相手を向いたまま、横へ寄る → 後ろへ下がる → 前へ詰める → 止まる → 間に合わない速さで横へ → 止まる。
+fn guarding() -> Walk {
+    let wishes = [
+        (0.5, 2.5, 90.0),
+        (1.9, 2.5, 180.0),
+        (3.1, 3.0, 0.0),
+        (4.3, 0.0, 0.0),
+        (6.0, 4.5, -90.0),
+        (7.7, 0.0, 0.0),
+    ];
+    watching(Some(FOE), &wishes, 10.5)
+}
+
+#[test]
+fn 相手を見ている人は_横へも後ろへも_向いたまま_望んだ速さで動く() {
+    for (pace, deg) in [
+        (1.5, 90.0),
+        (2.5, 90.0),
+        (2.5, -90.0),
+        (3.0, 90.0),
+        (1.5, 180.0),
+        (2.5, 180.0),
+        (2.5, 135.0),
+    ] {
+        let w = watching(Some([40.0, 12.0]), &[(0.5, pace, deg)], 4.5);
+        for t in frames(&w) {
+            let off = off(&w, t, [40.0, 12.0]);
+            assert!(off < 5.0, "{pace} m/秒で {deg} 度へ: {t} 秒で {off} 度");
+        }
+        let (a, b) = (w.sample(2.5).at, w.sample(4.5).at);
+        let gone = [(b[0] - a[0]) / 2.0, (b[1] - a[1]) / 2.0];
+        let (sin, cos) = f64::to_radians(deg).sin_cos();
+        let miss = (gone[0] - pace * cos).hypot(gone[1] - pace * sin);
+        assert!(miss < 0.35, "{pace} m/秒で {deg} 度へ: {gone:?} m/秒");
+    }
+}
+
+#[test]
+fn 横へ動く人の脚は_交わらない() {
+    let paces = [0.8, 1.5, 2.0, 2.5, 3.0].map(|pace| (pace, 90.0));
+    for (pace, deg) in paces.into_iter().chain([(2.5, -90.0), (2.5, 120.0)]) {
+        let wishes = [(0.5, pace, deg), (3.5, 0.0, 0.0)];
+        let w = watching(Some([40.0, 12.0]), &wishes, 6.0);
+        for t in frames(&w) {
+            let [left, right] = w.joints(t).ankle;
+            let (sin, cos) = w.sample(t).facing.to_radians().sin_cos();
+            let apart = (left[1] - right[1]) * cos - (left[0] - right[0]) * sin;
+            assert!(apart > 0.0, "{pace} m/秒の {t} 秒で {apart} m");
+        }
+    }
+}
+
+#[test]
+fn 横へ動く人は_後ろ側の足が体の後ろで押し_前側の足が体の前に着く() {
+    let w = watching(Some([40.0, 12.0]), &[(0.5, 2.5, 90.0)], 5.0);
+    let steps = || w.contacts.iter().filter(|c| 2.0 < c.down && c.up < 5.0);
+    assert!(steps().count() >= 6);
+    for c in steps() {
+        let [on, left] = [c.down, c.up].map(|t| c.spot[1] - w.sample(t).at[1]);
+        if c.side == 0 {
+            assert!(on > 0.3 && left > -0.2, "{} 秒: {on} → {left} m", c.down);
+        } else {
+            assert!(on < 0.2 && left < -0.3, "{} 秒: {on} → {left} m", c.down);
+        }
+    }
+}
+
+#[test]
+fn 向いたままでは間に合わない人は_向きを変えて走り_止まるとまた相手を向く() {
+    let w = guarding();
+    for n in 0..12 {
+        let t = 0.5 + 0.45 * f64::from(n);
+        assert!(off(&w, t, FOE) < 20.0, "{t} 秒で {} 度", off(&w, t, FOE));
+    }
+    let run = w.sample(7.6);
+    assert!((run.facing + 90.0).abs() < 10.0, "{} 度", run.facing);
+    assert!(speed(&w, 7.6) > 4.0, "{} m/秒", speed(&w, 7.6));
+    assert!(off(&w, 10.5, FOE) < 10.0, "{} 度", off(&w, 10.5, FOE));
+    assert!(speed(&w, 10.5) < 0.1, "{} m/秒", speed(&w, 10.5));
+}
+
+#[test]
+fn 相手を向いたまま動く人も_骨の長さが変わらず_床に潜らず_関節は飛ばない() {
+    let w = guarding();
+    whole(&w);
+    const STEP: f64 = 0.005;
+    for n in 0..(w.duration() / STEP) as usize {
+        let t = n as f64 * STEP;
+        let (a, b) = (w.joints(t), w.joints(t + STEP));
+        let all = |j: &Joints| {
+            let pairs = [j.hand, j.elbow, j.knee, j.ankle, j.toe, j.heel];
+            let pairs = pairs.into_iter().flatten();
+            pairs.chain([j.head, j.hips]).collect::<Vec<_>>()
+        };
+        for (k, (a, b)) in all(&a).into_iter().zip(all(&b)).enumerate() {
+            let v = apart(a, b) / STEP;
+            assert!(v < 18.0, "{t} 秒で、{k} が {v} m/秒");
+        }
+    }
+}
+
+#[test]
+fn 相手を見ていても_どこで止まると決めても_止まって立つ() {
+    for deg in [90.0, -90.0, 180.0, 135.0, 0.0] {
+        for late in 0..6 {
+            let at = 1.5 + 0.1 * f64::from(late);
+            let w = watching(Some(FOE), &[(0.5, 2.5, deg), (at, 0.0, 0.0)], at + 3.0);
+            let v = speed(&w, at + 3.0);
+            assert!(v < 0.1, "{deg} 度へ動いて {at} 秒で止まる: {v} m/秒");
+        }
+    }
+}
+
+#[test]
+fn 相手を見て立っている人は_手を下げて構える() {
+    let w = watching(Some(FOE), &[(0.0, 0.0, 0.0)], 4.0);
+    let j = w.joints(4.0);
+    for side in [0, 1] {
+        // プレーの、立って構える守りの手は、肩から腕の長さの 0.80 倍だけ下にある。走る守りは 0.56 倍。
+        let down = (j.shoulder[side][2] - j.hand[side][2]) / (0.402 * HEIGHT);
+        assert!((0.77..0.83).contains(&down), "腕の長さの {down} 倍");
     }
 }
