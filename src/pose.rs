@@ -347,16 +347,16 @@ pub(crate) mod signalling {
 }
 
 /// ボールが近いときの、守る人の構え。
-struct Stance {
+pub(crate) struct Stance {
     /// 構え切るボールまでの長さと、構え始める長さ（m）。
     within: [f64; 2],
     /// 走る間は、構えを解く。
     only_still: bool,
     /// 腰の高さ（身長に対する比）と、胴の前傾（ラジアン）。
     hips: f64,
-    lean: f64,
+    pub lean: f64,
     /// 立つか歩いているときと、走っているときの手。
-    hands: [Point3; 2],
+    pub hands: [Point3; 2],
     /// 守っていて、ボールがまだ遠いときの手。無ければ、下ろす。
     far: Option<Point3>,
 }
@@ -379,7 +379,7 @@ pub(crate) mod waiting {
         (0.5, [0.44, 0.07, -0.50]),
         (0.3, [0.65, -0.04, 0.10]),
     ];
-    pub(super) const GUARDING: Stance = Stance {
+    pub(crate) const GUARDING: Stance = Stance {
         within: [4.5, 6.0],
         only_still: false,
         hips: HIPS,
@@ -1112,26 +1112,39 @@ struct Stride {
 
 /// 後ろへ下がる人の膝の曲がりの、前へ進む人に対する割合。
 const BACK_KNEE: f64 = 0.8;
+
+/// 後ろへ下がる人の、宙の脚（前へ進む人の表を逆に回したもの）と、つま先の上がり（度）。つま先から着く。
+pub(crate) fn backward(speed: f64, s: f64) -> (Point3, f64) {
+    let [thigh, knee, sole] = running::swing(speed, 1.0 - s);
+    (leg_shape(thigh, BACK_KNEE * knee), 0.5 * sole.min(0.0))
+}
+
 /// 横へ動く人が、足を上げる高さ（身長に対する比。仮の値）。
 const SIDE_LIFT: f64 = 0.05;
 
-fn side_lift(s: f64) -> f64 {
+pub(crate) fn side_lift(s: f64) -> f64 {
     SIDE_LIFT * (std::f64::consts::PI * s).sin()
+}
+
+/// 前・後ろ・横へ動いている割合（足して 1）。`way` は、進む向きの、腰から見た前への成分（-1〜1）。
+pub(crate) fn shares(speed: f64, way: f64) -> [f64; 3] {
+    // ほとんど動かない人は、歩くときのようには脚を振らず、足を少し上げて置き直す。
+    let going = (speed / running::SLOWEST).min(1.0);
+    let (ahead, back) = (way.max(0.0).powi(2), way.min(0.0).powi(2));
+    let (ahead, back) = (going * ahead, going * back);
+    [ahead, back, 1.0 - ahead - back]
 }
 
 impl Stride {
     fn new(figure: &Figure, t: f64) -> Self {
         let v = figure.velocity(t);
         let way = turn_back(figure.pelvis(t), unit(v))[0];
-        // ほとんど動かない人は、歩くときのようには脚を振らず、足を少し上げて置き直す。
-        let going = (length(v) / running::SLOWEST).min(1.0);
-        let (ahead, back) = (way.max(0.0).powi(2), way.min(0.0).powi(2));
-        let (ahead, back) = (going * ahead, going * back);
+        let [ahead, back, aside] = shares(length(v), way);
         Stride {
             speed: length(v),
             ahead,
             back,
-            aside: 1.0 - ahead - back,
+            aside,
         }
     }
 
@@ -1142,10 +1155,7 @@ impl Stride {
             let [thigh, knee, _] = running::swing(self.speed, s);
             leg_shape(thigh, knee)
         };
-        let back = |s: f64| {
-            let [thigh, knee, _] = running::swing(self.speed, 1.0 - s);
-            leg_shape(thigh, BACK_KNEE * knee)
-        };
+        let back = |s: f64| backward(self.speed, s).0;
         let aside = |s: f64| [0.0, 0.0, side_lift(s)];
         let ways: [(f64, &dyn Fn(f64) -> Point3); 3] = [
             (self.ahead, &ahead),
@@ -1163,8 +1173,9 @@ impl Stride {
     /// かかとの上がり（ラジアン）。
     fn pitch(&self, s: f64) -> f64 {
         let sole = |s: f64| -running::swing(self.speed, s)[2].to_radians();
-        // 後ろと横へは、つま先から着く。
-        self.ahead * sole(s) + self.back * 0.5 * sole(1.0 - s).max(0.0) + self.aside * 0.3
+        let back = -backward(self.speed, s).1.to_radians();
+        // 横へも、つま先から着く。
+        self.ahead * sole(s) + self.back * back + self.aside * 0.3
     }
 }
 

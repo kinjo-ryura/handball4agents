@@ -96,14 +96,19 @@ pub struct Alone {
     pub ball: Option<Point3>,
 }
 
-/// 相手のいない人の動きを、プレーと同じページで見る。`marks` は、時刻のボタンにする名前と時刻。
-/// `people` は名前とコマの並びで、最初の人を追う。
+/// 1 人ずつ動かした人を、プレーと同じページで見る。`marks` は、時刻のボタンにする名前と時刻。
+/// `people` は名前とコマの並びで、最初の人を追う。`foes` は、その相手。
 pub fn alone_html<Name: AsRef<str>>(
     title: &str,
     marks: &[(&str, f64)],
     people: &[(Name, Vec<Alone>)],
+    foes: &[(Name, Vec<Alone>)],
 ) -> String {
-    let who = |n: usize| format!("white:{}", n + 1);
+    let who = |n: usize| match n.checked_sub(people.len()) {
+        None => format!("white:{}", n + 1),
+        Some(n) => format!("black:{}", n + 1),
+    };
+    let all = || people.iter().chain(foes).enumerate();
     let actions: BTreeMap<_, _> = marks
         .iter()
         .map(|(name, _)| (name, serde_json::json!({ "by": who(0), "kind": "alone" })))
@@ -112,20 +117,16 @@ pub fn alone_html<Name: AsRef<str>>(
         .iter()
         .map(|(name, at)| (format!("{name}.at"), at))
         .collect();
-    let names: BTreeMap<_, _> = people
-        .iter()
-        .enumerate()
+    let names: BTreeMap<_, _> = all()
         .map(|(n, (name, _))| (who(n), [name.as_ref(); 2]))
         .collect();
-    let count = people.iter().map(|(_, f)| f.len()).min().unwrap_or(0);
+    let count = all().map(|(_, (_, f))| f.len()).min().unwrap_or(0);
     let frames: Vec<_> = (0..count)
         .map(|at| {
-            let here: BTreeMap<_, _> = people
-                .iter()
-                .enumerate()
+            let here: BTreeMap<_, _> = all()
                 .map(|(n, (_, frames))| (who(n), &frames[at].body))
                 .collect();
-            let balls: Vec<_> = people.iter().map(|(_, frames)| frames[at].ball).collect();
+            let balls: Vec<_> = all().map(|(_, (_, frames))| frames[at].ball).collect();
             serde_json::json!({ "people": here, "referees": [], "balls": balls })
         })
         .collect();

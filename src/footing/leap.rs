@@ -112,7 +112,7 @@ impl Runner<'_> {
     fn leap(&mut self, side: usize, throw: Throw) -> bool {
         let h = self.script.height;
         let price = |c: Choice| {
-            let leg = self.leg_at(c);
+            let leg = self.leg_at(side, c);
             let up = self.spring_up(side, leg, TICK);
             if !up.rises {
                 return f64::INFINITY;
@@ -133,7 +133,7 @@ impl Runner<'_> {
             self.aim_tilt();
             return false;
         }
-        let leg = self.leg_at(best);
+        let leg = self.leg_at(side, best);
         let up = self.spring_up(side, leg, DT);
         // 歩きながら踏み切るなら、後ろの足はまだ床にある。ばねは、踏み切る脚だけで押す。
         if self.legs[1 - side].down {
