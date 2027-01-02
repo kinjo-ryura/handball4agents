@@ -185,7 +185,18 @@ struct Running {
     support: Option<usize>,
     /// 誰も打てずに、並び直した回数。
     again: u8,
-    must_shoot: bool,
+    shoots: Shoots,
+}
+
+/// 受けた人が、打つか、打たずに味方へ出すか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Shoots {
+    #[default]
+    Always,
+    /// 打てないと見たら、出す。
+    IfOpen,
+    /// いつも出す。打たせるなら、後から `Always` にする。
+    Never,
 }
 
 impl Running {
@@ -252,8 +263,7 @@ struct RunUp {
     decided: Option<(Choice, f64)>,
     /// 1 つ前に、自分と守る人がいた所と、そこから今までの秒数。
     was: Option<(Point, [Point; PEOPLE], f64)>,
-    /// 打たずに、味方へ出してもよいか。
-    can_give: bool,
+    shoots: Shoots,
     /// 打てないと見て、落とす相手。
     drops_to: Option<usize>,
     /// 何をするかを決めたとき、床からでなく、跳ぶつもりだったか。
@@ -442,21 +452,46 @@ impl Attack {
         self.squad.go(formation);
     }
 
-    /// 打つ人がボールを持ってから、踏み切るか、味方へ出す構えに入るまでか。
-    pub fn choosing(&self) -> bool {
-        self.aiming() && self.throw.is_none()
+    /// ボールを持っていて、打つか味方へ出すかを、まだ決めていない打つ人。
+    fn undecided(&self) -> Option<&RunUp> {
+        match &self.carry {
+            Some(Carry::ToShoot(run)) if run.since.is_some() && run.decided.is_none() => Some(run),
+            _ => None,
+        }
     }
 
-    /// これから打つ人が、もう走り込んでいるか。もう味方へ出すと決めた人は、数えない。
+    /// 打つ人が、打ち方を決めてから、踏み切るまでか。
+    pub fn about_to_shoot(&self) -> bool {
+        self.aiming() && self.undecided().is_none() && self.throw.is_none()
+    }
+
+    /// 今の動きのままで、打たせられる人がいるか。もう味方へ出すしかない人は、数えない。
     pub fn can_insist(&self) -> bool {
-        let running = self.running.as_ref();
-        self.running_up() && running.is_some_and(|r| !self.aiming() || r.follows())
+        self.passes_to_shooter().is_some()
+    }
+
+    /// 今の動きで、次に打たせられる人が持つまでの、パスの数。いなければ無い。
+    pub fn passes_to_shooter(&self) -> Option<usize> {
+        let running = self.running.as_ref().filter(|_| self.running_up())?;
+        match &self.carry {
+            Some(Carry::ToShoot(run)) if run.since.is_some() => {
+                if run.gives() {
+                    return running.follows().then_some(1);
+                }
+                let to = self.feeds().or(run.drops_to);
+                Some(usize::from(to.is_some()))
+            }
+            _ => {
+                let coming = self.flying.is_some() || self.feeding();
+                Some(running.steps.len() - running.next + usize::from(coming))
+            }
+        }
     }
 
     /// 今の動きで打つ人に、味方へ出さずに打たせる。
     pub fn insist(&mut self) {
         if let Some(running) = &mut self.running {
-            running.must_shoot = true;
+            running.shoots = Shoots::Always;
         }
     }
 
@@ -465,7 +500,7 @@ impl Attack {
         (self.running, self.screen) = (None, None);
         // 出す相手もいなくなるので、まだ構えていなければ、自分で打つ。
         if let (Some(Carry::ToShoot(run)), None) = (&mut self.carry, &self.throw) {
-            (run.can_give, run.drops_to) = (false, None);
+            (run.shoots, run.drops_to) = (Shoots::Always, None);
             run.decided = run.decided.filter(|_| !run.gives());
         }
     }
@@ -496,7 +531,7 @@ impl Attack {
     }
 
     /// 決まった動きを始める。動きに書いた名前は所として読み、今その所にいる人に当てるので、入れ替わったまま続けられる。
-    pub fn start(&mut self, cast: &moves::CastMove) -> Result<(), String> {
+    pub fn start(&mut self, cast: &moves::CastMove, shoots: Shoots) -> Result<(), String> {
         let formation = self.squad.formation_named(&cast.formation)?;
         self.squad.cycling = false;
         if formation != self.squad.current {
@@ -536,7 +571,7 @@ impl Attack {
             rushing: None,
             support: None,
             again: 0,
-            must_shoot: false,
+            shoots,
         });
         Ok(())
     }
@@ -593,13 +628,7 @@ impl Attack {
 
     /// 踏み切る足が着く前に、手が届いた守り。
     pub fn reached(&self, foes: &[Point; PEOPLE]) -> Option<usize> {
-        let Some(Carry::ToShoot(run)) = &self.carry else {
-            return None;
-        };
-        run.since?;
-        if run.decided.is_some() {
-            return None;
-        }
+        let run = self.undecided()?;
         let at = self.squad.shown[self.holder];
         // 6m ラインの前の人は、背中でふさいだ守りには、手を出させない。
         let reaches = |f: &usize| !run.pivot || from_line(at, foes[*f])[0] > 0.0;
@@ -617,7 +646,7 @@ impl Attack {
     /// 打つ人が、`by` につかまれた。`v` は、つかんだ人の勢い。
     pub fn seize(&mut self, by: usize, v: Point) {
         if let Some(Carry::ToShoot(run)) = self.carry.take() {
-            let again = self.running.take().map(|r| (r.cast, r.must_shoot));
+            let again = self.running.take().map(|r| (r.cast, r.shoots));
             self.hold = Some(Hold::new(by, [run.v, v], again));
             self.throw = None;
         }
@@ -724,9 +753,9 @@ impl Attack {
         out(self.squad.goals()[w]) - out(self.squad.at[w]) < AHEAD
     }
 
-    /// 打ちに行った人が、また走り込める所まで下がったか。必ず打つなら、受ける人だけを待つ。
-    fn regrouped(&self, running: &Running) -> bool {
-        if running.must_shoot {
+    /// 打ちに行った人が、また走り込める所まで下がったか。必ず打つか、通せるパスが限られているなら、受ける人だけを待つ。
+    fn regrouped(&self, running: &Running, hurried: bool) -> bool {
+        if running.shoots == Shoots::Always || hurried {
             return self.can_run(&running.cast);
         }
         (0..PEOPLE).all(|w| w == self.holder || self.is_back(w))
@@ -925,7 +954,7 @@ impl Attack {
             return;
         }
         let hides = self.screen.as_ref().is_none_or(Screen::hides);
-        if yet && !(hides && self.regrouped(running)) {
+        if yet && !(hides && self.regrouped(running, hurried)) {
             let first = running.steps[0].from;
             if !hurried || self.held >= KEEP {
                 self.pass_around(None);
@@ -936,7 +965,7 @@ impl Attack {
         }
         let Some(step) = running.steps.get(running.next).cloned() else {
             if self.aiming() {
-                self.play_on(foes);
+                self.play_on(foes, hurried);
                 return;
             }
             if !self.squad.moving() && !self.running_up() {
@@ -988,26 +1017,41 @@ impl Attack {
     }
 
     /// 打つ人が持ってから、打つか、打てずに味方へ出すまで。
-    fn play_on(&mut self, foes: &[Point; PEOPLE]) {
+    fn play_on(&mut self, foes: &[Point; PEOPLE], hurried: bool) {
         if matches!(&self.carry, Some(Carry::ToShoot(run)) if run.pivot) {
             return;
         }
         let known = self.running.as_ref().and_then(|r| r.support);
-        let Some(who) = known.or_else(|| self.follow(foes)) else {
-            return;
-        };
+        let to = known.or_else(|| self.follow(foes));
         let (Some(running), Some(Carry::ToShoot(run))) = (&self.running, &mut self.carry) else {
             return;
         };
-        let (runs_in, again) = (running.follows(), running.again);
-        run.can_give = again < MOST_AGAIN && !running.must_shoot;
+        let (runs_in, again, shoots) = (running.follows(), running.again, running.shoots);
+        run.shoots = match shoots {
+            Shoots::IfOpen if hurried || to.is_none() || again >= MOST_AGAIN => Shoots::Always,
+            _ => shoots,
+        };
+        let Some(who) = to else {
+            return;
+        };
         let left = run.left_to_let_go();
         let asked = self.feed.filter(|to| *to != self.holder);
+        // 選ばれた人へ出すために跳ぶつもりだったのが、取り消された。
+        if let Some((choice, _)) = &mut run.decided
+            && shoots == Shoots::Never
+            && asked.is_none()
+            && left > 0.0
+        {
+            *choice = Choice::Give;
+        }
         if let Some((choice @ Choice::Give, _)) = &mut run.decided
             && left > 0.0
         {
-            // 道をふさいだ人が離れて空くなら、隣のバックでなく、その人へ出す。
-            let screen = self.screen.as_ref();
+            // 道をふさいだ人が離れて空くなら、隣のバックでなく、その人へ出す。その人は受けたら打つので、打たせないときは出さない。
+            let screen = self
+                .screen
+                .as_ref()
+                .filter(|_| run.shoots == Shoots::IfOpen);
             let free = screen.filter(|s| s.frees(self.squad.at[s.who], foes));
             run.drops_to = free.map(|s| s.who);
             if asked.or(run.drops_to).is_some() {
@@ -1037,8 +1081,8 @@ impl Attack {
         running.support = None;
         if !runs_in {
             let cast = running.cast.clone();
-            self.start(&cast).expect("今の並びでした動き");
-            self.running.as_mut().expect("始めた").again = again + 1;
+            self.start(&cast, shoots).expect("今の並びでした動き");
+            self.running.as_mut().expect("始めた").again = again.saturating_add(1);
         }
     }
 
@@ -1416,7 +1460,11 @@ impl RunUp {
                             && out(body) <= FAR;
                         shaded(body, *foe) && !over
                     };
-                    let gives = self.can_give && then(wait + shot.release).iter().any(hides);
+                    let gives = match self.shoots {
+                        Shoots::Always => false,
+                        Shoots::IfOpen => then(wait + shot.release).iter().any(hides),
+                        Shoots::Never => true,
+                    };
                     self.leaps = jumps;
                     self.decided = Some((if gives { Choice::Give } else { choice }, since));
                 }
@@ -1706,7 +1754,7 @@ mod tests {
             let mut run = RunUp {
                 steps: 3,
                 v: [0.0, -RUN_IN],
-                can_give: true,
+                shoots: Shoots::IfOpen,
                 ..RunUp::default()
             };
             let (mut at, mut feet) = ([0.0, from], Feet::of(Side::Right));
@@ -1732,7 +1780,7 @@ mod tests {
             let mut run = RunUp {
                 steps: 3,
                 v: [0.0, -RUN_IN],
-                can_give: true,
+                shoots: Shoots::IfOpen,
                 ..RunUp::default()
             };
             let (mut at, mut feet) = ([0.0, 10.0], Feet::of(Side::Right));

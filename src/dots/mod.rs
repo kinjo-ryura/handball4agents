@@ -32,7 +32,7 @@ use crate::saving::Cue;
 use crate::scene::{Id, Person, Team};
 use crate::steps::{self, Blocked, Dots, Ending, Forewarning, Foul, Leap, Pass, Shot};
 pub use attack::Aim;
-use attack::{Attack, How};
+use attack::{Attack, How, Shoots};
 use block::Block;
 use defense::{Defense, Duty};
 use jump_pass::JumpPass;
@@ -178,6 +178,7 @@ pub enum Order {
     /// 決まった動きをする。`name` に人の当て方（`casts` の名前）を書かなければ、一番早く始められるものにする。`back` なら、守っていた側も、反対のゴールへ同じ動きで返す。
     /// `by` を書けば、そのチームが攻めているときだけする。
     /// `must_shoot` なら、打つ人は、打てないと見ても味方へ出さない。もう走り込んでいる人がいれば、その人が打つ。
+    /// `no_shot` なら、後から `must_shoot` の動きを頼むまで、打てても味方へ出し、同じ動きをくり返す。
     Move {
         name: String,
         #[serde(default)]
@@ -186,6 +187,8 @@ pub enum Order {
         by: Option<Team>,
         #[serde(default)]
         must_shoot: bool,
+        #[serde(default)]
+        no_shot: bool,
     },
     /// 攻めの人へパスを出す。
     Pass { to: String },
@@ -397,12 +400,12 @@ impl Floor {
                 | Order::Swap
         );
         // シュートが終わると、始めた動きは消えるので、走り込んでいる間も待つ。
-        // 必ず打つなら、もうボールを持った人が決めるまでだけ待つ。途中で決め直させると、もう見せた足と合わなくなる。
-        let must = matches!(order, Order::Move { by, must_shoot, .. }
-            if (*must_shoot || self.hurries()) && by.is_none_or(|by| by == self.attacker));
+        // 必ず打つなら、持っている人がまだ打つほうへ変えられれば、待たない。踏み切る足が着いた後で変えると、もう見せた足と合わなくなる。
+        let must = matches!(order, Order::Move { by, .. }
+            if self.shoots(order) == Shoots::Always && by.is_none_or(|by| by == self.attacker));
         let waits = |a: &Attack| match order {
             Order::Move { .. } if !must => a.committed(),
-            _ => a.leap().is_some() || (must && a.choosing()),
+            _ => a.leap().is_some() || (must && a.about_to_shoot()),
         };
         let settled = |a: &Attack| a.hold.is_none() && !waits(a);
         while attacks && !self.attack.as_ref().is_none_or(settled) {
@@ -452,23 +455,26 @@ impl Floor {
             }
             Order::Guard { to } => self.guard = *to,
             Order::Move {
-                name,
-                back,
-                must_shoot,
+                must_shoot: true,
+                no_shot: true,
                 ..
-            } => {
-                // 予告合図の後は、打てないと見て回し直している間に、通せるパスが尽きる。
-                let must_shoot = *must_shoot || self.hurries();
-                let attack = self.attack.as_mut().ok_or(ALONE)?;
+            } => return Err("must_shoot と no_shot は、どちらかだけを書きます".into()),
+            Order::Move { name, back, .. } => {
+                let shoots = self.shoots(order);
+                let must = shoots == Shoots::Always;
+                let left = self.passes_left().filter(|_| must);
+                let attack = self.attack.as_ref().ok_or(ALONE)?;
                 let fits = self.moves.iter().enumerate().filter(|(_, m)| m.is(name));
-                let far = |m: &CastMove| must_shoot && !attack.can_run(m);
-                let found = fits.min_by_key(|(_, m)| (far(m), attack.wait_for(m)));
+                let far = |m: &CastMove| must && !attack.can_run(m);
+                let late =
+                    |m: &CastMove| left.is_some_and(|left| self.passes_for(attack, m) > left);
+                let found = fits.min_by_key(|(_, m)| (late(m), far(m), attack.wait_for(m)));
                 let (n, found) = found.ok_or_else(|| format!("動き {name} がありません"))?;
-                if !(must_shoot && attack.can_insist()) {
-                    attack.start(found)?;
-                }
-                if must_shoot {
+                let attack = self.attack.as_mut().ok_or(ALONE)?;
+                if must && attack.can_insist() {
                     attack.insist();
+                } else {
+                    attack.start(found, shoots)?;
                 }
                 self.answer = back.then_some(n);
             }
@@ -579,9 +585,40 @@ impl Floor {
         self.flying() || self.restart.as_ref().is_some_and(Restart::thrown)
     }
 
+    /// 今 `order` を頼むと、打つ人が、打つか出すか。
+    fn shoots(&self, order: &Order) -> Shoots {
+        match order {
+            Order::Move { no_shot: true, .. } => Shoots::Never,
+            // 予告合図の後は、打てないと見て回し直している間に、通せるパスが尽きる。
+            Order::Move { must_shoot, .. } if *must_shoot || self.hurries() => Shoots::Always,
+            _ => Shoots::IfOpen,
+        }
+    }
+
+    /// 予告合図が出ていれば、あと何本のパスを通せるか。
+    fn passes_left(&self) -> Option<usize> {
+        self.passive.as_ref()?.left().map(usize::from)
+    }
+
     /// 予告合図が出ていて、打つまでに通せるパスが限られているか。
     fn hurries(&self) -> bool {
-        self.passive.as_ref().is_some_and(|p| p.left().is_some())
+        self.passes_left().is_some()
+    }
+
+    /// 今から `cast` を始めて、打つ人が持つまでの、パスの数。フリースローなども数え、誰へ投げるかが決まるまでは、始める人へ投げるとみなす。
+    fn passes_for(&self, attack: &Attack, cast: &CastMove) -> usize {
+        let (coming, stopped) = (self.passing(), self.restart.is_some());
+        let wait = attack.wait_for(cast).0;
+        let wait = wait.max(usize::from(stopped && !coming));
+        wait.saturating_add(cast.steps.len() + usize::from(coming))
+    }
+
+    /// 今からどの動きを頼んでも、打つ前に、通せるパスが尽きるか。
+    fn spent(&self, attack: &Attack) -> bool {
+        self.passes_left().is_some_and(|left| {
+            let moves = self.moves.iter().map(|m| self.passes_for(attack, m));
+            moves.chain(attack.passes_to_shooter()).all(|n| n > left)
+        })
     }
 
     /// 打たずにいる時間と、予告合図の後のパスを数える。
@@ -594,9 +631,6 @@ impl Floor {
         }
         if self.restart.is_none() && !attack.squad.still_crossing() {
             passive.wait(dt, attack.idles());
-        }
-        if passive.left().is_some() {
-            attack.insist();
         }
     }
 
@@ -778,12 +812,9 @@ impl Floor {
             passive.fouled();
         }
         self.restart = Some(Restart::free_throw(attack, on, referees));
-        if let Some((cast, must_shoot)) = hold.again {
-            let started = attack.start(&cast);
+        if let Some((cast, shoots)) = hold.again {
+            let started = attack.start(&cast, shoots);
             started.expect("今の並びでした動き");
-            if must_shoot {
-                attack.insist();
-            }
         }
     }
 
@@ -820,7 +851,7 @@ impl Floor {
             }
             self.restart = Some(restart);
             if let Some(n) = self.answer {
-                let started = attack.start(&self.moves[n]);
+                let started = attack.start(&self.moves[n], Shoots::IfOpen);
                 started.expect("今の並びでした動き");
             }
             return;
@@ -864,7 +895,7 @@ impl Floor {
         let thrower = restart::thrower(&forth);
         attack.line_up(forth, [restart::seen(); PEOPLE], thrower);
         if let Some(n) = self.answer.take() {
-            let started = attack.start(&self.moves[n]);
+            let started = attack.start(&self.moves[n], Shoots::IfOpen);
             started.expect("打った側が、同じ並びからした動き");
         }
         self.change_ends();
@@ -1014,6 +1045,7 @@ impl Floor {
                 committed: attack.hold.is_none() && attack.committed(),
                 shooting: attack.shooting(),
                 passes_left: passive.and_then(Passive::left),
+                spent: self.spent(attack),
             },
             people: [white, black],
             referees: referees.map(|p| on_court(end, p)),
@@ -1477,6 +1509,7 @@ mod tests {
                 back: false,
                 by,
                 must_shoot: false,
+                no_shot: false,
             })
             .unwrap();
         let limit = floor.clock + LONGEST;
@@ -1555,6 +1588,43 @@ mod tests {
             };
             play.judgments.insert(key.into(), answer);
         }
+    }
+
+    /// つかまれて、あと 1 本だけ通せるようになっても、フリースローがその 1 本になるので、もう打てない。
+    #[test]
+    fn the_free_throw_uses_up_the_last_pass() {
+        let mut floor = opened();
+        let (side, name) = (Side::Defense, "3-2-1".into());
+        floor.order(&Order::Formation { side, name }).unwrap();
+        let asked = Order::Move {
+            name: "ユーゴ（左バックに預ける）".into(),
+            back: false,
+            by: None,
+            must_shoot: false,
+            no_shot: true,
+        };
+        floor.order(&asked).unwrap();
+        floor.call_passive();
+        let caught = |floor: &Floor| floor.attack.as_ref().unwrap().hold.is_some();
+        while !caught(&floor) {
+            assert!(floor.clock < LONGEST, "つかまれない");
+            floor.advance(TICK);
+        }
+        let passive = floor.passive.as_mut().unwrap();
+        passive.wait(f64::MAX, true);
+        while passive.left() != Some(0) {
+            passive.caught();
+        }
+        while floor.restart.is_none() {
+            floor.advance(TICK);
+        }
+        while floor.restart.is_some() {
+            assert_eq!(floor.passes_left(), Some(1));
+            assert!(floor.spent(floor.attack.as_ref().unwrap()));
+            floor.advance(TICK);
+        }
+        assert_eq!(floor.passes_left(), Some(0));
+        assert!(floor.spent(floor.attack.as_ref().unwrap()));
     }
 
     /// 跳んでいる守りは、引っぱっても、シュートの当たる所から離れない。ほかの人は、指の下へ来る。

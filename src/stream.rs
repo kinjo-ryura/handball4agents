@@ -138,9 +138,15 @@ impl Part {
         self.shown.iter().map(left).collect()
     }
 
-    /// コマごとに、今頼んだ動きが、すぐ始まるなら 0、打つ動きだけが間に合うなら 1（`Now::committed`）、どれも間に合わないなら 2（`Now::shooting`）。
+    /// コマごとに、今頼んだ動きが、すぐ始まるなら 0、打つ動きだけが間に合うなら 1（`Now::committed`）、どれも間に合わないなら 2（`Now::shooting` か `Now::spent`）。
     pub fn committed_numbers(&self) -> Vec<f32> {
-        let late = |now: &Now| f32::from(u8::from(now.committed) + u8::from(now.shooting));
+        let late = |now: &Now| {
+            if now.shooting || now.spent {
+                2.0
+            } else {
+                f32::from(now.committed)
+            }
+        };
         self.shown.iter().map(late).collect()
     }
 }
